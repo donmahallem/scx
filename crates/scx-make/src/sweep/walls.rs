@@ -5521,4 +5521,203 @@ mod tests {
             res.map(|p| (p.oblique, p.crossing, p.runs.len()))
         );
     }
+
+    /// `station_at`, `corner_normals`, `section_pieces`, `capped_at`, and `is_past` behave as
+    /// expected on cornered and smooth joints.
+    #[test]
+    fn path_and_section_index_helpers_behave_as_expected() {
+        let res = Document::default().resolution();
+        let path = Path::new(
+            &[
+                Piece::Line {
+                    from: Point3::ORIGIN,
+                    to: Point3::new(10.0, 0.0, 0.0),
+                },
+                Piece::Line {
+                    from: Point3::new(10.0, 0.0, 0.0),
+                    to: Point3::new(10.0, 10.0, 0.0),
+                },
+            ],
+            res,
+        )
+        .unwrap();
+        let PathStations {
+            joints,
+            stations,
+            corners,
+        } = path_stations(&path).unwrap();
+        assert_eq!(joints.len(), 2);
+        assert_eq!(corners, 1);
+        // 2 piece starts + end + 1 corner mitre = 4 stations
+        assert_eq!(stations.len(), 4);
+        assert!(station_at(&stations, 0).is_ok());
+        assert!(matches!(
+            station_at(&stations, 99),
+            Err(MakeError::Defect(Defect::Interval))
+        ));
+
+        let closing = Some(Vec3::new(-1.0, 1.0, 0.0).normalized().unwrap().as_vec());
+        let normals = corner_normals(&joints, closing).unwrap();
+        assert_eq!(normals[0], closing);
+        let mid = normals[1].expect("90-degree corner has a bisector normal");
+        assert!((mid.x - core::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+        assert!((mid.y - core::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12);
+
+        assert_eq!(section_pieces(0, 3, 3), [0, 2]);
+        assert_eq!(section_pieces(3, 3, 3), [0, 2]);
+        assert_eq!(section_pieces(2, 3, 4), [2, 1]);
+        assert_eq!(capped_at(&[Cap::None], 5), Cap::None);
+        assert!(is_past(&[None, Some(1.0)], 1));
+        assert!(!is_past(&[None, Some(1.0)], 0));
+    }
+
+    /// `path_stations`, `check_mitre_rooms`, and `build_sections` reject corners on arcs, detect
+    /// overlapping mitres, and stretch the section at a corner.
+    #[test]
+    fn path_stations_mitre_rooms_and_sections_handle_corners() {
+        let doc = Document::default();
+        let res = doc.resolution();
+        let zone = res.zone().mm();
+
+        // Corner between a line and an arc is rejected by `path_stations`.
+        let arc_corner = Path::new(
+            &[
+                Piece::Line {
+                    from: Point3::ORIGIN,
+                    to: Point3::new(10.0, 0.0, 0.0),
+                },
+                Piece::Arc {
+                    centre: Point3::new(10.0, 10.0, 0.0),
+                    axis: UnitVec3::Z,
+                    start: Point3::new(10.0, 0.0, 0.0),
+                    angle: core::f64::consts::FRAC_PI_2,
+                },
+            ],
+            res,
+        )
+        .unwrap();
+        // Smooth line-into-arc is accepted (0 corners).
+        assert_eq!(path_stations(&arc_corner).unwrap().corners, 0);
+        let sharp_arc = Path::new(
+            &[
+                Piece::Line {
+                    from: Point3::ORIGIN,
+                    to: Point3::new(0.0, 10.0, 0.0),
+                },
+                Piece::Arc {
+                    centre: Point3::new(0.0, 20.0, 0.0),
+                    axis: UnitVec3::Z,
+                    start: Point3::new(0.0, 10.0, 0.0),
+                    angle: core::f64::consts::FRAC_PI_2,
+                },
+            ],
+            res,
+        )
+        .unwrap();
+        assert!(matches!(
+            path_stations(&sharp_arc),
+            Err(MakeError::Unsupported(Unsupported::CornerOnArc {
+                corner: 0
+            }))
+        ));
+
+        // Square profile [-2, 2]^2 on a U-path with a short 1 mm bridge: mitres overlap on piece 1.
+        let square = Region::new(
+            vec![
+                Segment::line(Point2::new(-2.0, -2.0), Point2::new(2.0, -2.0)),
+                Segment::line(Point2::new(2.0, -2.0), Point2::new(2.0, 2.0)),
+                Segment::line(Point2::new(2.0, 2.0), Point2::new(-2.0, 2.0)),
+                Segment::line(Point2::new(-2.0, 2.0), Point2::new(-2.0, -2.0)),
+            ],
+            Vec::new(),
+            res,
+        )
+        .unwrap();
+        let u_path = |bridge: f64| {
+            Path::new(
+                &[
+                    Piece::Line {
+                        from: Point3::ORIGIN,
+                        to: Point3::new(10.0, 0.0, 0.0),
+                    },
+                    Piece::Line {
+                        from: Point3::new(10.0, 0.0, 0.0),
+                        to: Point3::new(10.0, bridge, 0.0),
+                    },
+                    Piece::Line {
+                        from: Point3::new(10.0, bridge, 0.0),
+                        to: Point3::new(0.0, bridge, 0.0),
+                    },
+                ],
+                res,
+            )
+            .unwrap()
+        };
+        let frame = Frame::new(Point3::ORIGIN, Vec3::X, Vec3::Y).unwrap();
+        let ctx = PlanContext {
+            axes: [*frame.x(), *frame.y()],
+            zone,
+            oblique: false,
+            closed: false,
+            open: false,
+        };
+        let ps_short = path_stations(&u_path(1.0)).unwrap();
+        let rigid_short: Vec<_> = (0..3)
+            .map(|i| {
+                let s = ps_short.stations[i];
+                (
+                    Place::station(&s, ctx.axes[0], ctx.axes[1]),
+                    s.tangent.as_vec(),
+                )
+            })
+            .collect();
+        let outer = square.outer().segments();
+        assert!(matches!(
+            check_mitre_rooms(
+                &ps_short.joints,
+                &rigid_short,
+                outer,
+                None,
+                [Vec3::X, -Vec3::X],
+                ctx,
+            ),
+            Err(MakeError::Refused(Refusal::MitresMeet { piece: 1 }))
+        ));
+
+        // With a 10 mm bridge, mitre rooms pass and `build_sections` produces 4 sections with
+        // stretched mitre axes (length sqrt(2)) at corners 1 and 2.
+        let ps_wide = path_stations(&u_path(10.0)).unwrap();
+        let rigid_wide: Vec<_> = (0..3)
+            .map(|i| {
+                let s = ps_wide.stations[i];
+                (
+                    Place::station(&s, ctx.axes[0], ctx.axes[1]),
+                    s.tangent.as_vec(),
+                )
+            })
+            .collect();
+        assert!(
+            check_mitre_rooms(
+                &ps_wide.joints,
+                &rigid_wide,
+                outer,
+                None,
+                [Vec3::X, -Vec3::X],
+                ctx,
+            )
+            .is_ok()
+        );
+        let sections = build_sections(
+            &ps_wide.joints,
+            &ps_wide.stations,
+            &rigid_wide,
+            [&ps_wide.stations[0], &ps_wide.stations[3]],
+            None,
+            ctx,
+        )
+        .unwrap();
+        assert_eq!(sections.len(), 4);
+        assert!((sections[0].ex.length() - 1.0).abs() < 1e-12);
+        assert!((sections[1].ex.length() - SQRT_2).abs() < 1e-12);
+    }
 }
