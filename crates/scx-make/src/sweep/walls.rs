@@ -5720,4 +5720,127 @@ mod tests {
         assert!((sections[0].ex.length() - 1.0).abs() < 1e-12);
         assert!((sections[1].ex.length() - SQRT_2).abs() < 1e-12);
     }
+
+    /// `Plan::new`, `plan_arc_run`, and `check_rail_lengths` refuse mismatched resolution, an
+    /// open square chain touching an arc piece's axis, and edges whose length or arc width fails
+    /// to clear the resolution zone.
+    #[test]
+    fn plan_refuses_resolution_mismatch_open_tight_arc_and_short_rails() {
+        let doc = Document::default();
+        let res = doc.resolution();
+        let zone = res.zone().mm();
+
+        // 1. Mismatched resolution between profile and document.
+        let coarse = Document::with_resolution(Resolution::new(Length::from_mm(1e-3)).unwrap());
+        let line_chain = Polycurve::new(
+            vec![Segment::line(Point2::new(0.0, 0.0), Point2::new(2.0, 0.0))],
+            res,
+        )
+        .unwrap();
+        let line_path = Path::new(
+            &[Piece::Line {
+                from: Point3::ORIGIN,
+                to: Point3::new(0.0, 0.0, 10.0),
+            }],
+            res,
+        )
+        .unwrap();
+        assert!(matches!(
+            Plan::new(
+                Profile::Chain(&line_chain),
+                &[],
+                &Frame::WORLD,
+                &line_path,
+                coarse,
+            ),
+            Err(MakeError::Refused(Refusal::Resolution { .. }))
+        ));
+
+        // 2. Open square chain reaching right onto an arc piece's axis (`in_band && open`).
+        let arc_path = Path::new(
+            &[Piece::Arc {
+                centre: Point3::ORIGIN,
+                axis: UnitVec3::Z,
+                start: Point3::new(10.0, 0.0, 0.0),
+                angle: core::f64::consts::FRAC_PI_2,
+            }],
+            res,
+        )
+        .unwrap();
+        let touching_chain = Polycurve::new(
+            vec![Segment::line(
+                Point2::new(-10.0, 0.0),
+                Point2::new(-5.0, 0.0),
+            )],
+            res,
+        )
+        .unwrap();
+        let arc_frame = Frame::new(Point3::new(10.0, 0.0, 0.0), Vec3::Y, Vec3::X).unwrap();
+        assert!(matches!(
+            Plan::new(
+                Profile::Chain(&touching_chain),
+                &[],
+                &arc_frame,
+                &arc_path,
+                doc,
+            ),
+            Err(MakeError::Refused(Refusal::TightArc { piece: 0, .. }))
+        ));
+
+        // 3. `check_rail_lengths`: short line length and short arc width both return ShortPiece.
+        let loops = plan_loops(Profile::Chain(&line_chain)).unwrap();
+        let ctx = PlanContext {
+            axes: [Vec3::X, Vec3::Y],
+            zone,
+            oblique: false,
+            closed: false,
+            open: true,
+        };
+        let short_sections = [
+            Place {
+                at: Point3::ORIGIN,
+                ex: Vec3::X,
+                ey: Vec3::Y,
+                rigid: true,
+            },
+            Place {
+                at: Point3::new(0.0, 0.0, 0.5 * zone),
+                ex: Vec3::X,
+                ey: Vec3::Y,
+                rigid: true,
+            },
+        ];
+        assert!(matches!(
+            check_rail_lengths(&[Run::Line], &short_sections, &loops, &[], &[None], ctx),
+            Err(MakeError::Refused(Refusal::ShortPiece { piece: 0, .. }))
+        ));
+
+        // Arc turning 3 rad at radius 0.4 * zone: arc length (1.2 * zone) clears `zone`, while
+        // chord width (2 * 0.4 * zone = 0.8 * zone) fails `rail_width`.
+        let r = 0.4 * zone;
+        let run = Run::Arc {
+            foot: Point3::ORIGIN,
+            axis: Vec3::Z,
+            u: Vec3::X,
+            angle: 3.0,
+        };
+        let arc_sections = [
+            Place {
+                at: Point3::new(r, 0.0, 0.0),
+                ex: Vec3::X,
+                ey: Vec3::Y,
+                rigid: true,
+            },
+            Place {
+                at: Point3::new(r * fmath::cos(3.0), r * fmath::sin(3.0), 0.0),
+                ex: Vec3::X,
+                ey: Vec3::Y,
+                rigid: true,
+            },
+        ];
+        assert!(matches!(
+            check_rail_lengths(&[run], &arc_sections, &loops, &[], &[None], ctx),
+            Err(MakeError::Refused(Refusal::ShortPiece { piece: 0, .. }))
+        ));
+    }
 }
