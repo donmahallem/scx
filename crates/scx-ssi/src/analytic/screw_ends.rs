@@ -8,6 +8,10 @@
 //!
 //! - **It heads for the radius and ends:** the wall reaches the cylinder at its edge, a helix
 //!   there where that is within the tolerance, though the distance never changes its sign.
+//!   Farther off there is none, also nearer than [`Asked::clear`]: the profile is the definition's
+//!   own, and what makes the clearance wider than the tolerance is the net's distance from it. The
+//!   roundings and the axes' offset in it, at most a thousandth of the tolerance or so, only move
+//!   where the tolerance ends.
 //! - **It comes from the radius, or runs level:** followed inward it crosses close by, and that
 //!   crossing is the helix. Without one it turns back within the tolerance: a touch, for the
 //!   general way.
