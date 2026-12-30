@@ -10723,50 +10723,61 @@ fn a_wall_goes_with_its_caps_its_holes_and_either_way_round() {
     }
 }
 
-/// A rod 3 mm in radius and 5 high whose rims are closed curves cut at two points: its caps are
-/// loops of two edges on one curve between the same two vertices. `joint`: each rim one closed
-/// rational spline that begins and ends that many quarter turns round from the first vertex, else
-/// a circle.
-fn rod_with_split_rims(joint: Option<usize>) -> Exchange {
+/// A closed curve of radius `r` round the z axis at height `z`, from +x by +y: a circle, or, with
+/// a `joint`, one closed rational spline that begins and ends that many quarter turns round.
+fn rim(w: &mut W, r: f64, z: f64, joint: Option<usize>) -> u64 {
+    let Some(joint) = joint else {
+        return w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+    };
+    let round = [
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+    ];
+    let at: [(i32, i32); 9] = std::array::from_fn(|k| round[(k + 2 * joint) % 8]);
+    let pts = at.map(|(i, j)| w.pt([r * f64::from(i), r * f64::from(j), z]));
+    let half = real(std::f64::consts::FRAC_1_SQRT_2);
+    w.add(format!(
+        "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.T.,.F.)\
+         B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(0.,1.,2.,3.,4.),.UNSPECIFIED.)\
+         CURVE()GEOMETRIC_REPRESENTATION_ITEM()\
+         RATIONAL_B_SPLINE_CURVE((1.,{half},1.,{half},1.,{half},1.,{half},1.))\
+         REPRESENTATION_ITEM(''))",
+        list(&pts)
+    ))
+}
+
+/// A rod 3 mm in radius and 5 high whose rims ([`rim`]) are cut at two points: its caps are
+/// loops of two edges on one curve between the same two vertices. With `against`, the second
+/// arc of each rim is written from the first vertex to the second, against its curve.
+fn rod_with_split_rims(joint: Option<usize>, against: bool) -> Exchange {
     let mut w = W::default();
     let (r, h) = (3.0, 5.0);
     let (up, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
     let ends = [0.0, h].map(|z| [[r, 0.0, z], [-r, 0.0, z]].map(|p| (w.vertex(p), p)));
-    let rims = [0.0, h].map(|z| {
-        let Some(joint) = joint else {
-            return w.circle([0.0, 0.0, z], up, x, r);
-        };
-        let round = [
-            (1, 0),
-            (1, 1),
-            (0, 1),
-            (-1, 1),
-            (-1, 0),
-            (-1, -1),
-            (0, -1),
-            (1, -1),
-        ];
-        let at: [(i32, i32); 9] = std::array::from_fn(|k| round[(k + 2 * joint) % 8]);
-        let pts = at.map(|(i, j)| w.pt([r * f64::from(i), r * f64::from(j), z]));
-        let half = real(std::f64::consts::FRAC_1_SQRT_2);
-        w.add(format!(
-            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.T.,.F.)\
-             B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(0.,1.,2.,3.,4.),.UNSPECIFIED.)\
-             CURVE()GEOMETRIC_REPRESENTATION_ITEM()\
-             RATIONAL_B_SPLINE_CURVE((1.,{half},1.,{half},1.,{half},1.,{half},1.))\
-             REPRESENTATION_ITEM(''))",
-            list(&pts)
-        ))
-    });
+    let rims = [0.0, h].map(|z| rim(&mut w, r, z, joint));
     let arcs = [0, 1].map(|k| {
         let [(a, _), (b, _)] = ends[k];
-        [(a, b), (b, a)].map(|(s, t)| w.add(format!("EDGE_CURVE('',#{s},#{t},#{},.T.)", rims[k])))
+        let (s, t, sense) = if against {
+            (a, b, ".F.")
+        } else {
+            (b, a, ".T.")
+        };
+        [(a, b, ".T."), (s, t, sense)]
+            .map(|(s, t, sense)| w.add(format!("EDGE_CURVE('',#{s},#{t},#{},{sense})", rims[k])))
     });
+    // whether a use of arc `i` that runs round by +y after +x runs the edge's way
+    let way = |i: usize, round: bool| round != (against && i == 1);
     let sides = [0, 1].map(|i| w.line_edge(ends[0][i], ends[1][i], true));
     let mut faces = Vec::new();
     for (k, normal, z) in [(0, [0.0, 0.0, -1.0], 0.0), (1, up, h)] {
         let on = k == 1;
-        let mut uses = arcs[k].map(|e| w.oe(e, on));
+        let mut uses = [0, 1].map(|i| w.oe(arcs[k][i], way(i, on)));
         if !on {
             uses.reverse();
         }
@@ -10778,9 +10789,9 @@ fn rod_with_split_rims(joint: Option<usize>) -> Exchange {
     let wall = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(r)));
     for i in 0..2 {
         let uses = [
-            w.oe(arcs[0][i], true),
+            w.oe(arcs[0][i], way(i, true)),
             w.oe(sides[1 - i], true),
-            w.oe(arcs[1][i], false),
+            w.oe(arcs[1][i], way(i, false)),
             w.oe(sides[i], false),
         ];
         let bound = w.bound(&uses, true, true);
@@ -10796,17 +10807,124 @@ fn rod_with_split_rims(joint: Option<usize>) -> Exchange {
 #[test]
 fn a_cap_between_the_arcs_of_one_closed_curve_is_kept() {
     for joint in [None, Some(0), Some(1), Some(2), Some(3)] {
-        let b = try_built(&rod_with_split_rims(joint)).unwrap_or_else(|e| panic!("{joint:?}: {e}"));
-        assert_eq!(hairpins_of(&b), 0, "{joint:?}: {:?}", b.notes);
-        let found = &b.findings;
-        assert!(found.list.is_empty(), "{joint:?}: {:?}", found.list);
-        assert!(
-            found.undecided.is_empty(),
-            "{joint:?}: {:?}",
-            found.undecided
-        );
-        assert_eq!(counts(&b), [2, 2, 4, 6, 4], "{joint:?}");
-        near(vol(&b), 45.0 * PI);
+        for against in [false, true] {
+            let what = format!("{joint:?}, {against}");
+            let b = try_built(&rod_with_split_rims(joint, against))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(hairpins_of(&b), 0, "{what}: {:?}", b.notes);
+            let found = &b.findings;
+            assert!(found.list.is_empty(), "{what}: {:?}", found.list);
+            assert!(found.undecided.is_empty(), "{what}: {:?}", found.undecided);
+            assert_eq!(counts(&b), [2, 2, 4, 6, 4], "{what}");
+            near(vol(&b), 45.0 * PI);
+        }
+    }
+}
+
+/// The half y > 0 of a rod 3 mm in radius and 5 high with a wall of radius `t` on its top arc,
+/// as [`walled_box`]'s on its edge: a torus bounded by the arc written twice (the top uses one,
+/// the round side the other) and a circle closed on each of the arc's ends, in the outline of
+/// the flat side. The arcs lie on [`rim`]; the second is written from its end to its start,
+/// against the curve, where `turned`.
+fn half_rod_with_a_wall_on_its_arc(t: f64, joint: Option<usize>, turned: bool) -> Exchange {
+    let mut w = W::default();
+    let (r, h) = (3.0, 5.0);
+    let (up, x, out) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    let [[a0, b0], [a1, b1]] =
+        [0.0, h].map(|z| [[r, 0.0, z], [-r, 0.0, z]].map(|p| (w.vertex(p), p)));
+    let [low, high] = [0.0, h].map(|z| rim(&mut w, r, z, joint));
+    let mut arc = |a: u64, b: u64, on: u64, sense: &str| {
+        w.add(format!("EDGE_CURVE('',#{a},#{b},#{on},{sense})"))
+    };
+    let foot = arc(a0.0, b0.0, low, ".T.");
+    let side_top = arc(a1.0, b1.0, high, ".T.");
+    let side_round = if turned {
+        arc(b1.0, a1.0, high, ".F.")
+    } else {
+        arc(a1.0, b1.0, high, ".T.")
+    };
+    let [ring_a, ring_b] = [(a1, 1.0), (b1, -1.0)].map(|((v, _), s)| {
+        let circle = w.circle([s * (r + t), 0.0, h], out, [-s, 0.0, 0.0], t);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+    });
+    let [line_low, line_high] = [(a0, b0), (a1, b1)].map(|(a, b)| w.line_edge(a, b, true));
+    let [up_a, up_b] = [(a0, a1), (b0, b1)].map(|(a, b)| w.line_edge(a, b, true));
+    let planes = [(0.0, [0.0, 0.0, -1.0]), (h, up), (0.0, out)]
+        .map(|(z, normal)| w.plane([0.0, 0.0, z], normal, x));
+    let axis = w.axis([0.0; 3], up, x);
+    let round = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(r)));
+    let axis = w.axis([0.0, 0.0, h], up, x);
+    let torus = w.add(format!(
+        "TOROIDAL_SURFACE('',#{axis},{},{})",
+        real(r + t),
+        real(t)
+    ));
+    let outlines = [
+        (planes[0], vec![(line_low, true), (foot, false)]),
+        (planes[1], vec![(side_top, true), (line_high, false)]),
+        (
+            planes[2],
+            vec![
+                (line_low, false),
+                (up_a, true),
+                (ring_a, true),
+                (line_high, true),
+                (ring_b, true),
+                (up_b, false),
+            ],
+        ),
+        (
+            round,
+            vec![
+                (foot, true),
+                (up_b, true),
+                (side_round, turned),
+                (up_a, false),
+            ],
+        ),
+        (
+            torus,
+            vec![
+                (side_top, false),
+                (ring_a, false),
+                (side_round, !turned),
+                (ring_b, false),
+            ],
+        ),
+    ];
+    let faces = outlines.map(|(surface, uses)| {
+        let uses: Vec<u64> = uses.into_iter().map(|(e, on)| w.oe(e, on)).collect();
+        let bound = w.bound(&uses, true, true);
+        w.face(&[bound], surface, true)
+    });
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('half rod',#{shell})"));
+    w.file_in(&[solid], 0.01, false)
+}
+
+/// A wall between two edges on one piece of a closed curve is left out, as one on a line is: a
+/// spline that closes on itself gives an arc that does not run over its joint one interval,
+/// so two edges of one interval are the same arc.
+#[test]
+fn a_wall_on_an_arc_of_a_closed_curve_is_left_out() {
+    for joint in [None, Some(0), Some(2), Some(3)] {
+        for turned in [false, true] {
+            let what = format!("{joint:?}, {turned}");
+            let b = try_built(&half_rod_with_a_wall_on_its_arc(0.002, joint, turned))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(hairpins_of(&b), 1, "{what}: {:?}", b.notes);
+            let found = &b.findings;
+            assert!(found.list.is_empty(), "{what}: {:?}", found.list);
+            assert_eq!(counts(&b), [2, 2, 4, 6, 4], "{what}");
+            near(vol(&b), 22.5 * PI);
+        }
+    }
+    // wider than the file's 0.01 mm
+    for joint in [None, Some(0)] {
+        let e = try_built(&half_rod_with_a_wall_on_its_arc(0.02, joint, false))
+            .map(|b| b.notes)
+            .unwrap_err();
+        assert_eq!(e.name(), "radial_order", "{joint:?}: {e}");
     }
 }
 

@@ -139,17 +139,12 @@ impl Reading<'_> {
             return None;
         }
         // The same curve over the same interval: the two sides coincide exactly, and nothing
-        // is decided by how near two different curves come.
+        // is decided by how near two different curves come. That holds for a spline that closes
+        // on itself too: an arc that runs over its joint has no interval ([`Self::edge_feet`]),
+        // so the two arcs between two points never give the same one.
         let (cx, ix) = self.edge_span(x, budget, stop)?;
         let (cy, iy) = self.edge_span(y, budget, stop)?;
         if cx != cy || ix != iy {
-            return None;
-        }
-        // A bounded curve that closes on itself (a spline circle) gives one interval for both
-        // of its arcs between two points, so the same interval does not prove the same piece.
-        if let ParamDomain::Bounded(whole) = cx.domain()
-            && cx.point(whole.min()).distance(cx.point(whole.max())) <= allowance
-        {
             return None;
         }
         for &e in &closed {
