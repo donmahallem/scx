@@ -2298,6 +2298,8 @@ impl LoneEnd {
             frame,
             profile,
             levels,
+            cut_levels: [None; 2],
+            exits: Vec::new(),
             stands: stands.into_iter().collect(),
             supports,
             lids,
