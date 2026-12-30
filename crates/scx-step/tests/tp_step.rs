@@ -10726,6 +10726,16 @@ fn a_wall_goes_with_its_caps_its_holes_and_either_way_round() {
 /// A closed curve of radius `r` round the z axis at height `z`, from +x by +y: a circle, or, with
 /// a `joint`, one closed rational spline that begins and ends that many quarter turns round.
 fn rim(w: &mut W, r: f64, z: f64, joint: Option<usize>) -> u64 {
+    oval(w, r, z, joint, 1.0)
+}
+
+/// [`rim`], its half y < 0 stretched `below` times along y where it is a spline.
+fn oval(w: &mut W, r: f64, z: f64, joint: Option<usize>, below: f64) -> u64 {
+    oval_to(w, r, z, joint, below, 0.0)
+}
+
+/// [`oval`], a spline ending `gap` short of its start along y.
+fn oval_to(w: &mut W, r: f64, z: f64, joint: Option<usize>, below: f64, gap: f64) -> u64 {
     let Some(joint) = joint else {
         return w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
     };
@@ -10740,7 +10750,12 @@ fn rim(w: &mut W, r: f64, z: f64, joint: Option<usize>) -> u64 {
         (1, -1),
     ];
     let at: [(i32, i32); 9] = std::array::from_fn(|k| round[(k + 2 * joint) % 8]);
-    let pts = at.map(|(i, j)| w.pt([r * f64::from(i), r * f64::from(j), z]));
+    let mut pts = at.map(|(i, j)| {
+        let y = r * f64::from(j) * if j < 0 { below } else { 1.0 };
+        [r * f64::from(i), y, z]
+    });
+    pts[8][1] -= gap;
+    let pts = pts.map(|p| w.pt(p));
     let half = real(std::f64::consts::FRAC_1_SQRT_2);
     w.add(format!(
         "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.T.,.F.)\
@@ -10827,12 +10842,24 @@ fn a_cap_between_the_arcs_of_one_closed_curve_is_kept() {
 /// the flat side. The arcs lie on [`rim`]; the second is written from its end to its start,
 /// against the curve, where `turned`.
 fn half_rod_with_a_wall_on_its_arc(t: f64, joint: Option<usize>, turned: bool) -> Exchange {
+    half_rod_with_a_wall(t, joint, 1.0, turned, false)
+}
+
+/// [`half_rod_with_a_wall_on_its_arc`] with its arcs on an [`oval`], and with the round side on
+/// the top's own copy of the arc where `alone`, so that the wall alone uses the other.
+fn half_rod_with_a_wall(
+    t: f64,
+    joint: Option<usize>,
+    below: f64,
+    turned: bool,
+    alone: bool,
+) -> Exchange {
     let mut w = W::default();
     let (r, h) = (3.0, 5.0);
     let (up, x, out) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
     let [[a0, b0], [a1, b1]] =
         [0.0, h].map(|z| [[r, 0.0, z], [-r, 0.0, z]].map(|p| (w.vertex(p), p)));
-    let [low, high] = [0.0, h].map(|z| rim(&mut w, r, z, joint));
+    let [low, high] = [0.0, h].map(|z| oval(&mut w, r, z, joint, below));
     let mut arc = |a: u64, b: u64, on: u64, sense: &str| {
         w.add(format!("EDGE_CURVE('',#{a},#{b},#{on},{sense})"))
     };
@@ -10878,7 +10905,11 @@ fn half_rod_with_a_wall_on_its_arc(t: f64, joint: Option<usize>, turned: bool) -
             vec![
                 (foot, true),
                 (up_b, true),
-                (side_round, turned),
+                if alone {
+                    (side_top, false)
+                } else {
+                    (side_round, turned)
+                },
                 (up_a, false),
             ],
         ),
@@ -10925,6 +10956,214 @@ fn a_wall_on_an_arc_of_a_closed_curve_is_left_out() {
             .map(|b| b.notes)
             .unwrap_err();
         assert_eq!(e.name(), "radial_order", "{joint:?}: {e}");
+    }
+}
+
+/// The same where the closed spline is no circle, so that nothing but the spline is read.
+#[test]
+fn a_wall_on_an_arc_of_a_closed_oval_is_left_out() {
+    for joint in [Some(0), Some(2), Some(3)] {
+        for turned in [false, true] {
+            let b = built(&half_rod_with_a_wall(0.002, joint, 2.0, turned, false));
+            assert_eq!(hairpins_of(&b), 1, "{joint:?}, {turned}: {:?}", b.notes);
+            assert_eq!(counts(&b), [2, 2, 4, 6, 4], "{joint:?}, {turned}");
+            near(vol(&b), 22.5 * PI);
+        }
+    }
+}
+
+/// A wall is left out too where nothing but itself uses one of its sides: both its neighbours on
+/// the other, or one neighbour alone at the free border of a sheet.
+#[test]
+fn a_wall_with_one_side_of_its_own_is_left_out() {
+    for joint in [None, Some(0)] {
+        for turned in [false, true] {
+            let b = built(&half_rod_with_a_wall(0.002, joint, 1.0, turned, true));
+            assert_eq!(hairpins_of(&b), 1, "{joint:?}, {turned}: {:?}", b.notes);
+            assert_eq!(counts(&b), [2, 2, 4, 6, 4], "{joint:?}, {turned}");
+            near(vol(&b), 22.5 * PI);
+        }
+    }
+    let mut w = W::default();
+    let (up, x, y) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
+        .map(|[x, y]| [x, y, 0.0])
+        .map(|p| (w.vertex(p), p));
+    let edges = [0, 1, 2, 3].map(|k| w.line_edge(corners[k], corners[(k + 1) % 4], true));
+    let free = w.line_edge(corners[1], corners[2], true);
+    let rings = [1, 2].map(|k| {
+        let (v, [_, y0, _]) = corners[k];
+        let circle = w.circle([10.0, y0, 0.002], y, [0.0, 0.0, -1.0], 0.002);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+    });
+    let square = edges.map(|e| w.oe(e, true));
+    let square = w.bound(&square, true, true);
+    let plane = w.plane([0.0; 3], up, x);
+    let square = w.face(&[square], plane, true);
+    let uses = [
+        w.oe(edges[1], false),
+        w.oe(rings[0], true),
+        w.oe(free, true),
+        w.oe(rings[1], false),
+    ];
+    let bound = w.bound(&uses, true, true);
+    let axis = w.axis([10.0, 0.0, 0.002], y, [0.0, 0.0, -1.0]);
+    let round = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(0.002)));
+    let wall = w.face(&[bound], round, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{square},#{wall}))"));
+    let sheet = w.add(format!("SHELL_BASED_SURFACE_MODEL('sheet',(#{shell}))"));
+    let b = built(&w.file_in(&[sheet], 0.01, false));
+    assert_eq!(hairpins_of(&b), 1, "{:?}", b.notes);
+    assert_eq!(counts(&b), [1, 1, 1, 4, 4]);
+    near(sheet_area(&b), 100.0);
+}
+
+/// A wall along a rod's seam: both its sides are used by the one loop of the rod's round side.
+#[test]
+fn a_wall_along_a_seam_is_left_out() {
+    let (r, h, t) = (3.0, 5.0, 0.002);
+    let (up, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let mut w = W::default();
+    let [low, high] = [[r, 0.0, 0.0], [r, 0.0, h]].map(|p| (w.vertex(p), p));
+    let mut closed = |(v, [_, _, z]): (u64, V), at: f64, from: V, r: f64| {
+        let circle = w.circle([at, 0.0, z], up, from, r);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+    };
+    let rims = [low, high].map(|v| closed(v, 0.0, x, r));
+    let rings = [low, high].map(|v| closed(v, r + t, [-1.0, 0.0, 0.0], t));
+    let seams = [0, 1].map(|_| w.line_edge(low, high, true));
+    let axis = w.axis([0.0; 3], up, x);
+    let round = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(r)));
+    let axis = w.axis([r + t, 0.0, 0.0], up, [-1.0, 0.0, 0.0]);
+    let thin = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(t)));
+    let planes = [
+        w.plane([0.0; 3], [0.0, 0.0, -1.0], x),
+        w.plane([0.0, 0.0, h], up, x),
+    ];
+    let faces = [
+        (planes[0], vec![(rims[0], false), (rings[0], false)]),
+        (planes[1], vec![(rims[1], true), (rings[1], true)]),
+        (
+            round,
+            vec![
+                (rims[0], true),
+                (seams[0], true),
+                (rims[1], false),
+                (seams[1], false),
+            ],
+        ),
+        (
+            thin,
+            vec![
+                (rings[0], true),
+                (seams[1], true),
+                (rings[1], false),
+                (seams[0], false),
+            ],
+        ),
+    ]
+    .map(|(surface, uses)| {
+        let uses: Vec<u64> = uses.into_iter().map(|(e, on)| w.oe(e, on)).collect();
+        let bound = w.bound(&uses, true, true);
+        w.face(&[bound], surface, true)
+    });
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('rod',#{shell})"));
+    let b = built(&w.file_in(&[solid], 0.01, false));
+    assert_eq!(hairpins_of(&b), 1, "{:?}", b.notes);
+    assert_eq!(counts(&b), [2, 2, 3, 3, 2]);
+    near(vol(&b), 45.0 * PI);
+}
+
+/// A ball of radius 5 whose one face is bounded by its seam alone, the arc from pole to pole
+/// written as two edges on one [`oval`].
+fn ball_with_its_seam_twice(joint: Option<usize>, below: f64, turned: bool) -> Exchange {
+    let mut w = W::default();
+    let r = 5.0;
+    let [a, b] = [r, -r].map(|x| w.vertex([x, 0.0, 0.0]));
+    let seam = oval(&mut w, r, 0.0, joint, below);
+    let up = w.add(format!("EDGE_CURVE('',#{a},#{b},#{seam},.T.)"));
+    let back = if turned {
+        w.add(format!("EDGE_CURVE('',#{b},#{a},#{seam},.F.)"))
+    } else {
+        w.add(format!("EDGE_CURVE('',#{a},#{b},#{seam},.T.)"))
+    };
+    let uses = [w.oe(up, true), w.oe(back, turned)];
+    let bound = w.bound(&uses, true, true);
+    let frame = w.axis([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{frame},{})", real(r)));
+    let face = w.face(&[bound], sphere, true);
+    let shell = closed_shell(&mut w, &[face]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+    w.file_in(&[solid], 0.01, false)
+}
+
+/// A face bounded by its own seam alone is no wall, though its two edges are one arc: nothing
+/// else uses them.
+#[test]
+fn a_ball_whose_seam_is_written_as_two_edges_is_kept() {
+    for (joint, below) in [
+        (None, 1.0),
+        (Some(0), 1.0),
+        (Some(2), 1.0),
+        (Some(3), 1.0),
+        (Some(0), 2.0),
+        (Some(3), 2.0),
+    ] {
+        for turned in [false, true] {
+            let what = format!("{joint:?}, {below}, {turned}");
+            let b = built(&ball_with_its_seam_twice(joint, below, turned));
+            assert_eq!(hairpins_of(&b), 0, "{what}: {:?}", b.notes);
+            assert_eq!(counts(&b), [2, 2, 1, 3, 2], "{what}");
+            near(vol(&b), 500.0 * PI / 3.0);
+        }
+    }
+}
+
+/// A flat disk of radius 3 in a ring of radius 6, whose common rim closes only within the
+/// uncertainty: a spline from (3, 0) round to (3, -`gap`), and a second edge on it from there
+/// back to (3, 0).
+fn disk_in_a_ring_with_an_open_rim(gap: f64) -> Exchange {
+    let mut w = W::default();
+    let (r, up, x) = (3.0, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let [a, b, c] = [[r, 0.0], [r, -gap], [2.0 * r, 0.0]].map(|[x, y]| w.vertex([x, y, 0.0]));
+    let rim = oval_to(&mut w, r, 0.0, Some(0), 1.0, gap);
+    let round = w.add(format!("EDGE_CURVE('',#{a},#{b},#{rim},.T.)"));
+    let short = w.add(format!("EDGE_CURVE('',#{b},#{a},#{rim},.T.)"));
+    let outer = w.circle([0.0; 3], up, x, 2.0 * r);
+    let outer = w.add(format!("EDGE_CURVE('',#{c},#{c},#{outer},.T.)"));
+    let plane = w.plane([0.0; 3], up, x);
+    let inside = [w.oe(round, true), w.oe(short, true)];
+    let disk = w.bound(&inside, true, true);
+    let hole = [w.oe(short, false), w.oe(round, false)];
+    let hole = w.bound(&hole, false, true);
+    let edge = [w.oe(outer, true)];
+    let edge = w.bound(&edge, true, true);
+    let faces = [
+        w.face(&[disk], plane, true),
+        w.face(&[edge, hole], plane, true),
+    ];
+    let shell = w.add(format!("OPEN_SHELL('',({}))", list(&faces)));
+    let sheet = w.add(format!("SHELL_BASED_SURFACE_MODEL('disk',(#{shell}))"));
+    w.file_in(&[sheet], 0.01, false)
+}
+
+/// The edge over the gap of a rim that closes only within the uncertainty is not the whole rim
+/// a second time, so the disk between the two is no wall. The body itself still reads that edge
+/// as the whole rim, and its findings name the two.
+#[test]
+fn a_disk_whose_rim_closes_within_the_uncertainty_is_no_wall() {
+    for gap in [0.001, 0.005, 0.009] {
+        let b = try_built(&disk_in_a_ring_with_an_open_rim(gap))
+            .unwrap_or_else(|e| panic!("{gap}: {e}"));
+        assert_eq!(hairpins_of(&b), 0, "{gap}: {:?}", b.notes);
+        assert_eq!(counts(&b), [1, 1, 2, 3, 3], "{gap}");
+        assert!(
+            (b.findings.list.iter())
+                .any(|f| matches!(f, scx_check::Finding::EdgesWithinCoincidence { .. })),
+            "{gap}: {:?}",
+            b.findings.list
+        );
     }
 }
 
