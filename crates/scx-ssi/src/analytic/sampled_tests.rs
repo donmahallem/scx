@@ -343,7 +343,7 @@ fn a_cubic_profile_gives_a_helix_for_each_crossing() {
 
 /// A profile that ends just short of the radius reaches it there within the tolerance, whatever its kind and
 /// whether it crosses elsewhere: the helix at that end belongs to the answer. Farther off than the tolerance it
-/// does not, and one just past the radius crosses once near the end.
+/// does not, one that may be either goes the general way, and one just past the radius crosses once near the end.
 #[test]
 fn an_end_just_short_of_the_radius_is_a_helix_for_each_kind_of_profile() {
     let kinds: [(&str, usize, &[f64], f64); 3] = [
@@ -379,6 +379,14 @@ fn an_end_just_short_of_the_radius_is_a_helix_for_each_kind_of_profile() {
         let mut x = most.to_vec();
         x.push(RADIUS + 5.2e-6);
         assert_starts(starts(Proofs::Sample, degree, &x), &[first], kind);
+        // nearer to the tolerance than the surfaces are known to, on either side of it: not told
+        for by in [-5e-11, 5e-11] {
+            *x.last_mut().unwrap() = RADIUS + within().mm() + by;
+            // a straight profile has a rule of its own
+            if degree > 1 {
+                assert_eq!(starts(Proofs::Sample, degree, &x), None, "{kind}, {by:e}");
+            }
+        }
     }
     assert_eq!(told, 24);
     // the quadratic form is certified, and answers the same under proof, with weights too

@@ -257,6 +257,7 @@ fn heights(points: &[[f64; 3]], breaks: &[f64]) -> [Option<Vec<f64>>; 2] {
             range: Extent1d::new(min, max).unwrap(),
             window: [min, max],
             clear: RES,
+            told: RES,
             quadratic: None,
         };
         touches(&n, &at).map(|roots| roots.iter().map(|r| r.at.z).collect())

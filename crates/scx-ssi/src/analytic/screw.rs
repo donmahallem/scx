@@ -117,7 +117,7 @@ pub(super) fn screw_cylinder(
         // The span kind chooses the closed form up front: a conic's (or a degree-2 NURBS
         // profile's) rational quadratic spans by [`quadratic_crossings`] (row PF5320).
         let Some(spans) = straight_spans(g, at.range) else {
-            return quadratic_crossings(at, tol);
+            return quadratic_crossings(at);
         };
         let roots = crossings(&spans, at.o, at.k, at.radius, at.window, tol)?;
         // No crossing, and the profile clear of the radius by more than the tolerance over
@@ -140,6 +140,9 @@ pub(super) struct Asked {
     pub(super) range: Extent1d,
     pub(super) window: [f64; 2],
     pub(super) clear: f64,
+    /// The same without the net's distance from the definition, which the profile is part of:
+    /// farther from the radius the profile does not reach it within the tolerance.
+    pub(super) told: f64,
     /// A conic generator's exact rational quadratic arcs in its own parameter, or a NURBS
     /// generator of degree 2 ([`quadratic_crossings`]); `None` for any other.
     pub(super) quadratic: Option<NurbsCurve<3>>,
@@ -204,7 +207,7 @@ pub(super) fn helices(
         On::Definition => wall.bound(),
         On::Net => 0.0,
     };
-    let surfaces = 2.0 * ARC_SLACK * radius + misaligned + rounding + bound;
+    let surfaces = 2.0 * ARC_SLACK * radius + misaligned + rounding;
     let generator = sweep.generator();
     // perf: a conic's arcs are built once a pair (a few control points).
     let quadratic = match &generator {
@@ -218,7 +221,8 @@ pub(super) fn helices(
         radius,
         range,
         window: [lo, hi],
-        clear: tol + surfaces,
+        clear: tol + surfaces + bound,
+        told: tol + surfaces,
         quadratic,
     };
     let roots = roots(&generator, &asked)?;
@@ -422,7 +426,7 @@ pub(super) fn straight_spans(g: &Generator, range: Extent1d) -> Option<Vec<Span>
 /// part, by blossoming): a span lying within [`Asked::clear`] of the radius there (on the
 /// cylinder: a band of contact, not a helix) goes the general way, and so does a span near
 /// the radius with no crossing of its own, even where other spans cross (row PF5345).
-pub(super) fn quadratic_crossings(at: &Asked, tol: f64) -> Option<Vec<Root>> {
+pub(super) fn quadratic_crossings(at: &Asked) -> Option<Vec<Root>> {
     let n = at.quadratic.as_ref()?;
     let [lo, hi] = at.window;
     if !(lo < hi) || n.degree() != 2 {
@@ -578,7 +582,7 @@ pub(super) fn quadratic_crossings(at: &Asked, tol: f64) -> Option<Vec<Root>> {
     // crossing's sign after it and the opposite before (else a touch at a crease). So does the
     // window's end, where the profile heads for the radius.
     roots.sort_by(|(x, _), (y, _)| x.v.total_cmp(&y.v));
-    let (roots, ends) = with_ends(n, at, tol, roots)?;
+    let (roots, ends) = with_ends(n, at, roots)?;
     let profile = Profile { n, at };
     let through = |k: f64, after: f64| {
         let own = [(lo, ends[0]), (hi, ends[1])];

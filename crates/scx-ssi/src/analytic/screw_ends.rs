@@ -7,11 +7,10 @@
 //! the profile runs there says what it is:
 //!
 //! - **It heads for the radius and ends:** the wall reaches the cylinder at its edge, a helix
-//!   there where that is within the tolerance, though the distance never changes its sign.
-//!   Farther off there is none, also nearer than [`Asked::clear`]: the profile is the definition's
-//!   own, and what makes the clearance wider than the tolerance is the net's distance from it. The
-//!   roundings and the axes' offset in it, at most a thousandth of the tolerance or so, only move
-//!   where the tolerance ends.
+//!   there, though the distance never changes its sign. One that cannot be held within the
+//!   tolerance [`super::screw::helices`] sends the general way. Farther off than
+//!   [`Asked::told`] there is none, also nearer than [`Asked::clear`]: the profile is the
+//!   definition's own, and only its net may come nearer.
 //! - **It comes from the radius, or runs level:** followed inward it crosses close by, and that
 //!   crossing is the helix. Without one it turns back within the tolerance: a touch, for the
 //!   general way.
@@ -78,13 +77,12 @@ impl Profile<'_> {
 }
 
 /// `roots`, the crossings of the radius by the profile `n` inside the window in order, and the
-/// helices at the window's ends (module docs), an end farther off than `tol` none; and that slope
-/// at each end within [`Asked::clear`] of the radius. `None` (the general way) for an end that
-/// touches the radius, or meets it at a grazing angle ([`MIN_SINE`]).
+/// helices at the window's ends (module docs); and that slope at each end within
+/// [`Asked::clear`] of the radius. `None` (the general way) for an end that touches the radius,
+/// or meets it at a grazing angle ([`MIN_SINE`]).
 pub(super) fn with_ends(
     n: &NurbsCurve<3>,
     at: &Asked,
-    tol: f64,
     mut roots: Vec<Crossing>,
 ) -> Option<(Vec<Crossing>, [Option<f64>; 2])> {
     let profile = Profile { n, at };
@@ -132,7 +130,7 @@ pub(super) fn with_ends(
             return slope.map(|_| false);
         }
         if slope.is_some() && end.heads_out(outward) {
-            return Some(end.off.abs() <= tol);
+            return Some(end.off.abs() <= at.told);
         }
         next.is_some_and(|(r, _)| leads(end, r)).then_some(false)
     };

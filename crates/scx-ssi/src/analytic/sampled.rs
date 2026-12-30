@@ -65,7 +65,7 @@ pub(super) fn screw_cylinder(
                     .then_some(roots)
             }
             // A rational quadratic profile: the closed form in every mode (row PF5320).
-            None if at.quadratic.is_some() => quadratic_crossings(at, tol),
+            None if at.quadratic.is_some() => quadratic_crossings(at),
             None => sampled_roots(licence, g, at, tol),
         },
     );
@@ -178,7 +178,7 @@ fn sampled_roots(_: &Licence<'_>, g: &Generator, at: &Asked, tol: f64) -> Option
         };
         out.push((root, sine));
     }
-    let (out, _) = with_ends(n, at, tol, out)?;
+    let (out, _) = with_ends(n, at, out)?;
     if out.is_empty() && samples.iter().any(|&(_, d)| !(d.abs() > at.clear)) {
         return None;
     }
