@@ -349,8 +349,8 @@ struct PastOpening {
     /// The column's extent along the direction from the frame's origin.
     levels: [f64; 2],
     /// The parts of the column taken, where that is not all of it: past a NURBS face it
-    /// stands through (row `PF7262`), a cone's turned solid, or an opening's own flat faces
-    /// across from its floors or leaning to its run.
+    /// stands through (row `PF7262`), a cone's turned solid, an opening's own flat faces
+    /// across from its floors or leaning to its run, or its ceiling.
     stands: Vec<Support>,
     /// The material of the round's two faces at its end, carried on.
     supports: [Support; 2],
@@ -989,7 +989,7 @@ fn plan_at(
             .filter_map(|f| Quadric::of(body, f))
             .collect();
         let mut lid_faces: Vec<FaceId> = Vec::new();
-        let mut lids = Vec::new();
+        let (mut lids, mut stands) = (Vec::new(), Vec::new());
         for &g in &walls {
             let Some(gf) = body.face(g) else {
                 continue;
@@ -1026,10 +1026,22 @@ fn plan_at(
                         return Ok(None);
                     };
                     // a ceiling (a blind cut's end, where the opening is let into one of the
-                    // round's faces) bounds the fill from above: its own material lies over it
+                    // round's faces) bounds the fill from above: its own material lies over it.
+                    // Where a wall under it is flat, as a window's are, the opening ends there too,
+                    // and the round goes on over it (row PF11232); a hole's column is cut on through
+                    // the round, however little the hole nicks the face (#38102)
                     let ceiling = crate::cliff::outward_at(body, h, mid)
                         .is_some_and(|out| out.dot(d) < -SQUARE);
-                    lids.push(if ceiling { sp.turned_over() } else { sp });
+                    let flat = ceiling
+                        && neighbours_of(body, &[h]).iter().any(|g| {
+                            walls.contains(g)
+                                && matches!(Quadric::of(body, *g), Some(Quadric::Plane { .. }))
+                        });
+                    match (ceiling, flat) {
+                        (true, true) => stands.push(sp.turned_over()),
+                        (true, false) => lids.push(sp.turned_over()),
+                        (false, _) => lids.push(sp),
+                    }
                     lid_faces.push(h);
                 }
             }
@@ -1047,7 +1059,7 @@ fn plan_at(
             frame,
             profile,
             levels,
-            stands: Vec::new(),
+            stands,
             supports: [a, c],
             lids,
             beyond,

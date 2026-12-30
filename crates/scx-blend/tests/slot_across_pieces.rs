@@ -1801,3 +1801,126 @@ fn a_wall_that_touches_a_boss_at_its_foot_opens_nothing() {
         }
     }
 }
+
+/// The edges of `b` at height `z` along the circle of radius `r` about the z axis.
+fn ring_edges(b: &Brep, r: f64, z: f64) -> Vec<EdgeId> {
+    b.edges()
+        .filter(|e| match e.shape() {
+            scx_brep::EdgeShape::Curve { curve, interval } => [0.1, 0.5, 0.8].iter().all(|t| {
+                let p = curve.point(interval.evaluate(*t));
+                (fmath::hypot(p.x, p.y) - r).abs() < 1e-3 && (p.z - z).abs() < 1e-3
+            }),
+            scx_brep::EdgeShape::Collapsed => false,
+        })
+        .map(scx_brep::Edge::id)
+        .collect()
+}
+
+/// A circle that is blended: its radius, its height, and the round or chamfer with its size.
+type Along = (f64, f64, (bool, f64));
+
+/// The volume of `b` blended along the ring, or why it is refused.
+fn along(b: &Brep, (r, z, (round, size)): Along, s: &Settings) -> Result<f64, InsertError> {
+    let picks = ring_edges(b, r, z);
+    assert!(!picks.is_empty(), "no edge is picked");
+    let done = blended(b, &[asked(picks, round, size)], s)?.done.body;
+    sound("blended", &done);
+    Ok(vol(&done))
+}
+
+/// The truth: the `whole`, with nothing cut from it and its arcs true circles, blended along the ring
+/// and `tool` cut from it after.
+fn blend_then_cut(whole: &Brep, tool: &Brep, (r, z, (round, size)): Along) -> f64 {
+    let ask = [asked(ring_edges(whole, r, z), round, size)];
+    let first = blended(whole, &ask, &Settings::new()).unwrap();
+    vol(&cut(&first.done.body, tool))
+}
+
+/// What `ring` bounds, seen from the front with x to the right and z up, from y -3 to 3.
+fn seen_from_front(ring: Vec<scx_planar::Segment>) -> Brep {
+    let f = frame([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+    crate::sc::extrude_in(&f, ring, vec![], -3.0, 3.0)
+}
+
+/// The window 6 wide from under the foot to a ceiling that is round about an axis along y: 3.4 over the
+/// foot at the boss's wall.
+fn window_under_a_round_ceiling() -> Brep {
+    use crate::sc::{arc, line};
+    let c = [14.0, 34.5];
+    let (right, left) = (300.0_f64.sqrt(), 204.0_f64.sqrt());
+    let from = fmath::atan2(-right, 10.0);
+    let to = fmath::atan2(-left, -14.0);
+    seen_from_front(vec![
+        line([0.0, 7.0], [50.0, 7.0]),
+        line([50.0, 7.0], [50.0, 30.0]),
+        line([50.0, 30.0], [24.0, 30.0]),
+        line([24.0, 30.0], [24.0, c[1] - right]),
+        arc(c, 20.0, from, to - from),
+        line([0.0, c[1] - left], [0.0, 7.0]),
+    ])
+}
+
+/// A round higher than a window goes on over it, also where the window's ceiling is round and so no
+/// flat face ends it: only the window is cut from the round again, not what lies over the ceiling.
+/// The boss's seam lies in the window, across from it and beside it. With the disc's seam across from
+/// the window the window is not filled yet, and the round is refused with a size that fits under it.
+#[test]
+fn a_round_goes_on_over_a_window_with_a_round_ceiling() {
+    let ring = (20.0, 12.0, (true, 6.0));
+    let window = window_under_a_round_ceiling();
+    let truth = blend_then_cut(&boss_on_disc(0.0, 0.0), &window, ring);
+    for (disc, boss) in [(0.0, 0.0), (0.0, 180.0), (90.0, 40.0), (180.0, 0.0)] {
+        let body = cut(&boss_on_disc(disc, boss), &window);
+        for proofs in MODES {
+            let v = along(&body, ring, &Settings::new().with_proofs(proofs));
+            let held = match &v {
+                Ok(v) => (v - truth).abs() < 1e-4,
+                Err(InsertError::Geom {
+                    cause: scx_blend::GeomError::OverflowsSideEdge { fits, .. },
+                    ..
+                }) => disc == 180.0 && (3.0..3.4).contains(fits),
+                Err(_) => false,
+            };
+            assert!(
+                held,
+                "seams at {disc} and {boss}, {proofs:?}: {v:?} for {truth}"
+            );
+        }
+    }
+}
+
+/// The cut up through the disc into the boss that is flat on one side and round on the other.
+fn cut_flat_and_round() -> Brep {
+    union(
+        &block([17.0, -3.0, 7.0], [6.0, 3.0, 8.0]),
+        &with_cx(|cx| {
+            let f = frame([20.0, 0.0, 7.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            scx_make::cylinder(&f, mm(3.0), mm(8.0), cx).unwrap().body
+        }),
+    )
+}
+
+/// Beside a cut that is flat on one side and round on the other the round goes on over its ceiling
+/// from both. That is so with the boss's seam in the cut; with the seam elsewhere the ordinary blend's
+/// refusal is not one that the filled part answers yet, and it stands.
+#[test]
+fn a_round_goes_on_over_a_cut_with_a_flat_and_a_round_side() {
+    let ring = (20.0, 12.0, (true, 6.0));
+    let cutter = cut_flat_and_round();
+    let truth = blend_then_cut(&boss_on_disc(0.0, 0.0), &cutter, ring);
+    for (disc, boss) in [(0.0, 0.0), (0.0, 180.0), (90.0, 40.0), (180.0, 0.0)] {
+        let body = cut(&boss_on_disc(disc, boss), &cutter);
+        for proofs in MODES {
+            let v = along(&body, ring, &Settings::new().with_proofs(proofs));
+            let held = match &v {
+                Ok(v) => (v - truth).abs() < 1e-4,
+                Err(InsertError::Unrolled { .. }) => boss != 0.0,
+                Err(_) => false,
+            };
+            assert!(
+                held,
+                "seams at {disc} and {boss}, {proofs:?}: {v:?} for {truth}"
+            );
+        }
+    }
+}
