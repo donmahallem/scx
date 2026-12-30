@@ -2796,8 +2796,31 @@ struct NewFace {
     /// Whether its blend may add material.
     adds: bool,
     /// The box of its blend there: of it and what it runs on, the edge or the corner's vertex, as the
-    /// material lies between the two and a face at a slant has it outside its own box.
+    /// material lies between the two and a face at a slant has it outside its own box. `None`, near
+    /// everything, where a wall is not [`straight_across`]: the material reaches past both there.
     bounds: Option<Extent3d>,
+}
+
+/// Whether both faces at the edge `e` are straight in a section square to it: flat ones, and a cylinder
+/// or a cone along a circle about its own axis. In a ball, a ring or a bore along the edge the wall bows
+/// out between the edge and the blend's far line, past the box of the two.
+fn straight_across(body: &Brep, e: EdgeId) -> bool {
+    let circle = body.edge(e).is_some_and(|e| {
+        matches!(
+            e.shape(),
+            scx_brep::EdgeShape::Curve {
+                curve: Curve::Circle(_),
+                ..
+            }
+        )
+    });
+    faces_of(body, e).into_iter().all(|f| {
+        body.face(f).is_some_and(|f| match f.surface() {
+            Surface::Plane(_) => true,
+            Surface::Cylinder(_) | Surface::Cone(_) => circle,
+            _ => false,
+        })
+    })
 }
 
 /// The faces of the blends `made` on `filled`, and of their `corners`. A convex edge's blend only takes
@@ -2843,7 +2866,10 @@ fn new_faces(
         faces.push(NewFace { edge, adds, bounds });
     };
     for f in made {
-        let on = filled.edge(f.edge).and_then(scx_brep::Edge::bounding_box);
+        let on = filled
+            .edge(f.edge)
+            .filter(|e| straight_across(filled, e.id()))
+            .and_then(scx_brep::Edge::bounding_box);
         push(Some(f.edge), !convex(f.edge)?, f.face, on);
     }
     for c in corners {
@@ -2852,6 +2878,7 @@ fn new_faces(
             (adds, on) = (false, v.bounding_box());
             for e in v.edges() {
                 adds |= !convex(e.id())?;
+                on = on.filter(|_| straight_across(filled, e.id()));
             }
         }
         for &f in &c.faces {
@@ -2949,7 +2976,11 @@ fn short_of_others(
                 if j == i || !own {
                     continue;
                 }
-                own = inside(&piece, p.beyond, m, cx)? != Some(true);
+                // not told whose it is: the refusal stands, also where a shared wall leaves out what follows
+                let Some(theirs_too) = inside(&piece, p.beyond, m, cx)? else {
+                    return Ok(None);
+                };
+                own = !theirs_too;
                 if p.walls.iter().any(|w| plan.walls.contains(w)) {
                     continue;
                 }
@@ -4600,6 +4631,135 @@ pub(crate) mod tests {
                 over.failed::<()>(ErrorKind::Exhausted, defect, cx),
                 Err(InsertError::Exhausted(_))
             ));
+        });
+    }
+
+    /// Two openings that share a wall: what the first one's column would take before the second is the
+    /// second's to cut. Where it is not told whose a piece is, nothing is cut: with any one of the
+    /// questions left without an answer, the second one's piece is in no cut.
+    #[test]
+    fn a_piece_not_told_to_be_another_openings_is_in_no_cut() {
+        let block = |at: [f64; 3], size: [f64; 3], cx: &mut Cx<'_>| {
+            let (z, x) = (Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0));
+            let f = Frame::new(Point3::new(at[0], at[1], at[2]), z, x).unwrap();
+            scx_make::block(&f, size.map(Length::from_mm), cx)
+                .unwrap()
+                .body
+        };
+        in_cx(|cx| {
+            let first = block([0.0; 3], [2.0; 3], cx);
+            let second = block([6.0, 0.0, 0.0], [2.0; 3], cx);
+            let out = boolean(&first, &second, BooleanOp::Union, cx).unwrap().body;
+            // flush with their tops, so what is left of it without a piece is open there
+            let tool = block([-1.0; 3], [10.0, 4.0, 3.0], cx);
+            // the first one's filling reaches a little into the second one's piece
+            let reaches = block([6.0, 0.0, 0.0], [1.0, 2.0, 2.0], cx);
+            let fills = [vec![first.clone(), reaches], vec![second.clone()]];
+            let wall = first.faces().next().unwrap().id();
+            let theirs = Point3::new(7.5, 1.0, 1.0);
+            let plans = [Point3::new(1.0, 1.0, 1.0), theirs].map(|beyond| {
+                let side = |a: [f64; 2], b: [f64; 2]| {
+                    Segment::line(Point2::new(a[0], a[1]), Point2::new(b[0], b[1]))
+                };
+                let c = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+                let ring = (0..4).map(|i| side(c[i], c[(i + 1) % 4])).collect();
+                let behind = || Support::Behind {
+                    origin: Point3::ORIGIN,
+                    x: Vec3::new(1.0, 0.0, 0.0),
+                    y: Vec3::new(0.0, 1.0, 0.0),
+                    half: 1.0,
+                    from: 0.0,
+                    to: 1.0,
+                };
+                PastOpening {
+                    frame: Frame::WORLD,
+                    profile: Region::new(ring, Vec::new(), cx.doc.resolution()).unwrap(),
+                    levels: [0.0, 1.0],
+                    stands: Vec::new(),
+                    supports: [behind(), behind()],
+                    lids: Vec::new(),
+                    beyond,
+                    tolerance: 1e-6,
+                    walls: vec![wall],
+                    both: false,
+                    caps: Vec::new(),
+                    rest: Vec::new(),
+                    gives: Vec::new(),
+                }
+            });
+            let stop = cx.stop;
+            // whether the cuts leave the second one's piece alone; `None` where nothing is cut
+            let leaves = |cx: &mut Cx<'_>| {
+                let mut m = Meter::new(cx, 0, false, None).unwrap();
+                let cuts = short_of_others(&out, tool.clone(), &fills, (&plans, 0), &mut m, cx);
+                cuts.unwrap()
+            };
+            let clear = |cuts: &[Brep], cx: &mut Cx<'_>| {
+                let mut m = Meter::new(cx, 0, false, None).unwrap();
+                cuts.iter()
+                    .all(|c| inside(c, theirs, &mut m, cx).unwrap() == Some(false))
+            };
+            let mut all = None;
+            let n = steps(stop, "bodyq", || all = leaves(cx));
+            let all = all.unwrap();
+            assert!(all.len() == 2 && clear(&all, cx), "{} cuts", all.len());
+            assert!(n >= 3, "{n} questions");
+            let mut refused = 0;
+            for i in 0..n {
+                let fails = fail_after(stop, ("bodyq", i));
+                let cuts = leaves(cx);
+                assert!(!fails.waits(), "question {i}");
+                drop(fails);
+                match cuts {
+                    None => refused += 1,
+                    Some(cuts) => assert!(clear(&cuts, cx), "question {i} without an answer"),
+                }
+            }
+            assert!(refused > 0);
+        });
+    }
+
+    /// Which walls are straight in a section square to the edge: flat ones, and a cylinder round its
+    /// axis. A groove along the edge and a ball bow out past the box of a blend's face and its edge.
+    #[test]
+    fn a_wall_that_bows_out_across_its_edge_has_no_box() {
+        let mm = Length::from_mm;
+        let (disc, rims, ..) = bitten_disc(true);
+        assert!(!rims.is_empty() && rims.iter().all(|&e| straight_across(&disc, e)));
+        in_cx(|cx| {
+            let slab = scx_make::block(&Frame::WORLD, [mm(20.0), mm(20.0), mm(10.0)], cx)
+                .unwrap()
+                .body;
+            assert!(slab.edges().all(|e| straight_across(&slab, e.id())));
+            let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+            let along = Frame::new(Point3::new(-1.0, 10.0, 12.0), x, z).unwrap();
+            let bar = scx_make::cylinder(&along, mm(5.0), mm(22.0), cx)
+                .unwrap()
+                .body;
+            let ball = scx_make::sphere(
+                &Frame::new(Point3::new(10.0, 10.0, 12.0), z, x).unwrap(),
+                mm(5.0),
+                cx,
+            )
+            .unwrap()
+            .body;
+            for (tool, bowed) in [(bar, 2), (ball, 1)] {
+                let body = boolean(&slab, &tool, BooleanOp::Subtract, cx).unwrap().body;
+                // the ball's seam is no edge to blend: it goes down to the pole
+                let on_top = |e: &scx_brep::Edge<'_>| {
+                    e.ends().into_iter().all(|v| {
+                        body.vertex(v)
+                            .is_some_and(|v| (v.point().z - 10.0).abs() < 1e-9)
+                    })
+                };
+                let found: Vec<EdgeId> = body
+                    .edges()
+                    .filter(|e| on_top(e) && !straight_across(&body, e.id()))
+                    .map(scx_brep::Edge::id)
+                    .collect();
+                // a seam at the rim may part it
+                assert!((bowed..=bowed + 1).contains(&found.len()), "{found:?}");
+            }
         });
     }
 

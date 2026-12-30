@@ -2652,6 +2652,30 @@ fn a_window_not_read_beside_a_foot_is_refused_by_name() {
     }
 }
 
+/// The blend that such a refusal turns down was made, and its work counts once: a chamfer that is refused
+/// costs about what one a little smaller costs that is built, not twice that.
+#[test]
+fn a_blend_turned_down_beside_an_opening_is_counted_once() {
+    let body = cut(&boss_on_disc(180.0, 180.0), &window_under_a_cone());
+    let work = |size: f64| {
+        let (doc, settings) = (Document::default(), Settings::new());
+        let (mut scratch, stop) = (Scratch::new(), Stop::new());
+        let asks = [asked(boss_foot_edges(&body), false, size)];
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        let done = scx_blend::blend_with(&body, &asks, &BlendOptions::default(), &mut cx);
+        (done, scratch.charged() + scratch.unreported())
+    };
+    let (low, built) = work(2.2);
+    assert!(low.is_ok(), "{:?}", low.err());
+    let (high, refused) = work(2.5);
+    assert!(
+        matches!(high, Err(InsertError::BesideOpening { .. })),
+        "{:?}",
+        high.err()
+    );
+    assert!(2 * refused < 3 * built, "{refused} against {built}");
+}
+
 /// `b` turned half round the z axis.
 fn half_turned(b: &Brep) -> Brep {
     use scx_num::vector3d::{Point3, Vec3};
@@ -3266,6 +3290,55 @@ fn a_window_in_a_round_room_takes_the_ceilings_blend_before_it() {
                 ]
             };
             let case = format!("room of {r}, seam {seam}");
+            out.extend(before_and_after(&case, (&whole, &win), of));
+        }
+    }
+    assert!(out.is_empty(), "{out:#?}");
+}
+
+/// A rib whose back is hollowed out along its foot, before a wall with a window. The hollow bows out
+/// between the edge and the blend's far line, so the rib's blend reaches past the box of its face and its
+/// edge. The window's column comes to that part alone, and leaves it, wherever the hollow's seam lies.
+#[test]
+fn a_window_before_a_hollowed_rib_leaves_the_blend_behind_it_alone() {
+    // the hollow's radius is 6 and its axis 4 over the plate's top at z 5
+    let back = -15.772 + 20f64.sqrt();
+    let win = block([0.5, 8.5, 5.0], [2.0, 14.5, 1.0]);
+    let foot = |b: &Brep, y: f64| -> Vec<EdgeId> {
+        b.edges()
+            .filter(|e| match e.shape() {
+                scx_brep::EdgeShape::Curve { curve, interval } => {
+                    [0.0, 0.3, 0.7, 1.0].iter().all(|t| {
+                        let p = curve.point(interval.evaluate(*t));
+                        (p.y - y).abs() < 1e-6 && (p.z - 5.0).abs() < 1e-6
+                    })
+                }
+                scx_brep::EdgeShape::Collapsed => false,
+            })
+            .map(scx_brep::Edge::id)
+            .collect()
+    };
+    let mut out = Vec::new();
+    for seam in [0.0_f64, 90.0, 200.0] {
+        let (y, z) = (fmath::cos(seam.to_radians()), fmath::sin(seam.to_radians()));
+        let hollow = frame([-50.0, -15.772, 9.0], [1.0, 0.0, 0.0], [0.0, y, z]);
+        let hollow = with_cx(|cx| {
+            scx_make::cylinder(&hollow, mm(6.0), mm(100.0), cx)
+                .unwrap()
+                .body
+        });
+        let rib = cut(&block([-40.0, -12.5, 5.0], [80.0, 12.5, 20.0]), &hollow);
+        let plate = block([-40.0, -30.0, 0.0], [80.0, 86.0, 5.0]);
+        let wall = block([-35.0, 14.0, 5.0], [70.0, 8.0, 20.0]);
+        let whole = union(&union(&rib, &plate), &wall);
+        for (near, behind) in [(false, 8.0), (false, 10.0), (true, 9.0)] {
+            let of = |b: &Brep| {
+                let at = [foot(b, 14.0), foot(b, back)];
+                assert!(at.iter().all(|e| !e.is_empty()));
+                let [here, there] = at;
+                vec![asked(here, near, 5.0), asked(there, false, behind)]
+            };
+            let case = format!("round {near} and {behind} behind the rib, seam {seam}");
             out.extend(before_and_after(&case, (&whole, &win), of));
         }
     }
