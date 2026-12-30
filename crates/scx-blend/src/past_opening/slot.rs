@@ -47,7 +47,7 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_planar::{Region, Segment};
 use scx_surface::blend::Section;
 
-use super::lone_piece::{BesideWhy, Forms, Side, about, allowance, resolved};
+use super::lone_piece::{BesideWhy, Feet, Forms, Side, about, allowance, resolved};
 use super::{
     FIND, MARGIN, PastOpening, Quadric, Step, alike, constant, end_onward, faces_of, free_ends,
 };
@@ -802,7 +802,7 @@ fn read_pairs(
             continue;
         };
         let mut reader = Reader::new(body, forms, budget);
-        let slot = reader.slot((a, b, way), (&a.ask.size, reach), cx)?;
+        let slot = reader.slot((a, b, way), reach, cx)?;
         // one that is read, and one the blend passes under whose ends along the run are not (a
         // floor that steps): the ordinary blend would stop at either wall, and may end wrong
         if reader.guessed && (slot.is_some() || reader.under) {
@@ -894,7 +894,7 @@ fn open_end(
     if n.dot(end.onward) <= FIND {
         return Ok(());
     }
-    let Some((sides, rails)) = reader.rails_at(end, [n0, n1], (reach, near), cx)? else {
+    let Some((sides, rails)) = reader.rails_at(end, [n0, n1], near, cx)? else {
         return Ok(());
     };
     let square = |a: Vec3, b: Vec3| a.dot(b).abs() <= TRUE;
@@ -1066,7 +1066,7 @@ impl Reader<'_> {
     fn slot(
         &mut self,
         (a, b, way): (&End<'_>, &End<'_>, Way),
-        (size, reach): (&crate::Size, f64),
+        reach: f64,
         cx: &Cx<'_>,
     ) -> Step<Slot> {
         let body = self.body;
@@ -1137,7 +1137,10 @@ impl Reader<'_> {
             Err(x) if stops(x.kind()) => return Err(InsertError::Plan(x)),
             Ok(_) | Err(_) => return Ok(None),
         };
-        let Some(corners) = about(&sides, a.onward, (size, reach), bend) else {
+        let Some(size) = Feet::of(a.ask, a.edge, a.faces, &sides) else {
+            return Ok(None);
+        };
+        let Some(corners) = about(&sides, a.onward, size, bend) else {
             return Ok(None);
         };
         // what goes on over a ceiling is left out by a blend that ends on the walls
@@ -1327,7 +1330,7 @@ impl Reader<'_> {
         &mut self,
         end: &End<'_>,
         normals: [Vec3; 2],
-        (reach, near): (f64, f64),
+        near: f64,
         cx: &Cx<'_>,
     ) -> Step<([Side; 2], [Vec3; 2])> {
         let mut sides: Vec<Side> = Vec::with_capacity(2);
@@ -1345,9 +1348,9 @@ impl Reader<'_> {
         let Ok(sides) = <[Side; 2]>::try_from(sides) else {
             return Ok(None);
         };
-        let by = (&end.ask.size, reach);
-        let corners = about(&sides, end.onward, by, Bend::Concave);
-        let rails = corners.and_then(|corners| rails(&sides, &corners));
+        let rails = Feet::of(end.ask, end.edge, end.faces, &sides)
+            .and_then(|by| about(&sides, end.onward, by, Bend::Concave))
+            .and_then(|corners| rails(&sides, &corners));
         Ok(rails.map(|rails| (sides, rails)))
     }
 
@@ -1407,7 +1410,7 @@ impl Reader<'_> {
             Err(x) if stops(x.kind()) => return Err(InsertError::Plan(x)),
             Ok(_) | Err(_) => return Ok(false),
         }
-        let Some((_, rails)) = self.rails_at(end, [n0, n1], (reach, near), cx)? else {
+        let Some((_, rails)) = self.rails_at(end, [n0, n1], near, cx)? else {
             return Ok(false);
         };
         let found = self.ceilings(end, (n, rails), (Some(other), None), (near, fine), cx)?;
@@ -2660,7 +2663,8 @@ mod tests {
                     on: Carrier::Line(y, 0.0),
                 };
                 let sides = [Side::Flat(z), Side::Flat(x)];
-                let corners = about(&sides, y, (&ask.size, 6.0), Bend::Concave).unwrap();
+                let feet = Feet::of(&ask, edge, [top; 2], &sides).unwrap();
+                let corners = about(&sides, y, feet, Bend::Concave).unwrap();
                 let rail = rails(&sides, &corners).unwrap()[1];
                 assert!((rail - z * 6.0).length() < 1e-9, "{rail:?}");
                 // from -0.48 round the bottom to the window's far side
