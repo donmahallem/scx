@@ -1120,6 +1120,7 @@ fn join_hanging_edges(
     // Walled: a wall carried on past its stretch carries its hanging edges on with it (a seam),
     // each to the junction on its curve's own continuation.
     let mut carried: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut matched: BTreeSet<EdgeId> = BTreeSet::new();
     for (curve, interval, forward) in path.iter().take(count.saturating_sub(1)) {
         let p = curve.point(if *forward {
             interval.max()
@@ -1128,6 +1129,9 @@ fn join_hanging_edges(
         });
         let mut at = None;
         for &(e, v) in hanging {
+            if matched.contains(&e) {
+                continue;
+            }
             let g = draft.edge(e).ok_or_else(|| absent(e.into()))?;
             let EdgeShape::Curve {
                 curve: c,
@@ -1158,6 +1162,7 @@ fn join_hanging_edges(
                         interval: span,
                     };
                     draft.vertex_mut(v).ok_or_else(|| absent(v.into()))?.point = p;
+                    matched.insert(e);
                     carried.insert(e);
                     match at {
                         None => at = Some(v),
@@ -1174,6 +1179,7 @@ fn join_hanging_edges(
             let far = if ends_e[0] == v { ends_e[1] } else { ends_e[0] };
             let j = match draft.vertex(far) {
                 Some(x) if far != v && (x.record().point - p).length() <= work.tol => {
+                    matched.insert(e);
                     cut_off.insert(e);
                     far
                 }
@@ -1182,6 +1188,7 @@ fn join_hanging_edges(
                         return Ok(None);
                     };
                     // The part reaching `v` goes; seams of both walls may meet there.
+                    matched.insert(e);
                     cut_off.insert(if ends_e[0] == v { e } else { rest });
                     j
                 }
@@ -1839,13 +1846,27 @@ fn carrier_meets(
         _ => None,
     };
     let line_circle = |p: Point2, d: Vec2, c: Point2, r: f64| {
-        let u = d * (1.0 / d.length());
-        let foot = p + u * (c - p).dot(u);
+        let len = d.length();
+        let u = d * (1.0 / len);
+        let proj = (c - p).dot(u);
+        let foot = p + u * proj;
         let h = foot.distance(c);
         if h > r + zone {
             return Some(Vec::new());
         }
         if (h - r).abs() <= zone {
+            // The infinite line is tangent to the circle at `foot`; if the segment itself stays
+            // strictly outside the circle's `zone` band, they do not touch.
+            let near_end = if proj < 0.0 {
+                Some(p)
+            } else if proj > len {
+                Some(p + d)
+            } else {
+                None
+            };
+            if near_end.is_some_and(|ep| ep.distance(c) > r + zone) {
+                return Some(Vec::new());
+            }
             return None;
         }
         let s = (r * r - h * h).sqrt();
@@ -1857,7 +1878,15 @@ fn carrier_meets(
             if cross == 0.0 {
                 let n = d.length();
                 let off = ((q - p).x * d.y - (q - p).y * d.x).abs() / n;
-                return (off > zone).then(Vec::new);
+                if off > zone {
+                    return Some(Vec::new());
+                }
+                // Collinear segments that do not overlap along their shared line within `zone`
+                // do not run along each other.
+                let u = d * (1.0 / n);
+                let t0 = (q - p).dot(u);
+                let t1 = (q + e - p).dot(u);
+                return (t0.max(t1) < -zone || t0.min(t1) > n + zone).then(Vec::new);
             }
             let t = ((q - p).x * e.y - (q - p).y * e.x) / cross;
             Some(vec![p + d * t])
@@ -2704,5 +2733,128 @@ mod tests {
         let stopped = crossings_of(loops, res, &mut all, &stop, true);
         assert!(matches!(stopped, Err(LocalError::Stopped)));
         assert_eq!(all.used(), u64::from(n) * 3 + 1);
+    }
+
+    /// Disjoint segments that happen to lie on the same infinite line or whose infinite line is
+    /// tangent to a distant circle do not touch or run along each other: `carrier_meets` must
+    /// return `Some(vec![])` rather than `None` (which aborts `find_crossings` / `resolve_face`).
+    #[test]
+    fn carrier_meets_ignores_disjoint_collinear_and_distant_tangent_segments() {
+        let zone = 1e-6;
+        // Two collinear line segments on y = 10, separated by a 4 mm gap (x in [10, 20] vs [-2, 6]).
+        let la = Segment::line(Point2::new(10.0, 10.0), Point2::new(20.0, 10.0));
+        let ca = Curve::Line(
+            scx_curve::Line::new(Point3::new(10.0, 10.0, 0.0), Vec3::new(10.0, 0.0, 0.0)).unwrap(),
+        );
+        let lb = Segment::line(Point2::new(-2.0, 10.0), Point2::new(6.0, 10.0));
+        let cb = Curve::Line(
+            scx_curve::Line::new(Point3::new(-2.0, 10.0, 0.0), Vec3::new(8.0, 0.0, 0.0)).unwrap(),
+        );
+        assert_eq!(
+            carrier_meets((&la, &ca), (&lb, &cb), zone),
+            Some(Vec::new()),
+            "disjoint collinear segments 4 mm apart must not abort carrier_meets"
+        );
+
+        // Line segment on y = 5, x in [10, 20], whose infinite line is tangent at (1, 5) to a
+        // circle centred at (1, 8) of radius 3 (9 mm away from the segment).
+        let lc = Segment::line(Point2::new(10.0, 5.0), Point2::new(20.0, 5.0));
+        let cc = Curve::Line(
+            scx_curve::Line::new(Point3::new(10.0, 5.0, 0.0), Vec3::new(10.0, 0.0, 0.0)).unwrap(),
+        );
+        let circle = Segment::circle(Point2::new(1.0, 8.0), 3.0, Sense::Forward);
+        let ccirc = Curve::Circle(
+            Circle::new(
+                Frame::new(Point3::new(1.0, 8.0, 0.0), Vec3::Z, Vec3::X).unwrap(),
+                Length::from_mm(3.0),
+                Sense::Forward,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            carrier_meets((&lc, &cc), (&circle, &ccirc), zone),
+            Some(Vec::new()),
+            "line segment 9 mm from tangency foot must not abort carrier_meets"
+        );
+
+        // Overlapping collinear segments and a segment actually tangent to the circle must still
+        // return `None`.
+        let overlap = Segment::line(Point2::new(15.0, 10.0), Point2::new(25.0, 10.0));
+        let coverlap = Curve::Line(
+            scx_curve::Line::new(Point3::new(15.0, 10.0, 0.0), Vec3::new(10.0, 0.0, 0.0)).unwrap(),
+        );
+        assert_eq!(carrier_meets((&la, &ca), (&overlap, &coverlap), zone), None);
+        let touching = Segment::line(Point2::new(0.0, 5.0), Point2::new(5.0, 5.0));
+        let ctouching = Curve::Line(
+            scx_curve::Line::new(Point3::new(0.0, 5.0, 0.0), Vec3::new(5.0, 0.0, 0.0)).unwrap(),
+        );
+        assert_eq!(
+            carrier_meets((&touching, &ctouching), (&circle, &ccirc), zone),
+            None
+        );
+    }
+
+    /// A hanging edge already split at an earlier junction of a multi-piece meet path must not
+    /// be re-visited and split a second time at a subsequent junction.
+    #[test]
+    fn join_hanging_edges_does_not_rematch_already_split_edge() {
+        let doc = Document::default();
+        let res = doc.resolution();
+        let mut d = Draft::new();
+        let v_start = d
+            .add_vertex(VertexRecord::new(Point3::new(0.0, 0.0, 0.0)))
+            .unwrap();
+        let v_end = d
+            .add_vertex(VertexRecord::new(Point3::new(3.0, 0.0, 0.0)))
+            .unwrap();
+        let v_far = d
+            .add_vertex(VertexRecord::new(Point3::new(1.0, -5.0, 0.0)))
+            .unwrap();
+        let v_inner = d
+            .add_vertex(VertexRecord::new(Point3::new(1.0, 1.0, 0.0)))
+            .unwrap();
+        // Hanging edge from v_far (1,-5,0) to v_inner (1,1,0) — so `ends[1] == v_inner`.
+        let h_curve = Curve::Line(
+            scx_curve::Line::new(Point3::new(1.0, -5.0, 0.0), Vec3::new(0.0, 6.0, 0.0)).unwrap(),
+        );
+        let h_edge = d
+            .add_edge(EdgeGeom::new(
+                EdgeShape::Curve {
+                    curve: h_curve,
+                    interval: Extent1d::new(0.0, 1.0).unwrap(),
+                },
+                [v_far, v_inner],
+            ))
+            .unwrap();
+        // 3-piece path with interior junctions p0 = (1, 0, 0) and p1 = (1, -2, 0), both lying
+        // on the hanging edge's carrier line: p0 splits h_edge, leaving the kept half covering p1.
+        let seg = |a: Point3, b: Point3| -> Piece {
+            (
+                Curve::Line(scx_curve::Line::new(a, b - a).unwrap()),
+                Extent1d::new(0.0, 1.0).unwrap(),
+                true,
+            )
+        };
+        let path = vec![
+            seg(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)),
+            seg(Point3::new(1.0, 0.0, 0.0), Point3::new(1.0, -2.0, 0.0)),
+            seg(Point3::new(1.0, -2.0, 0.0), Point3::new(3.0, 0.0, 0.0)),
+        ];
+        let (body, _) = Draft::new().finish(&doc).unwrap();
+        let mut budget = Budget::unlimited();
+        let stop = Stop::new();
+        let mut work = Work::new(&body, res, &mut budget, &stop);
+        let joined = join_hanging_edges(
+            &mut d,
+            &path,
+            &[(h_edge, v_inner)],
+            [v_start, v_end],
+            [1.0, 1.0],
+            &mut work,
+        )
+        .unwrap();
+        let joined = joined.expect("already-split hanging edge should not be split a second time");
+        assert_eq!(joined.chain.len(), 4);
+        assert_eq!(joined.cut_off.len(), 1);
     }
 }
