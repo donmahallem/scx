@@ -309,8 +309,11 @@ pub(super) fn tests_12_14(
                 Err(v) => return v.answer().map(Some),
             };
             if let Some([from, to]) = stretch {
-                let beside = [(over.min(), from), (to, over.max())];
-                let real = beside.into_iter().filter(|(a, b)| a < b);
+                let (x, y) = (over.min(), over.max());
+                let beside = [(x, y.min(from)), (x.max(to), y)];
+                let real = beside
+                    .into_iter()
+                    .filter(|&(a, b)| a < b && (a > x || b < y));
                 sides.extend(real.filter_map(|(a, b)| Extent1d::new(a, b)));
             }
         }

@@ -864,9 +864,9 @@ impl ShapeCheck {
             }
             if self.tight_stop(end, radius_tol) {
                 log.fail(ShapeTest::Radius, at, true, budget)?;
-            } else {
-                log.note(ShapeTest::Radius, Undecided::Touch { at });
+                return Ok((None, true));
             }
+            log.note(ShapeTest::Radius, Undecided::Touch { at });
             return Ok((None, false));
         }
         // the radius vanishes at a stopped end (`C''` does not); where it does not
@@ -906,8 +906,10 @@ impl ShapeCheck {
             let cleared = Self::cleared(&local, end, from, reach, radius_tol, budget, stop)?;
             Ok((Some(cleared), bent))
         } else {
-            log.fail(ShapeTest::Radius, at, true, budget)?;
-            Ok((None, bent))
+            if !bent {
+                log.fail(ShapeTest::Radius, at, true, budget)?;
+            }
+            Ok((None, true))
         }
     }
 
@@ -1683,7 +1685,7 @@ fn check_passed_sides(
     let mut left = vec![initial];
     while let Some((x, y, s)) = left.pop() {
         for (a, b) in [(x, y.min(s[0])), (x.max(s[1]), y)] {
-            if a >= b {
+            if !a.is_finite() || !b.is_finite() || a >= b || (a == x && b == y) {
                 continue;
             }
             let side = Run::between(scan.curve, a, b, scan.domain, scan.edge);
@@ -3997,5 +3999,85 @@ mod tests {
         };
         assert!(unsmooth_corners(&c(0.0)).is_empty());
         assert_eq!(unsmooth_corners(&c(1.0)), vec![1.0]);
+    }
+
+    /// A `Pass::Stretch` that touches or does not shrink the remaining side must terminate
+    /// rather than re-queuing the same interval until budget exhaustion (both Prove and Sample).
+    #[test]
+    fn passed_stretch_that_does_not_shrink_side_terminates() {
+        // Hairpin cubic with speed well above `tol` everywhere, and tight radius around t = 0.5.
+        let c = NurbsCurve::new(
+            KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap(),
+            vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [10.0, 0.05, 0.0],
+                [0.0, 0.05, 0.0],
+            ],
+            None,
+        )
+        .unwrap();
+        let check = ShapeCheck {
+            curve: Arc::new(c),
+            ends: [EndSupport::Free; 2],
+            res: Resolution::DEFAULT,
+        };
+        for proofs in [Proofs::Prove, Proofs::Sample] {
+            let mut budget = Budget::new(200_000);
+            let mut asks = 0usize;
+            let mut pass = |test: ShapeTest, _at: f64, _: &mut Budget| {
+                if test == ShapeTest::Radius {
+                    asks += 1;
+                    // Boundary 0.5 lies inside the tight region, so the left side [0.0, 0.5]
+                    // still fails test 14 and gets the same non-shrinking stretch back.
+                    Ok(Pass::Stretch([0.5, 0.6]))
+                } else {
+                    Ok(Pass::No)
+                }
+            };
+            let res = check
+                .run_passing_in(proofs, &mut pass, &mut budget, &Stop::new())
+                .settle_with(|_| {});
+            assert!(
+                matches!(res, Ok((ShapeVerdict::Passes, _))),
+                "{proofs:?}: non-shrinking Pass::Stretch failed after {asks} asks: {res:?}"
+            );
+        }
+    }
+
+    /// A single-run curve with a tight straight stop reports one test-14 failure under
+    /// `failures()` and honors `Pass::Run` under `run_passing()`.
+    #[test]
+    fn tight_straight_stop_reports_one_failure_per_run_and_honors_pass_run() {
+        let check = Stopped {
+            e: 0.0,
+            k: 200.0,
+            long: 1.0,
+            weights: [1.0; 5],
+            at: [0.0; 3],
+            reversed: false,
+        }
+        .check();
+        let all = check
+            .failures(&mut Budget::new(200_000), &Stop::new())
+            .unwrap();
+        let radius_fails: Vec<f64> = all
+            .iter()
+            .filter_map(|&(t, at)| (t == ShapeTest::Radius).then_some(at))
+            .collect();
+        assert_eq!(
+            radius_fails,
+            vec![0.0],
+            "single-run curve should report one test-14 failure, got {all:?}"
+        );
+        let (verdict, passed) = check
+            .run_passing(
+                &mut |test, _| test == ShapeTest::Radius,
+                &mut Budget::new(200_000),
+                &Stop::new(),
+            )
+            .unwrap();
+        assert_eq!(verdict, ShapeVerdict::Passes);
+        assert_eq!(passed, vec![(ShapeTest::Radius, 0.0)]);
     }
 }
