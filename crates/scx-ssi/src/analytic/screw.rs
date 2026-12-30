@@ -53,7 +53,8 @@ use scx_nurbs_surface::ParamAxis;
 use scx_surface::{Cylinder, Definition, Generator, Motion, Procedural, Surface};
 
 use super::coaxial::{Form, Revolution};
-use super::screw_touch::touches;
+use super::screw_ends::with_ends;
+use super::screw_touch::{Profile, touches};
 use super::{Contact, GivenPcurve, Intersection, IntersectionCurve};
 
 /// Bisection steps per crossing of a height: enough to reach the last bit of a parameter.
@@ -410,8 +411,8 @@ pub(super) fn straight_spans(g: &Generator, range: Extent1d) -> Option<Vec<Span>
 /// `sum (e . w_i P_i - w_i (e . o + radius)) B_i(s)`.
 ///
 /// A root at a break between spans is one crossing where the distance runs the same way on
-/// both sides; opposite (a touch at a crease) goes the general way. A root a rounding past
-/// the window's end, by at most `tol` in space, is that end's helix. No root only where every
+/// both sides; opposite (a touch at a crease) goes the general way. An end of the window within
+/// [`Asked::clear`] of the radius is read by [`with_ends`]. No root only where every
 /// span reaching into the window keeps its control points farther than [`Asked::clear`] from
 /// the radius, on one side (the hull); `None` (the general way) for a profile off a
 /// half-plane, a grazing crossing ([`MIN_SINE`]), a near-root the hull does not part, or more
@@ -456,11 +457,11 @@ pub(super) fn quadratic_crossings(at: &Asked, tol: f64) -> Option<Vec<Root>> {
     let eo = e.dot(at.o - Point3::ORIGIN);
     let dot = |p: &[f64; 3]| e.x * p[0] + e.y * p[1] + e.z * p[2];
     let point = |v: f64| n.point(v, Approach::Above).ok().map(Point3::from_array);
-    let (p_lo, p_hi) = (point(lo)?, point(hi)?);
     // Each root: its parameter, point and the sign of the distance's slope there.
     let mut roots: Vec<(Root, f64)> = Vec::new();
-    // Each span near the radius in the window with no crossing of its own: its ends.
-    let mut uncrossed: Vec<([f64; 2], f64)> = Vec::new();
+    // Each span near the radius in the window with no crossing of its own: its ends, whether each
+    // is near the radius, and the distance's sign inside.
+    let mut uncrossed: Vec<([(f64, bool); 2], f64)> = Vec::new();
     let edge = 1e-12;
     for (span, w) in spans.iter().zip(breaks.windows(2)) {
         let (&[(q0, w0), (q1, w1), (q2, w2)], &[k0, k1]) = (span.as_slice(), w) else {
@@ -513,6 +514,15 @@ pub(super) fn quadratic_crossings(at: &Asked, tol: f64) -> Option<Vec<Root>> {
                 continue;
             }
             let s = s.clamp(0.0, 1.0);
+            // A rounding past the window's end is at it, farther on is no crossing of the window's.
+            let mut v = k0 + (k1 - k0) * s;
+            if v < lo || v > hi {
+                let end = if v < lo { lo } else { hi };
+                if (v - end).abs() > edge * (1.0 + end.abs()) {
+                    continue;
+                }
+                v = end;
+            }
             // The slope of the distance along the profile, and its sine against the
             // profile's own direction: `P' = (A' W - A W') / W^2`.
             let b = [(1.0 - s) * (1.0 - s), 2.0 * s * (1.0 - s), s * s];
@@ -528,16 +538,7 @@ pub(super) fn quadratic_crossings(at: &Asked, tol: f64) -> Option<Vec<Root>> {
             if !(sine.abs() > MIN_SINE) {
                 return None;
             }
-            let mut v = k0 + (k1 - k0) * s;
-            let mut p = point(v)?;
-            // At the window's ends: within `tol` in space it is that end's helix.
-            if v < lo || v > hi {
-                let (end, pe) = if v < lo { (lo, p_lo) } else { (hi, p_hi) };
-                if (p - pe).length() > tol {
-                    continue;
-                }
-                (v, p) = (end, pe);
-            }
+            let p = point(v)?;
             // The same crossing seen from the span on the break's other side.
             if let Some((_, other)) = roots
                 .iter()
@@ -564,33 +565,43 @@ pub(super) fn quadratic_crossings(at: &Asked, tol: f64) -> Option<Vec<Root>> {
             crossed = true;
         }
         if !near && !crossed {
-            // The distance's sign inside the span, which has no root there.
-            let mid = 0.25 * (c[0] + 2.0 * c[1] + c[2]);
-            uncrossed.push(([k0, k1], mid));
+            // The distance's sign inside the span's part in the window, which has no root there.
+            let s = 0.5 * (s0 + s1);
+            let by = |d: f64| d.abs() <= at.clear;
+            let ends = [(k0.max(lo), by(rho[0])), (k1.min(hi), by(rho[2]))];
+            uncrossed.push((ends, blossom(c, s, s)));
         }
     }
-    // A span near the radius with no crossing is the general way's, unless a crossing at
-    // its break (found from the span on the other side) is what brings it near: its other
-    // root is then real, and inside the span it would have been found. The crossing must go
-    // through, the distance on this span's side of the break having the crossing's sign
-    // after it and the opposite before (else a touch at a crease).
+    // A span near the radius with no crossing is the general way's, unless a crossing at each of
+    // its ends that is near (found from the span on the other side, or close beyond) is what
+    // brings it there. The crossing must go through, the distance on this span's side having the
+    // crossing's sign after it and the opposite before (else a touch at a crease). So does the
+    // window's end, where the profile heads for the radius.
+    roots.sort_by(|(x, _), (y, _)| x.v.total_cmp(&y.v));
+    let (roots, ends) = with_ends(n, at, tol, roots)?;
+    let profile = Profile { n, at };
     let through = |k: f64, after: f64| {
-        roots.iter().any(|(r, slope)| {
-            (r.v - k).abs() <= edge * (1.0 + k.abs()) && slope.signum() == after.signum()
-        })
+        let own = [(lo, ends[0]), (hi, ends[1])];
+        let own = own.iter().filter(|(v, _)| *v == k).filter_map(|x| x.1);
+        own.chain(
+            roots
+                .iter()
+                .filter(|(r, _)| point(k).is_some_and(|p| profile.leads((p, 0.0), r)))
+                .map(|&(_, slope)| slope),
+        )
+        .any(|slope| slope.signum() == after.signum())
     };
-    if uncrossed
-        .iter()
-        .any(|&([k0, k1], mid)| mid == 0.0 || !(through(k0, mid) || through(k1, -mid)))
-    {
+    let told = |&([(k0, near0), (k1, near1)], mid): &([(f64, bool); 2], f64)| {
+        let (before, after) = (near0 && through(k0, mid), near1 && through(k1, -mid));
+        mid != 0.0 && (before || after) && before == near0 && after == near1
+    };
+    if !uncrossed.iter().all(told) || (roots.is_empty() && !uncrossed.is_empty()) {
         return None;
     }
     if roots.len() > MAX_ROOTS {
         return None;
     }
-    let mut roots: Vec<Root> = roots.into_iter().map(|(r, _)| r).collect();
-    roots.sort_by(|x, y| x.v.total_cmp(&y.v));
-    Some(roots)
+    Some(roots.into_iter().map(|(r, _)| r).collect())
 }
 
 /// A crossing of the radius by the profile, at the parameter `v` and the point `at`.
