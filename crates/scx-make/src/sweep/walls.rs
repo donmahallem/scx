@@ -1191,19 +1191,22 @@ fn oblique_crossing(
         };
         super::along::without_tips(&mut hull, &tips);
         // the cheap rule first; a piece carrying the chain both ways may still revolve
-        // it unfolded, decided exactly (`unfolded`, kc-make9), the carried sign kept
+        // it unfolded, decided exactly (`unfolded`, kc-make9), the carried sign kept.
+        // Only fall back when this arc piece itself carries the profile both ways, not
+        // when it uniformly reverses an earlier piece's crossing sign.
         sign = match super::along::one_way(piece, normal, (&hull, &tips), sign, *f) {
             Ok(s) => s,
             Err(e) => match *piece {
                 Piece::Arc { centre, axis, .. }
-                    if unfolded(
-                        chain,
-                        (place.at, place.ex, place.ey),
-                        centre,
-                        axis.as_vec(),
-                        resolution,
-                        ctx.zone,
-                    ) =>
+                    if super::along::one_way(piece, normal, (&hull, &tips), 0.0, *f).is_err()
+                        && unfolded(
+                            chain,
+                            (place.at, place.ex, place.ey),
+                            centre,
+                            axis.as_vec(),
+                            resolution,
+                            ctx.zone,
+                        ) =>
                 {
                     sign
                 }
@@ -1935,7 +1938,7 @@ impl Plan {
         let capped = capped(path, closed, zone, lever);
         let MitredAndAxes { past, axes } =
             collect_mitred_and_axes(profile, path, &joints, &stations, &capped, ctx)?;
-        if let (false, Some(lp)) = (open, loops.first_mut()) {
+        if let (false, false, Some(lp)) = (oblique, open, loops.first_mut()) {
             split_touches(lp, &axes);
         }
         // a lone bend's whole circles seamed where their caps stand farthest apart (PF3540)
@@ -5437,5 +5440,85 @@ mod tests {
         let square = reach(&[half], (0.0, 1e-16), zone);
         assert!((1e-16..1.1e-16).contains(&square), "{square}");
         assert_eq!(reach(&[half], (0.0, 0.0), zone), 0.0);
+    }
+
+    /// An oblique circular region that stays millimetres clear of an arc piece's axis must not
+    /// be split by `split_touches` (which projects and normalizes `-u` assuming a square plane).
+    #[test]
+    fn oblique_circle_clear_of_arc_axis_is_not_split() {
+        let doc = Document::default();
+        let res = doc.resolution();
+        let circle = Region::new(
+            vec![Segment::circle(Point2::new(8.0, 20.0), 2.0, Sense::Forward)],
+            Vec::new(),
+            res,
+        )
+        .unwrap();
+        let path = Path::new(
+            &[Piece::Arc {
+                centre: Point3::ORIGIN,
+                axis: UnitVec3::Z,
+                start: Point3::new(10.0, 0.0, 0.0),
+                angle: core::f64::consts::FRAC_PI_4,
+            }],
+            res,
+        )
+        .unwrap();
+        let n = Vec3::new(0.6, 0.6, 0.28_f64.sqrt());
+        let ex = Vec3::new(-0.8, 0.45, 0.6 * 0.28_f64.sqrt() / 0.8);
+        let frame = Frame::new(Point3::new(10.0, 0.0, 0.0), n, ex).unwrap();
+        let plan = Plan::new(Profile::Region(&circle), &[], &frame, &path, doc).unwrap();
+        assert_eq!(
+            plan.loops[0].segments.len(),
+            1,
+            "tilted circle 5+ mm off the axis was falsely split into {} segments",
+            plan.loops[0].segments.len()
+        );
+    }
+
+    /// An arc piece that reverses an oblique profile's crossing sign (folding back through the
+    /// previous piece) must be refused with `LawFault::Crossing`, not rescued by `unfolded`.
+    #[test]
+    fn oblique_arc_reversing_crossing_sign_is_refused() {
+        let doc = Document::default();
+        let res = doc.resolution();
+        let chain = Polycurve::new(
+            vec![Segment::line(
+                Point2::new(15.0, 0.0),
+                Point2::new(18.0, 0.0),
+            )],
+            res,
+        )
+        .unwrap();
+        let path = Path::new(
+            &[
+                Piece::Line {
+                    from: Point3::ORIGIN,
+                    to: Point3::new(0.0, 10.0, 0.0),
+                },
+                Piece::Arc {
+                    centre: Point3::new(10.0, 10.0, 0.0),
+                    axis: -UnitVec3::Z,
+                    start: Point3::new(0.0, 10.0, 0.0),
+                    angle: core::f64::consts::FRAC_PI_4,
+                },
+            ],
+            res,
+        )
+        .unwrap();
+        let s = core::f64::consts::FRAC_1_SQRT_2;
+        let frame =
+            Frame::new(Point3::ORIGIN, Vec3::new(s, -s, 0.0), Vec3::new(s, s, 0.0)).unwrap();
+        let res = Plan::new(Profile::Chain(&chain), &[], &frame, &path, doc);
+        assert!(
+            matches!(
+                res,
+                Err(MakeError::Refused(Refusal::Law(
+                    super::super::LawFault::Crossing { .. }
+                )))
+            ),
+            "expected LawFault::Crossing on reversed arc piece, got {:?}",
+            res.map(|p| (p.oblique, p.crossing, p.runs.len()))
+        );
     }
 }
