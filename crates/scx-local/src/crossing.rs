@@ -2776,6 +2776,16 @@ mod tests {
             Some(Vec::new()),
             "line segment 9 mm from tangency foot must not abort carrier_meets"
         );
+        // Same check on the far end (`proj > len`): segment on y = 5, x in [-20, -10].
+        let ld = Segment::line(Point2::new(-20.0, 5.0), Point2::new(-10.0, 5.0));
+        let cd = Curve::Line(
+            scx_curve::Line::new(Point3::new(-20.0, 5.0, 0.0), Vec3::new(10.0, 0.0, 0.0)).unwrap(),
+        );
+        assert_eq!(
+            carrier_meets((&ld, &cd), (&circle, &ccirc), zone),
+            Some(Vec::new()),
+            "line segment ending 11 mm before tangency foot must not abort carrier_meets"
+        );
 
         // Overlapping collinear segments and a segment actually tangent to the circle must still
         // return `None`.
@@ -3126,6 +3136,75 @@ mod tests {
                 join_hanging_edges(&mut d, &path, &[(e, v_in)], [v0, v1], [1.0, 1.0], &mut work)
                     .unwrap();
             assert!(got.is_none());
+        }
+
+        // 4. Two hanging edges meeting at the same junction (1, 0, 0): one carried with
+        // `ends[0] == v_a` and one split across the junction, merged onto one junction vertex.
+        {
+            let mut d = Draft::new();
+            let v0 = d
+                .add_vertex(VertexRecord::new(Point3::new(0.0, 0.0, 0.0)))
+                .unwrap();
+            let v1 = d
+                .add_vertex(VertexRecord::new(Point3::new(2.0, 0.0, 0.0)))
+                .unwrap();
+            let v_a = d
+                .add_vertex(VertexRecord::new(Point3::new(1.0, 1.0, 0.0)))
+                .unwrap();
+            let v_far_a = d
+                .add_vertex(VertexRecord::new(Point3::new(1.0, 3.0, 0.0)))
+                .unwrap();
+            let ea = d
+                .add_edge(EdgeGeom::new(
+                    EdgeShape::Curve {
+                        curve: Curve::Line(
+                            scx_curve::Line::new(
+                                Point3::new(1.0, 1.0, 0.0),
+                                Vec3::new(0.0, 2.0, 0.0),
+                            )
+                            .unwrap(),
+                        ),
+                        interval: Extent1d::new(0.0, 1.0).unwrap(),
+                    },
+                    [v_a, v_far_a],
+                ))
+                .unwrap();
+            let v_far_b = d
+                .add_vertex(VertexRecord::new(Point3::new(1.0, 0.0, -3.0)))
+                .unwrap();
+            let v_b = d
+                .add_vertex(VertexRecord::new(Point3::new(1.0, 0.0, 2.0)))
+                .unwrap();
+            let eb = d
+                .add_edge(EdgeGeom::new(
+                    EdgeShape::Curve {
+                        curve: Curve::Line(
+                            scx_curve::Line::new(
+                                Point3::new(1.0, 0.0, -3.0),
+                                Vec3::new(0.0, 0.0, 5.0),
+                            )
+                            .unwrap(),
+                        ),
+                        interval: Extent1d::new(0.0, 1.0).unwrap(),
+                    },
+                    [v_far_b, v_b],
+                ))
+                .unwrap();
+            let mut budget = Budget::unlimited();
+            let stop = Stop::new();
+            let mut work = Work::new(&body, res, &mut budget, &stop);
+            let got = join_hanging_edges(
+                &mut d,
+                &path,
+                &[(ea, v_a), (eb, v_b)],
+                [v0, v1],
+                [1.0, -1.0],
+                &mut work,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(got.chain, vec![v0, v_a, v1]);
+            assert_eq!(got.cut_off.len(), 1);
         }
     }
 
