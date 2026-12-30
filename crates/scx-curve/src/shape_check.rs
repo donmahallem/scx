@@ -4080,4 +4080,164 @@ mod tests {
         assert_eq!(verdict, ShapeVerdict::Passes);
         assert_eq!(passed, vec![(ShapeTest::Radius, 0.0)]);
     }
+
+    /// `horner_scalar`, `Run::between`, `ScanLog`, and `Ended::from` behave as expected.
+    #[test]
+    fn horner_scalar_run_between_and_scan_log_behave_as_expected() {
+        let u = Ivl::new(2.0, 2.0);
+        assert_eq!(horner_scalar(&[], u), Ivl::from(0.0));
+        // 1 + 2u + 3u^2 at u = 2 -> enclosed around 17
+        let val = horner_scalar(&[Ivl::from(1.0), Ivl::from(2.0), Ivl::from(3.0)], u);
+        assert!(
+            val.lo <= 17.0 && 17.0 <= val.hi && val.hi - val.lo < 1e-12,
+            "{val:?}"
+        );
+
+        let c = Curve::Nurbs(Arc::new(
+            NurbsCurve::new(
+                KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+                vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                None,
+            )
+            .unwrap(),
+        ));
+        assert_eq!(
+            Run::between(&c, 0.0, 1.0, (0.0, 1.0), 1e-12).inner,
+            [false, false]
+        );
+        assert_eq!(
+            Run::between(&c, 0.2, 1.0, (0.0, 1.0), 1e-12).inner,
+            [true, false]
+        );
+        assert_eq!(
+            Run::between(&c, 0.0, 0.8, (0.0, 1.0), 1e-12).inner,
+            [false, true]
+        );
+        assert_eq!(
+            Run::between(&c, 0.2, 0.8, (0.0, 1.0), 1e-12).inner,
+            [true, true]
+        );
+
+        // `ScanLog` in `first_only` mode: `Pass::Stretch` returns `Some` only for Radius,
+        // `kept == false` skips `passed`, `Pass::No` ends with Verdict, `note` keeps first.
+        let mut passed = Vec::new();
+        let mut pass = |test: ShapeTest, at: f64, _: &mut Budget| {
+            Ok(match test {
+                ShapeTest::Radius => Pass::Stretch([at - 0.1, at + 0.1]),
+                ShapeTest::Speed => Pass::Run,
+                _ => Pass::No,
+            })
+        };
+        let mut log = ScanLog {
+            sink: FailSink {
+                all: None,
+                pass: &mut pass,
+                passed: &mut passed,
+            },
+            first_undecided: None,
+        };
+        assert!(log.first_only());
+        let mut budget = Budget::unlimited();
+        assert_eq!(
+            log.fail(ShapeTest::Radius, 0.5, true, &mut budget).ok(),
+            Some(Some([0.4, 0.6]))
+        );
+        assert_eq!(
+            log.fail(ShapeTest::Speed, 0.3, false, &mut budget).ok(),
+            Some(None)
+        );
+        assert_eq!(log.sink.passed.as_slice(), &[(ShapeTest::Radius, 0.5)]);
+        let ended = log
+            .fail(ShapeTest::Kink, 0.5, true, &mut budget)
+            .err()
+            .unwrap();
+        assert_eq!(
+            ended.answer().unwrap(),
+            ShapeVerdict::Fails {
+                test: ShapeTest::Kink,
+                at: 0.5
+            }
+        );
+        log.note(ShapeTest::Speed, Undecided::AtThreshold);
+        log.note(ShapeTest::Radius, Undecided::Touch { at: 0.2 });
+        assert_eq!(
+            log.first_undecided,
+            Some((ShapeTest::Speed, Undecided::AtThreshold))
+        );
+        assert!(matches!(
+            Ended::from(PropertyError::Stopped).answer(),
+            Err(PropertyError::Stopped)
+        ));
+    }
+
+    /// `control_polygon`, `check_end_poles`, and `collect_runs` compute bounds, respect stopped
+    /// end poles, and collect breaks/cuts with corner failures.
+    #[test]
+    fn control_polygon_end_poles_and_collect_runs_behave_as_expected() {
+        let mut budget = Budget::unlimited();
+        let stop = Stop::new();
+        // Degree-2 curve with a sharp kink at interior knot 1.0 (multiplicity 2).
+        let c = NurbsCurve::new(
+            KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0]).unwrap(),
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [2.0, 2.0, 0.0],
+            ],
+            None,
+        )
+        .unwrap();
+        let (pts, lo, hi) = control_polygon(&c, &mut budget, &stop).unwrap();
+        assert_eq!(pts.len(), 5);
+        assert_eq!(lo, Point3::new(0.0, 0.0, 0.0));
+        assert_eq!(hi, Point3::new(2.0, 2.0, 0.0));
+
+        // Coincident start poles are flagged unless `stops[0]` is true.
+        let dup_start = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        ];
+        let mut all = Vec::new();
+        let mut passed = Vec::new();
+        let mut no_pass = |_, _, _: &mut Budget| Ok(Pass::No);
+        let mut log = ScanLog {
+            sink: FailSink {
+                all: Some(&mut all),
+                pass: &mut no_pass,
+                passed: &mut passed,
+            },
+            first_undecided: None,
+        };
+        assert!(
+            check_end_poles(&dup_start, (0.0, 1.0), [true, false], &mut log, &mut budget).is_ok()
+        );
+        assert!(log.sink.all.as_deref().unwrap().is_empty());
+        assert!(
+            check_end_poles(
+                &dup_start,
+                (0.0, 1.0),
+                [false, false],
+                &mut log,
+                &mut budget
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            log.sink.all.as_deref().unwrap(),
+            &[(ShapeTest::StartPoles, 0.0)]
+        );
+
+        // `collect_runs` cuts at the kink at 1.0 and records it in `all` and `breaks`.
+        log.sink.all.as_deref_mut().unwrap().clear();
+        let curve = Curve::Nurbs(Arc::new(c));
+        let (cuts, breaks) = collect_runs(&curve, (0.0, 2.0), &mut log, &mut budget, &stop)
+            .ok()
+            .unwrap();
+        assert_eq!(cuts, vec![0.0, 1.0, 2.0]);
+        assert_eq!(breaks.at, vec![1.0]);
+        assert_eq!(log.sink.all.as_deref().unwrap(), &[(ShapeTest::Kink, 1.0)]);
+    }
 }
