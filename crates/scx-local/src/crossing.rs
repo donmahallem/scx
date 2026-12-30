@@ -2857,4 +2857,346 @@ mod tests {
         assert_eq!(joined.chain.len(), 4);
         assert_eq!(joined.cut_off.len(), 1);
     }
+
+    /// `hanging_edges` collects non-lens edges incident on `inner` vertices without duplicates.
+    #[test]
+    fn hanging_edges_collects_unique_non_lens_edges() {
+        let mut d = Draft::new();
+        let v0 = d
+            .add_vertex(VertexRecord::new(Point3::new(0.0, 0.0, 0.0)))
+            .unwrap();
+        let v1 = d
+            .add_vertex(VertexRecord::new(Point3::new(1.0, 0.0, 0.0)))
+            .unwrap();
+        let v2 = d
+            .add_vertex(VertexRecord::new(Point3::new(0.0, 2.0, 0.0)))
+            .unwrap();
+        let line = |a: Point3, b: Point3| EdgeShape::Curve {
+            curve: Curve::Line(scx_curve::Line::new(a, b - a).unwrap()),
+            interval: Extent1d::new(0.0, 1.0).unwrap(),
+        };
+        let e_lens = d
+            .add_edge(EdgeGeom::new(
+                line(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)),
+                [v0, v1],
+            ))
+            .unwrap();
+        let e_hang = d
+            .add_edge(EdgeGeom::new(
+                line(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 2.0, 0.0)),
+                [v0, v2],
+            ))
+            .unwrap();
+        let e_chord = d
+            .add_edge(EdgeGeom::new(
+                line(Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 2.0, 0.0)),
+                [v1, v2],
+            ))
+            .unwrap();
+        // Both v0 and v2 are in `inner`: `e_hang` touches both, so it must appear only once;
+        // `e_lens` is in `lens` so it is excluded; `e_chord` touches v2 so it is included once.
+        let inner = BTreeSet::from([v0, v2]);
+        let lens = BTreeSet::from([e_lens]);
+        let got = hanging_edges(&d, &inner, &lens).unwrap();
+        assert_eq!(got.len(), 2);
+        let ids: BTreeSet<EdgeId> = got.iter().map(|&(e, _)| e).collect();
+        assert_eq!(ids, BTreeSet::from([e_hang, e_chord]));
+    }
+
+    /// `split_hanging_on_path` splits a path piece at a strict interior crossing for both
+    /// forward and reversed pieces, and leaves endpoint-only crossings unsplit.
+    #[test]
+    fn split_hanging_on_path_splits_interior_crossings_in_both_directions() {
+        let doc = Document::default();
+        let res = doc.resolution();
+        let (body, _) = Draft::new().finish(&doc).unwrap();
+        let mut d = Draft::new();
+        let va = d
+            .add_vertex(VertexRecord::new(Point3::new(1.0, -2.0, 0.0)))
+            .unwrap();
+        let vb = d
+            .add_vertex(VertexRecord::new(Point3::new(1.0, 2.0, 0.0)))
+            .unwrap();
+        let vc = d
+            .add_vertex(VertexRecord::new(Point3::new(0.0, -2.0, 0.0)))
+            .unwrap();
+        let vd = d
+            .add_vertex(VertexRecord::new(Point3::new(0.0, 2.0, 0.0)))
+            .unwrap();
+        let mk_edge = |d: &mut Draft, a: Point3, b: Point3, ends: [VertexId; 2]| {
+            d.add_edge(EdgeGeom::new(
+                EdgeShape::Curve {
+                    curve: Curve::Line(scx_curve::Line::new(a, b - a).unwrap()),
+                    interval: Extent1d::new(0.0, 1.0).unwrap(),
+                },
+                ends,
+            ))
+            .unwrap()
+        };
+        let e_mid = mk_edge(
+            &mut d,
+            Point3::new(1.0, -2.0, 0.0),
+            Point3::new(1.0, 2.0, 0.0),
+            [va, vb],
+        );
+        let e_end = mk_edge(
+            &mut d,
+            Point3::new(0.0, -2.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+            [vc, vd],
+        );
+        let base_curve = Curve::Line(
+            scx_curve::Line::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0)).unwrap(),
+        );
+        for forward in [true, false] {
+            let mut path = vec![(
+                base_curve.clone(),
+                Extent1d::new(0.0, 1.0).unwrap(),
+                forward,
+            )];
+            let mut budget = Budget::unlimited();
+            let stop = Stop::new();
+            let mut work = Work::new(&body, res, &mut budget, &stop);
+            // Endpoint-only crossing does not split.
+            assert!(split_hanging_on_path(&d, &mut path, &[(e_end, vd)], &mut work).unwrap());
+            assert_eq!(path.len(), 1);
+            // Strict interior crossing at x = 1.0 (t = 0.25) splits into two ordered pieces.
+            assert!(split_hanging_on_path(&d, &mut path, &[(e_mid, vb)], &mut work).unwrap());
+            assert_eq!(path.len(), 2);
+            if forward {
+                assert!((path[0].1.max() - 0.25).abs() < 1e-12);
+                assert!((path[1].1.min() - 0.25).abs() < 1e-12);
+            } else {
+                assert!((path[0].1.min() - 0.25).abs() < 1e-12);
+                assert!((path[1].1.max() - 0.25).abs() < 1e-12);
+            }
+        }
+    }
+
+    /// `join_hanging_edges` handles whole-edge removal when `far` is at the junction,
+    /// carrying a walled hanging edge along its continuation, and rejects unmatched hanging edges.
+    #[test]
+    fn join_hanging_edges_covers_whole_cut_carried_and_unmatched() {
+        let doc = Document::default();
+        let res = doc.resolution();
+        let (body, _) = Draft::new().finish(&doc).unwrap();
+        let seg = |a: Point3, b: Point3| -> Piece {
+            (
+                Curve::Line(scx_curve::Line::new(a, b - a).unwrap()),
+                Extent1d::new(0.0, 1.0).unwrap(),
+                true,
+            )
+        };
+        let path = vec![
+            seg(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)),
+            seg(Point3::new(1.0, 0.0, 0.0), Point3::new(2.0, 0.0, 0.0)),
+        ];
+
+        // 1. Far vertex coincides with junction (1, 0, 0): whole edge is cut off, junction is v_far.
+        {
+            let mut d = Draft::new();
+            let v0 = d
+                .add_vertex(VertexRecord::new(Point3::new(0.0, 0.0, 0.0)))
+                .unwrap();
+            let v1 = d
+                .add_vertex(VertexRecord::new(Point3::new(2.0, 0.0, 0.0)))
+                .unwrap();
+            let v_far = d
+                .add_vertex(VertexRecord::new(Point3::new(1.0, 0.0, 0.0)))
+                .unwrap();
+            let v_in = d
+                .add_vertex(VertexRecord::new(Point3::new(1.0, 2.0, 0.0)))
+                .unwrap();
+            let e = d
+                .add_edge(EdgeGeom::new(
+                    EdgeShape::Curve {
+                        curve: Curve::Line(
+                            scx_curve::Line::new(
+                                Point3::new(1.0, 0.0, 0.0),
+                                Vec3::new(0.0, 2.0, 0.0),
+                            )
+                            .unwrap(),
+                        ),
+                        interval: Extent1d::new(0.0, 1.0).unwrap(),
+                    },
+                    [v_far, v_in],
+                ))
+                .unwrap();
+            let mut budget = Budget::unlimited();
+            let stop = Stop::new();
+            let mut work = Work::new(&body, res, &mut budget, &stop);
+            let got =
+                join_hanging_edges(&mut d, &path, &[(e, v_in)], [v0, v1], [1.0, 1.0], &mut work)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(got.chain, vec![v0, v_far, v1]);
+            assert_eq!(got.cut_off, BTreeSet::from([e]));
+        }
+
+        // 2. Walled (`sides[0] != sides[1]`): hanging edge stopping short of junction is carried
+        // along its continuation to (1, 0, 0) and `v_in` moves there.
+        {
+            let mut d = Draft::new();
+            let v0 = d
+                .add_vertex(VertexRecord::new(Point3::new(0.0, 0.0, 0.0)))
+                .unwrap();
+            let v1 = d
+                .add_vertex(VertexRecord::new(Point3::new(2.0, 0.0, 0.0)))
+                .unwrap();
+            let v_far = d
+                .add_vertex(VertexRecord::new(Point3::new(1.0, 3.0, 0.0)))
+                .unwrap();
+            let v_in = d
+                .add_vertex(VertexRecord::new(Point3::new(1.0, 1.0, 0.0)))
+                .unwrap();
+            let e = d
+                .add_edge(EdgeGeom::new(
+                    EdgeShape::Curve {
+                        curve: Curve::Line(
+                            scx_curve::Line::new(
+                                Point3::new(1.0, 3.0, 0.0),
+                                Vec3::new(0.0, -2.0, 0.0),
+                            )
+                            .unwrap(),
+                        ),
+                        interval: Extent1d::new(0.0, 1.0).unwrap(),
+                    },
+                    [v_far, v_in],
+                ))
+                .unwrap();
+            let mut budget = Budget::unlimited();
+            let stop = Stop::new();
+            let mut work = Work::new(&body, res, &mut budget, &stop);
+            let got = join_hanging_edges(
+                &mut d,
+                &path,
+                &[(e, v_in)],
+                [v0, v1],
+                [1.0, -1.0],
+                &mut work,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(got.chain, vec![v0, v_in, v1]);
+            assert!(got.cut_off.is_empty());
+            assert!(
+                d.vertex(v_in)
+                    .unwrap()
+                    .record()
+                    .point
+                    .distance(Point3::new(1.0, 0.0, 0.0))
+                    < 1e-12
+            );
+        }
+
+        // 3. Unmatched hanging edge off the junction returns `Ok(None)`.
+        {
+            let mut d = Draft::new();
+            let v0 = d
+                .add_vertex(VertexRecord::new(Point3::new(0.0, 0.0, 0.0)))
+                .unwrap();
+            let v1 = d
+                .add_vertex(VertexRecord::new(Point3::new(2.0, 0.0, 0.0)))
+                .unwrap();
+            let v_far = d
+                .add_vertex(VertexRecord::new(Point3::new(5.0, 3.0, 0.0)))
+                .unwrap();
+            let v_in = d
+                .add_vertex(VertexRecord::new(Point3::new(5.0, 1.0, 0.0)))
+                .unwrap();
+            let e = d
+                .add_edge(EdgeGeom::new(
+                    EdgeShape::Curve {
+                        curve: Curve::Line(
+                            scx_curve::Line::new(
+                                Point3::new(5.0, 3.0, 0.0),
+                                Vec3::new(0.0, -2.0, 0.0),
+                            )
+                            .unwrap(),
+                        ),
+                        interval: Extent1d::new(0.0, 1.0).unwrap(),
+                    },
+                    [v_far, v_in],
+                ))
+                .unwrap();
+            let mut budget = Budget::unlimited();
+            let stop = Stop::new();
+            let mut work = Work::new(&body, res, &mut budget, &stop);
+            let got =
+                join_hanging_edges(&mut d, &path, &[(e, v_in)], [v0, v1], [1.0, 1.0], &mut work)
+                    .unwrap();
+            assert!(got.is_none());
+        }
+    }
+
+    /// `group_face_loops` and `write_face_loops` partition multiple outer loops with their holes
+    /// and derive new faces for split-off outer loops; `combine_done` sums work across steps.
+    #[test]
+    fn group_and_write_face_loops_split_outers_with_holes() {
+        let doc = Document::default();
+        let res = doc.resolution();
+        let ccw = |x: f64, y: f64, side: f64| {
+            vec![[x, y], [x + side, y], [x + side, y + side], [x, y + side]]
+        };
+        // Two disjoint CCW squares, each containing its own CW hole (`square` is CW).
+        let rings = vec![
+            ccw(0.0, 0.0, 10.0),
+            square(2.0, 2.0, 4.0),
+            ccw(20.0, 0.0, 10.0),
+            square(22.0, 2.0, 4.0),
+        ];
+        let (mut d, face) = sheet(&rings);
+        let record = d.face(face).unwrap().record().clone();
+        let kept: Vec<Vec<Stretch>> = record
+            .loops
+            .iter()
+            .enumerate()
+            .map(|(from, lp)| {
+                lp.uses
+                    .iter()
+                    .map(|u| {
+                        let g = d.edge(u.edge).unwrap().geometry();
+                        Stretch {
+                            from,
+                            edge: u.edge,
+                            sense: u.sense,
+                            start: g.start(u.sense),
+                            end: g.end(u.sense),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let grouped = group_face_loops(&d, &Frame::WORLD, kept.clone(), res).unwrap();
+        assert_eq!(grouped.outers.len(), 2);
+        assert_eq!(grouped.holes_of[0].len(), 1);
+        assert_eq!(grouped.holes_of[1].len(), 1);
+
+        // Passing only CW holes (no CCW outer) returns `None`.
+        assert!(group_face_loops(&d, &Frame::WORLD, vec![kept[1].clone()], res).is_none());
+
+        // `write_face_loops` keeps the first outer on `face` and adds a derived face for the second.
+        let mut written = BTreeSet::from([face]);
+        assert!(
+            write_face_loops(
+                &mut d,
+                face,
+                &record,
+                &grouped.outers,
+                &grouped.holes_of,
+                &mut written
+            )
+            .unwrap()
+        );
+        assert_eq!(written.len(), 2);
+        assert_eq!(d.face(face).unwrap().record().loops.len(), 2);
+
+        // `combine_done` sums work across chained steps.
+        let (b1, c1) = Draft::new().finish(&doc).unwrap();
+        let (b2, c2) = Draft::new().finish(&doc).unwrap();
+        let first = combine_done(None, Done::new(b1, c1, Report::empty(7)));
+        assert_eq!(first.report.work, 7);
+        let both = combine_done(Some(first), Done::new(b2, c2, Report::empty(5)));
+        assert_eq!(both.report.work, 12);
+    }
 }
