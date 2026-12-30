@@ -2100,6 +2100,7 @@ fn on_quadrics(
     // piece ends on its wall
     // perf: PF7443: per such slot, a prism, its cuts and two Booleans before the blend
     let mut run_on: Vec<(PastOpening, super::Column)> = Vec::with_capacity(slots.len());
+    let mut left = None;
     for s in slots {
         let Some(plan) = s.plan(body) else {
             return Ok(Err((s.edge, s.wall, BesideWhy::NotBuilt)));
@@ -2107,9 +2108,10 @@ fn on_quadrics(
         match columns(body, core::slice::from_ref(&plan), true, meter, cx)? {
             Columns::Made(c) => run_on.extend(c.into_iter().map(|c| (plan.clone(), c))),
             // over a window's ceiling the ordinary blend would leave out what it cuts off there
-            Columns::Inapplicable if s.over => {
+            Columns::Inapplicable if s.over && !s.round => {
                 return Ok(Err((s.edge, s.wall, BesideWhy::NotClear)));
             }
+            Columns::Inapplicable if s.over => left = left.or(Some((s.edge, s.wall))),
             Columns::Inapplicable => {}
             Columns::Failed => return Ok(Err((s.edge, s.wall, BesideWhy::NotBuilt))),
         }
@@ -2119,6 +2121,10 @@ fn on_quadrics(
     let Some((edge, wall)) = lone.or_else(|| slot.map(|s| (s.edge, s.wall))) else {
         return Ok(Ok(None));
     };
+    // round a circle the ordinary blend is asked first, but it is not asked here
+    if let Some((edge, wall)) = left {
+        return Ok(Err((edge, wall, BesideWhy::NotClear)));
+    }
     let ask_of = |e: EdgeId| asks.iter().find(|a| a.edges.contains(&e));
     let picked: Vec<EdgeId> = asks.iter().flat_map(|a| a.edges.iter().copied()).collect();
     let mut near = ends.iter().map(|l| l.near).fold(0.0, f64::max);
