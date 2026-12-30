@@ -4240,4 +4240,66 @@ mod tests {
         assert_eq!(breaks.at, vec![1.0]);
         assert_eq!(log.sink.all.as_deref().unwrap(), &[(ShapeTest::Kink, 1.0)]);
     }
+
+    /// `scan_body` stops immediately on an unclamped knot vector even under `failures()` /
+    /// `run_passing()`, and `check_run_certified` skips test 14 under `RadiusRule::Conic`.
+    #[test]
+    fn unclamped_end_knots_stop_early_and_conic_rule_skips_radius_test() {
+        // 1. Unclamped degree-2 knot vector: `failures()` and `run_passing()` both stop at EndKnots.
+        let unclamped = NurbsCurve::new(
+            KnotVector::new(2, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]).unwrap(),
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            None,
+        )
+        .unwrap();
+        let check = ShapeCheck {
+            curve: Arc::new(unclamped),
+            ends: [EndSupport::Free; 2],
+            res: Resolution::DEFAULT,
+        };
+        let all = check
+            .failures(&mut Budget::new(10_000), &Stop::new())
+            .unwrap();
+        assert_eq!(all, vec![(ShapeTest::EndKnots, 2.0)]);
+        let (verdict, passed) = check
+            .run_passing(&mut |_, _| true, &mut Budget::new(10_000), &Stop::new())
+            .unwrap();
+        assert_eq!(
+            verdict,
+            ShapeVerdict::Fails {
+                test: ShapeTest::EndKnots,
+                at: 2.0
+            }
+        );
+        assert_eq!(passed, vec![(ShapeTest::EndKnots, 2.0)]);
+
+        // 2. Hairpin cubic with good speed and tight radius: `run_except_radius_in(Prove)` skips
+        // test 14 and passes.
+        let hairpin = NurbsCurve::new(
+            KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap(),
+            vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [10.0, 0.05, 0.0],
+                [0.0, 0.05, 0.0],
+            ],
+            None,
+        )
+        .unwrap();
+        let check = ShapeCheck {
+            curve: Arc::new(hairpin),
+            ends: [EndSupport::Free; 2],
+            res: Resolution::DEFAULT,
+        };
+        let (verdict, _) = check
+            .run_except_radius_in(
+                Proofs::Prove,
+                &mut |_, _, _| Ok(Pass::No),
+                &mut Budget::new(200_000),
+                &Stop::new(),
+            )
+            .settle_with(|_| {})
+            .unwrap();
+        assert_eq!(verdict, ShapeVerdict::Passes);
+    }
 }
