@@ -40,11 +40,30 @@ use crate::error::SurfaceError;
 /// surface's: its NURBS image is built over the window, while a NURBS surface reads on any
 /// copy of its closed net (PF826), and cutting its window puts a curve that crosses the
 /// seam on the window's rim (scx-weld's two-edge corner refused there).
+///
+/// The period of a NURBS surface ends at its last knot, read from the knots: `base + period` is
+/// rounded twice, and where the numbers about the last knot are further apart than its last spans
+/// are wide it stands before them, so a window ending there left those spans out. A window that ends
+/// at that rounded end (a face's box is cut to it, [`ParamDomain::up_to_cut`]) is run on to the last
+/// knot for the same reason.
 #[must_use]
 pub fn one_period(s: &Surface, uv: Extent2d) -> Extent2d {
     let d = s.domain();
     let procedural = matches!(s, Surface::Procedural(_));
-    let axis = |dom: ParamDomain, e: Extent1d| match dom {
+    let knots = match s {
+        Surface::Nurbs(net) => Some(net.domain()),
+        _ => None,
+    };
+    let axis = |dom: ParamDomain, e: Extent1d, knots: Option<Extent1d>| match dom {
+        ParamDomain::Periodic { period, base, .. } if let Some(knots) = knots => {
+            if e.length() >= period {
+                knots
+            } else if e.max() == base + period {
+                Extent1d::new(e.min(), knots.max()).unwrap_or(e)
+            } else {
+                e
+            }
+        }
         ParamDomain::Periodic { period, base, .. } if e.length() >= period => {
             Extent1d::new(base, base + period).unwrap_or(e)
         }
@@ -72,7 +91,16 @@ pub fn one_period(s: &Surface, uv: Extent2d) -> Extent2d {
         ParamDomain::AtMost { to, .. } if to < e.max() => Extent1d::new(e.min(), to).unwrap_or(e),
         _ => e,
     };
-    let (u, v) = (axis(d.u, uv.x_interval()), axis(d.v, uv.y_interval()));
+    let u = axis(
+        d.u,
+        uv.x_interval(),
+        knots.as_ref().map(Extent2d::x_interval),
+    );
+    let v = axis(
+        d.v,
+        uv.y_interval(),
+        knots.as_ref().map(Extent2d::y_interval),
+    );
     Extent2d::from_bounds(u.min(), v.min(), u.max(), v.max()).unwrap_or(uv)
 }
 
@@ -372,8 +400,10 @@ fn cut_back(
 mod tests {
     use super::*;
     use crate::Cylinder;
+    use scx_num::fmath;
     use scx_num::frame::{Frame, Sense};
     use scx_num::units::Length;
+    use scx_nurbs_surface::ParamAxis;
 
     /// PF1280: an analytic kind's or a NURBS surface's window a rounding across its seam
     /// is kept (a procedural one's is cut: scx-surface `eval_tp`
@@ -385,5 +415,51 @@ mod tests {
         );
         let past = Extent2d::from_bounds(-2.0 * f64::EPSILON, 0.0, 1.0, 1.0).unwrap();
         assert_eq!(one_period(&cyl, past), past);
+    }
+
+    /// A tube net closed along u or v whose knots go from `-2^40` to `2^-14`: its period rounds to
+    /// `2^40` and ends at 0, three spans short of the last knot. The period and a window cut to its
+    /// rounded end both reach the last knot; a window that ends before it is as given.
+    #[test]
+    fn a_nets_period_ends_at_its_last_knot() {
+        let (first, last) = (-fmath::powi(2.0, 40), fmath::powi(2.0, -14));
+        assert_eq!(first + (last - first), 0.0);
+        let kv = |k: &[f64]| scx_nurbs::KnotVector::new(1, k.to_vec()).unwrap();
+        let round = kv(&[first, first, 0.0, last / 4.0, last / 2.0, last, last]);
+        let line = kv(&[0.0, 0.0, 1.0, 1.0]);
+        let ring = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+        for axis in [ParamAxis::U, ParamAxis::V] {
+            let on_u = axis == ParamAxis::U;
+            let at = |i: usize, z: f64| [ring[i][0], ring[i][1], z];
+            let (n, m, points, u, v) = if on_u {
+                let p = (0..10).map(|k| at(k / 2, [0.0, 1.0][k % 2])).collect();
+                (5, 2, p, round.clone(), line.clone())
+            } else {
+                let p = (0..10).map(|k| at(k % 5, [0.0, 1.0][k / 5])).collect();
+                (2, 5, p, line.clone(), round.clone())
+            };
+            let points = scx_nurbs_surface::Net::new(n, m, points).unwrap();
+            let net = NurbsSurface::new(u, v, points, None).unwrap();
+            let net = Surface::Nurbs(Arc::new(net.with_period(axis).unwrap()));
+            let window = |lo: f64, hi: f64| {
+                if on_u {
+                    Extent2d::from_bounds(lo, 0.0, hi, 1.0).unwrap()
+                } else {
+                    Extent2d::from_bounds(0.0, lo, 1.0, hi).unwrap()
+                }
+            };
+            for (lo, hi, to) in [
+                (first, last, [first, last]),
+                (first, 0.0, [first, last]),
+                (first / 2.0, 0.0, [first / 2.0, last]),
+                (first / 2.0, first / 4.0, [first / 2.0, first / 4.0]),
+            ] {
+                assert_eq!(
+                    one_period(&net, window(lo, hi)),
+                    window(to[0], to[1]),
+                    "{axis:?}: {lo} to {hi}"
+                );
+            }
+        }
     }
 }

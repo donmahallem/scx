@@ -1768,6 +1768,37 @@ mod tests {
         }
     }
 
+    /// A whole wall's net whose knots go from `-2^40` to `2^-14`: its period rounds to one that ends
+    /// at 0, three quarters of the turn short. It is given the whole turn all the same, as with
+    /// knots from 0 to 1, also over a box cut to that rounded end, as a face's box is.
+    #[test]
+    fn a_net_whose_period_rounds_a_span_away_is_given_its_whole_turn() {
+        let (first, last) = (-fmath::powi(2.0, 40), fmath::powi(2.0, -14));
+        assert_eq!(first + (last - first), 0.0);
+        let wall = bore(0.0, 1.0);
+        let placed_on = |corners: [f64; 5], to: f64| {
+            let knots = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4].map(|i: usize| corners[i]);
+            let net = NurbsSurface::new(
+                scx_nurbs::KnotVector::new(2, knots.to_vec()).unwrap(),
+                wall.knot_vector(ParamAxis::V).clone(),
+                wall.points().clone(),
+                wall.weights().cloned(),
+            )
+            .unwrap()
+            .with_period(ParamAxis::U)
+            .unwrap();
+            let net = Surface::Nurbs(std::sync::Arc::new(net));
+            let uv = Extent2d::from_bounds(corners[0], 0.0, to, 1.0).unwrap();
+            let (_, over, open) = placed(&net, uv, &Surface::Cylinder(upright())).unwrap();
+            (over, open)
+        };
+        let near = placed_on(QUARTERS, 1.0);
+        assert!(!near.1);
+        let far = [first, 0.0, last / 4.0, last / 2.0, last];
+        assert_eq!(placed_on(far, last), near);
+        assert_eq!(placed_on(far, 0.0), near);
+    }
+
     /// A net over a quarter of a cylinder is given that quarter, wherever it starts.
     #[test]
     fn a_quarter_of_a_cylinder_is_given_its_quarter() {
