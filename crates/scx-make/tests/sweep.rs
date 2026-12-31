@@ -1589,6 +1589,34 @@ fn a_bar_round_a_long_arc_in_parts_is_cut_as_round_one_arc() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The bar of [`a_bar_round_a_long_arc_in_parts_is_cut_as_round_one_arc`] round 336 degrees with one line
+/// that turns off by 120 degrees: the lead past the corner reaches beyond the arc's far end, so it is
+/// refused in one piece, and in two as well. Divided at a tenth of its length from the end without the
+/// line, the arc was swept here while a lead asked only the part beside the corner.
+#[test]
+fn a_lead_past_the_far_end_of_an_arc_in_parts_is_refused_as_in_one() {
+    let bar = polygon(&[[0.0, -1.0], [8.0, -1.0], [8.0, 1.0], [0.0, 1.0]]);
+    let (phi, turn) = (f64::to_radians(336.0), f64::to_radians(120.0));
+    for (lines, cut) in [([false, true], 33.6), ([true, false], 302.4)] {
+        let (pieces, frame) = long_arc((30.0, phi), (20.0, turn), lines, false);
+        for cuts in [&[][..], &[cut]] {
+            let e = sweep(
+                &region(core::slice::from_ref(&bar)),
+                &frame,
+                &path(&divided(&pieces, cuts)),
+                &PLAIN,
+                &mut PlainCx::new().cx(&doc()),
+            )
+            .map(|_| ())
+            .unwrap_err();
+            assert!(
+                matches!(e, MakeError::Refused(Refusal::TightArc { .. })),
+                "lines {lines:?}, cut at {cuts:?}: {e:?}"
+            );
+        }
+    }
+}
+
 /// Round a closed sector of 120 degrees and radius 3 a bar reaching 2 or 2.5 to either side loses its
 /// inner wall along the arc whole. So it does with the arc in two or three parts, and the body is
 /// the one round the undivided arc.
