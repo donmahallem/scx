@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 
 use scx_brep::op::{Cx, Done, Outcome, Report};
 use scx_brep::{Brep, Changes, Document, Entity, FaceId, FaceSide, Operand, Origin, RegionId};
-use scx_num::budget::Budget;
+use scx_num::budget::{Budget, Stop};
 use scx_num::vector3d::Vec3;
 use scx_surface::{Plane, Surface, SurfaceKind};
 
@@ -410,7 +410,7 @@ fn by_sheet_on(
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<Sides, BooleanError> {
-    let turned = turned(sheet, facing);
+    let turned = turned(sheet, facing, budget, cx.stop)?;
     let doc = *cx.doc;
     let rule = Rule {
         solid: &in_body,
@@ -473,8 +473,22 @@ fn by_sheet_on(
 }
 
 /// Each face of `sheet` reached from `facing` across edges two faces share: `Some(true)`
-/// where it is turned against `facing`, `None` where it is reached both ways.
-fn turned(sheet: &Brep, facing: FaceId) -> BTreeMap<FaceId, Option<bool>> {
+/// where it is turned against `facing`, `None` where it is reached both ways. A unit for each face
+/// and for each use of an edge, the stop asked with it, before it is read.
+///
+/// # Errors
+///
+/// [`BooleanError::Exhausted`] and [`BooleanError::Cancelled`].
+fn turned(
+    sheet: &Brep,
+    facing: FaceId,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<BTreeMap<FaceId, Option<bool>>, BooleanError> {
+    let mut pay = || -> Result<(), BooleanError> {
+        stop.check()?;
+        Ok(budget.charge(1)?)
+    };
     let mut out: BTreeMap<FaceId, Option<bool>> = BTreeMap::new();
     out.insert(facing, Some(false));
     let mut todo = vec![facing];
@@ -482,14 +496,15 @@ fn turned(sheet: &Brep, facing: FaceId) -> BTreeMap<FaceId, Option<bool>> {
         let Some(Some(t)) = out.get(&f).copied() else {
             continue;
         };
+        pay()?;
         let Some(face) = sheet.face(f) else {
             continue;
         };
         for l in face.loops() {
             for u in l.uses() {
-                let e = u.edge();
-                let fins: Vec<_> = e.fins().collect();
-                let [p, q] = fins.as_slice() else {
+                pay()?;
+                let mut fins = u.edge().fins();
+                let (Some(p), Some(q), None) = (fins.next(), fins.next(), fins.next()) else {
                     continue;
                 };
                 let (mine, other) = if p.face == f { (p, q) } else { (q, p) };
@@ -511,7 +526,7 @@ fn turned(sheet: &Brep, facing: FaceId) -> BTreeMap<FaceId, Option<bool>> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 impl scx_brep::Located for SplitRefusal {
@@ -536,6 +551,62 @@ impl scx_brep::Located for SplitUnsupported {
         match self {
             Self::Crossing { face, .. } => face.loci(),
             Self::Surface(..) => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use scx_num::fmath;
+    use scx_num::frame::Frame;
+    use scx_num::units::Length;
+    use scx_num::vector2d::Point2;
+    use scx_testkit::bodies::made::{Region, Segment, Span, extrude};
+
+    use super::*;
+
+    /// The closed sheet of a prism of `n` sides, `n + 2` faces that use an edge `6 n` times.
+    fn prism(n: u32) -> Brep {
+        let at = |k: u32| {
+            let a = core::f64::consts::TAU * f64::from(k % n) / f64::from(n);
+            Point2::new(10.0 * fmath::cos(a), 10.0 * fmath::sin(a))
+        };
+        let sides = (0..n).map(|k| Segment::line(at(k), at(k + 1))).collect();
+        let doc = Document::default();
+        let region = Region::new(sides, Vec::new(), doc.resolution()).unwrap();
+        let span = Span::new(Length::from_mm(0.0), Length::from_mm(5.0));
+        extrude(&region, &Frame::WORLD, span, &doc).unwrap().body
+    }
+
+    /// The walk over a sheet is paid by the face and the use before each is read: it grows with the
+    /// sheet, fits in just what it takes, and ends out of a unit less or at a stop.
+    #[test]
+    fn the_walk_over_a_sheet_is_paid_and_stops() {
+        for (n, work) in [(6, 44), (60, 422)] {
+            let sheet = prism(n);
+            let facing = sheet.faces().next().unwrap().id();
+            let walk = |limit: u64, stop: &Stop| {
+                let mut budget = Budget::new(limit);
+                let told = turned(&sheet, facing, &mut budget, stop);
+                (told, budget.used())
+            };
+            let going = Stop::new();
+            let (told, used) = walk(u64::MAX, &going);
+            assert_eq!(used, work);
+            let told = told.unwrap();
+            assert_eq!(told.len(), sheet.faces().len());
+            assert!(told.values().all(|t| *t == Some(false)));
+            assert_eq!(walk(work, &going).0.unwrap(), told);
+            let short = walk(work - 1, &going).0;
+            assert!(matches!(short, Err(BooleanError::Exhausted { limit }) if limit == work - 1));
+            let stop = Stop::new();
+            stop.set();
+            assert!(matches!(
+                walk(work, &stop),
+                (Err(BooleanError::Cancelled), 0)
+            ));
         }
     }
 }
