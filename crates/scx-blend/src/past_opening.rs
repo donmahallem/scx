@@ -1269,7 +1269,7 @@ fn plan_at(
                 }
             }
             hi
-        } else if let Some((local, moved)) = in_frame(body, &frame, *cx.doc) {
+        } else if let Some((local, moved)) = in_frame(body, &frame, m, cx)? {
             let mut hi = Some(f64::NEG_INFINITY);
             'walls: for &g in &walls {
                 let kept = moved.faces.kept(g);
@@ -1278,7 +1278,7 @@ fn plan_at(
                     break;
                 }
                 for gl in kept {
-                    match tight_box(&local, Entity::Face(gl), cx) {
+                    match m.run(cx, |cx| tight_box(&local, Entity::Face(gl), cx), |_| 0)? {
                         Ok(ext) => hi = hi.map(|a| a.max(ext.max().z)),
                         Err(err) if stops(err.kind()) => return Err(stopped(err.kind(), cx)),
                         Err(_) => {
@@ -3470,12 +3470,25 @@ fn axis_aligned(d: Vec3) -> bool {
 }
 
 /// `body` moved into `frame`'s coordinates (`frame.origin()` at the origin, `frame.z()` along
-/// `+z`), so world-axis tight boxes measure exact extent along `frame.z()`.
-fn in_frame(body: &Brep, frame: &Frame, doc: scx_brep::Document) -> Option<(Brep, Changes)> {
-    let inv = frame.to_affine().inverse()?;
+/// `+z`), so world-axis tight boxes measure exact extent along `frame.z()`. The move goes over all of the
+/// body, which is paid for first.
+///
+/// # Errors
+///
+/// A spent budget or a stop.
+fn in_frame(body: &Brep, frame: &Frame, m: &mut Meter, cx: &mut Cx<'_>) -> Step<(Brep, Changes)> {
+    let Some(inv) = frame.to_affine().inverse() else {
+        return Ok(None);
+    };
+    m.pay(
+        (body.face_slots() + body.edge_slots() + body.vertex_slots()) as u64,
+        cx,
+    )?;
     let mut draft = body.edit();
-    draft.transform(&inv, &doc).ok()?;
-    draft.finish(&doc).ok()
+    if draft.transform(&inv, cx.doc).is_err() {
+        return Ok(None);
+    }
+    Ok(draft.finish(cx.doc).ok())
 }
 
 /// The least and greatest levels of face `f` along `frame.z()` from `frame.origin()`, metered on
@@ -3531,7 +3544,7 @@ fn face_z_levels(
 struct CutBlends {
     /// Blend faces on `out` of other picked edges (and their corners) on an exit face of this
     /// opening that may add material.
-    extra_own: Vec<FaceId>,
+    extra_own: BTreeSet<FaceId>,
     /// Whether any blend elsewhere on the part (not on this opening's split edges or exit faces)
     /// may add material.
     has_other: bool,
@@ -3540,7 +3553,8 @@ struct CutBlends {
 /// Classifies the blend faces (`made`, `corners`, with `faces`) relative to the opening `plan`:
 /// the opening's own split edges (covered by `plan.cut_levels`), other edges on `plan.exits` that
 /// may add material (`extra_own`), and whether any blend elsewhere on the part may add material
-/// (`has_other`). Strictly convex blends only remove material and are excluded.
+/// (`has_other`). Strictly convex blends only remove material and are excluded. Each list is gone over
+/// once, which the caller pays for.
 fn cut_blends_for(
     (body, filled): (&Brep, &Brep),
     (before, cuts): (&Changes, Option<&Changes>),
@@ -3559,43 +3573,33 @@ fn cut_blends_for(
                 .any(|f| plan.walls.contains(&f))
         })
     };
-    let mut split_edges: Vec<EdgeId> = Vec::new();
+    let mut split_edges: BTreeSet<EdgeId> = BTreeSet::new();
     for &(fe, pick) in picks.into_iter().flatten() {
         if !split_edges.contains(&fe) && ends_on(pick) {
-            split_edges.push(fe);
+            split_edges.insert(fe);
         }
     }
-    let mut exit_on_filled: Vec<FaceId> = Vec::new();
-    for &f in &plan.exits {
-        for kept in before.faces.kept(f) {
-            if !exit_on_filled.contains(&kept) {
-                exit_on_filled.push(kept);
-            }
-        }
-    }
+    let exit_on_filled: BTreeSet<FaceId> = (plan.exits.iter())
+        .flat_map(|&f| before.faces.kept(f))
+        .collect();
     let is_exit_edge = |e: EdgeId| {
         faces_of(filled, e)
             .iter()
             .any(|f| exit_on_filled.contains(f))
     };
-    let edge_adds = |e: EdgeId| faces.iter().any(|nf| nf.edge == Some(e) && nf.adds);
-    let on_out = |f: FaceId, dst: &mut Vec<FaceId>| match cuts {
-        Some(c) => {
-            for k in c.faces.kept(f) {
-                if !dst.contains(&k) {
-                    dst.push(k);
-                }
-            }
-        }
+    let adding: BTreeSet<EdgeId> = (faces.iter().filter(|nf| nf.adds))
+        .filter_map(|nf| nf.edge)
+        .collect();
+    let made_on: BTreeSet<EdgeId> = made.iter().map(|mf| mf.edge).collect();
+    let on_out = |f: FaceId, dst: &mut BTreeSet<FaceId>| match cuts {
+        Some(c) => dst.extend(c.faces.kept(f)),
         None => {
-            if !dst.contains(&f) {
-                dst.push(f);
-            }
+            dst.insert(f);
         }
     };
     let mut out = CutBlends::default();
     for mf in made {
-        if split_edges.contains(&mf.edge) || !edge_adds(mf.edge) {
+        if split_edges.contains(&mf.edge) || !adding.contains(&mf.edge) {
             continue;
         }
         if is_exit_edge(mf.edge) {
@@ -3611,7 +3615,7 @@ fn cut_blends_for(
         let (mut has_other, mut has_extra) = (false, false);
         for e in v.edges() {
             let id = e.id();
-            if !made.iter().any(|mf| mf.edge == id) || !edge_adds(id) {
+            if !made_on.contains(&id) || !adding.contains(&id) {
                 continue;
             }
             if split_edges.contains(&id) {
@@ -3666,7 +3670,8 @@ fn clip_to_blend(
     if !blends.has_other || plan.cut_levels.iter().all(Option::is_none) {
         return Ok(Some(()));
     }
-    let lump_faces: Vec<FaceId> = taken
+    m.pay(taken.body.face_slots() as u64, cx)?;
+    let lump_faces: BTreeSet<FaceId> = taken
         .body
         .faces()
         .map(scx_brep::Face::id)
@@ -3675,14 +3680,10 @@ fn clip_to_blend(
     if lump_faces.is_empty() {
         return Ok(Some(()));
     }
-    let mut extra_in_lump = Vec::new();
-    for &f in &blends.extra_own {
-        for ft in taken.changes.faces.kept(f) {
-            if lump_faces.contains(&ft) && !extra_in_lump.contains(&ft) {
-                extra_in_lump.push(ft);
-            }
-        }
-    }
+    let extra_in_lump: BTreeSet<FaceId> = (blends.extra_own.iter())
+        .flat_map(|&f| taken.changes.faces.kept(f))
+        .filter(|ft| lump_faces.contains(ft))
+        .collect();
     let o = plan.frame.origin();
     let (fx, fy, run) = (
         Vec3::from(plan.frame.x()),
@@ -3692,7 +3693,7 @@ fn clip_to_blend(
     let moved = if axis_aligned(run) {
         None
     } else {
-        let Some(moved) = in_frame(&taken.body, &plan.frame, *cx.doc) else {
+        let Some(moved) = in_frame(&taken.body, &plan.frame, m, cx)? else {
             return Ok(Some(()));
         };
         Some(moved)
@@ -4647,6 +4648,11 @@ fn built(
         let Some(plan) = plans.get(i) else {
             return Ok(None);
         };
+        // what was blended, for whether another blend may be before this opening
+        m.pay(
+            (made.len() + corners.len() + found_by.len() + run_on.len()) as u64,
+            cx,
+        )?;
         let blends = cut_blends_for(
             (body, &filled),
             (&before, cuts.as_ref()),
@@ -5874,7 +5880,7 @@ pub(crate) mod tests {
                 (has_near, has_far)
             };
             let with_other = CutBlends {
-                extra_own: Vec::new(),
+                extra_own: BTreeSet::new(),
                 has_other: true,
             };
             assert_eq!(run([None, Some(2.0)], &with_other, cx), (true, false));
@@ -5899,7 +5905,7 @@ pub(crate) mod tests {
             let mut m_plain = Meter::new(cx, 0, false, None).unwrap();
             let _ = short_of_others(
                 &out,
-                tool,
+                tool.clone(),
                 &fills,
                 (&plans, 0),
                 &CutBlends::default(),
@@ -5913,6 +5919,12 @@ pub(crate) mod tests {
                 m_clip.used(),
                 m_plain.used()
             );
+            // the look over the lump's faces is paid for first: a stop there is heard
+            let stopped = fail_after(cx.stop, ("pay", 0));
+            let mut m = Meter::new(cx, 0, false, None).unwrap();
+            let cut = short_of_others(&out, tool, &fills, (&plans, 0), &with_other, &mut m, cx);
+            assert!(!stopped.waits());
+            assert!(matches!(cut, Err(InsertError::Stopped)), "{cut:?}");
         });
     }
 
