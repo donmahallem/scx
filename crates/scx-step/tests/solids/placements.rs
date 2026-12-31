@@ -691,7 +691,7 @@ fn a_note_is_for_a_file_that_supplies_a_length() {
             let bound = bind(&delivery);
             assert!(bound.findings.is_empty(), "{links}: {:?}", bound.findings);
             let note = |o: &OtherUnits<'_>| {
-                assert_eq!(o.root, [1.]);
+                assert_eq!(*o.root, [1.]);
                 (o.document.to_owned(), o.units.clone())
             };
             bound.other_units.iter().map(note).collect()
