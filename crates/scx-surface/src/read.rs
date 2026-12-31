@@ -43,9 +43,9 @@ use crate::error::SurfaceError;
 ///
 /// The period of a NURBS surface ends at its last knot, read from the knots: `base + period` is
 /// rounded twice, and where the numbers about the last knot are further apart than its last spans
-/// are wide it stands before them, so a window ending there left those spans out. A window that ends
-/// at that rounded end (a face's box is cut to it, [`ParamDomain::up_to_cut`]) is run on to the last
-/// knot for the same reason.
+/// are wide it stands before them, so a period ending there left those spans out. A window shorter
+/// than the period is as given, also one that ends at that rounded end: whether a box was cut there
+/// ([`ParamDomain::up_to_cut`]) or is meant to end there, only the caller knows.
 #[must_use]
 pub fn one_period(s: &Surface, uv: Extent2d) -> Extent2d {
     let d = s.domain();
@@ -55,18 +55,9 @@ pub fn one_period(s: &Surface, uv: Extent2d) -> Extent2d {
         _ => None,
     };
     let axis = |dom: ParamDomain, e: Extent1d, knots: Option<Extent1d>| match dom {
-        ParamDomain::Periodic { period, base, .. } if let Some(knots) = knots => {
-            if e.length() >= period {
-                knots
-            } else if e.max() == base + period {
-                Extent1d::new(e.min(), knots.max()).unwrap_or(e)
-            } else {
-                e
-            }
-        }
-        ParamDomain::Periodic { period, base, .. } if e.length() >= period => {
-            Extent1d::new(base, base + period).unwrap_or(e)
-        }
+        ParamDomain::Periodic { period, base, .. } if e.length() >= period => knots
+            .or_else(|| Extent1d::new(base, base + period))
+            .unwrap_or(e),
         ParamDomain::Periodic { period, base, .. } if period > 0.0 && procedural => {
             let seam = |x: f64| base + ((x - base) / period).round() * period;
             let rounding =
@@ -417,48 +408,69 @@ mod tests {
         assert_eq!(one_period(&cyl, past), past);
     }
 
-    /// A tube net closed along u or v whose knots go from `-2^40` to `2^-14`: its period rounds to
-    /// `2^40` and ends at 0, three spans short of the last knot. The period and a window cut to its
-    /// rounded end both reach the last knot; a window that ends before it is as given.
+    /// A square tube's net of degree one, closed along `axis`, its corners at the knots `corners`.
+    fn tube(axis: ParamAxis, corners: [f64; 5]) -> Surface {
+        let kv = |k: &[f64]| scx_nurbs::KnotVector::new(1, k.to_vec()).unwrap();
+        let [a, b, c, d, e] = corners;
+        let (round, line) = (kv(&[a, a, b, c, d, e, e]), kv(&[0.0, 0.0, 1.0, 1.0]));
+        let ring = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+        let at = |i: usize, j: usize| [ring[i][0], ring[i][1], [0.0, 1.0][j]];
+        let (n, m, points, u, v) = match axis {
+            ParamAxis::U => {
+                let p = (0..10).map(|k| at(k / 2, k % 2)).collect();
+                (5, 2, p, round, line)
+            }
+            ParamAxis::V => {
+                let p = (0..10).map(|k| at(k % 5, k / 5)).collect();
+                (2, 5, p, line, round)
+            }
+        };
+        let points = scx_nurbs_surface::Net::new(n, m, points).unwrap();
+        let net = NurbsSurface::new(u, v, points, None).unwrap();
+        Surface::Nurbs(Arc::new(net.with_period(axis).unwrap()))
+    }
+
+    /// [`one_period`] of [`tube`]'s window from `lo` to `hi` along `axis`, along it.
+    fn read_along(axis: ParamAxis, corners: [f64; 5], [lo, hi]: [f64; 2]) -> [f64; 2] {
+        let read = |window: Option<Extent2d>| one_period(&tube(axis, corners), window.unwrap());
+        let got = match axis {
+            ParamAxis::U => read(Extent2d::from_bounds(lo, 0.0, hi, 1.0)).x_interval(),
+            ParamAxis::V => read(Extent2d::from_bounds(0.0, lo, 1.0, hi)).y_interval(),
+        };
+        [got.min(), got.max()]
+    }
+
+    /// A net closed along u or v whose knots go from `-2^40` to `2^-14`: its period rounds to `2^40`
+    /// and ends at 0, three spans short of the last knot. The whole period reaches the last knot,
+    /// also asked for by a window that is cut to the rounded end.
     #[test]
     fn a_nets_period_ends_at_its_last_knot() {
         let (first, last) = (-fmath::powi(2.0, 40), fmath::powi(2.0, -14));
         assert_eq!(first + (last - first), 0.0);
-        let kv = |k: &[f64]| scx_nurbs::KnotVector::new(1, k.to_vec()).unwrap();
-        let round = kv(&[first, first, 0.0, last / 4.0, last / 2.0, last, last]);
-        let line = kv(&[0.0, 0.0, 1.0, 1.0]);
-        let ring = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+        let corners = [first, 0.0, last / 4.0, last / 2.0, last];
         for axis in [ParamAxis::U, ParamAxis::V] {
-            let on_u = axis == ParamAxis::U;
-            let at = |i: usize, z: f64| [ring[i][0], ring[i][1], z];
-            let (n, m, points, u, v) = if on_u {
-                let p = (0..10).map(|k| at(k / 2, [0.0, 1.0][k % 2])).collect();
-                (5, 2, p, round.clone(), line.clone())
-            } else {
-                let p = (0..10).map(|k| at(k % 5, [0.0, 1.0][k / 5])).collect();
-                (2, 5, p, line.clone(), round.clone())
-            };
-            let points = scx_nurbs_surface::Net::new(n, m, points).unwrap();
-            let net = NurbsSurface::new(u, v, points, None).unwrap();
-            let net = Surface::Nurbs(Arc::new(net.with_period(axis).unwrap()));
-            let window = |lo: f64, hi: f64| {
-                if on_u {
-                    Extent2d::from_bounds(lo, 0.0, hi, 1.0).unwrap()
-                } else {
-                    Extent2d::from_bounds(0.0, lo, 1.0, hi).unwrap()
-                }
-            };
-            for (lo, hi, to) in [
-                (first, last, [first, last]),
-                (first, 0.0, [first, last]),
-                (first / 2.0, 0.0, [first / 2.0, last]),
-                (first / 2.0, first / 4.0, [first / 2.0, first / 4.0]),
+            for to in [last, 0.0] {
+                let got = read_along(axis, corners, [first, to]);
+                assert_eq!(got, [first, last], "{axis:?}: to {to}");
+            }
+        }
+    }
+
+    /// A window shorter than the period is as given where it ends at the period's rounded end, be
+    /// that past the last knot (a part of the next copy is asked for) or before it.
+    #[test]
+    fn a_window_that_ends_at_the_rounded_period_is_as_given() {
+        let (a, unit) = (-fmath::powi(2.0, 40), fmath::powi(2.0, -14));
+        for axis in [ParamAxis::U, ParamAxis::V] {
+            for (z, cut, from) in [
+                (3.0 * unit, 4.0 * unit, 1.5 * unit),
+                (unit, 0.0, -1.0),
+                (unit, 0.0, a / 2.0),
             ] {
-                assert_eq!(
-                    one_period(&net, window(lo, hi)),
-                    window(to[0], to[1]),
-                    "{axis:?}: {lo} to {hi}"
-                );
+                assert_eq!(a + (z - a), cut);
+                let corners = [a, a.next_up(), 0.0, z / 2.0, z];
+                let got = read_along(axis, corners, [from, cut]);
+                assert_eq!(got, [from, cut], "{axis:?}: last knot {z}");
             }
         }
     }
