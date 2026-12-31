@@ -5,7 +5,7 @@
 
 **Purpose:** Prismatic features: cuts and bosses made from extruded or revolved tools (research 86 §3, tasks FE1, FE2 and FE6; research 89).
 
-**Layer:** 11 · **Path:** `scx_prismatic` · **Depends on:** [`scx-bodyq`](scx-bodyq.md), [`scx-boolean`](scx-boolean.md), [`scx-brep`](scx-brep.md), [`scx-check`](scx-check.md), [`scx-curve`](scx-curve.md), [`scx-make`](scx-make.md), [`scx-num`](scx-num.md), [`scx-planar`](scx-planar.md), [`scx-record`](scx-record.md), [`scx-surface`](scx-surface.md) · **Public items:** 76 (76 with a doc comment)
+**Layer:** 12 · **Path:** `scx_prismatic` · **Depends on:** [`scx-bodyq`](scx-bodyq.md), [`scx-boolean`](scx-boolean.md), [`scx-brep`](scx-brep.md), [`scx-check`](scx-check.md), [`scx-curve`](scx-curve.md), [`scx-local`](scx-local.md), [`scx-make`](scx-make.md), [`scx-num`](scx-num.md), [`scx-planar`](scx-planar.md), [`scx-record`](scx-record.md), [`scx-surface`](scx-surface.md) · **Public items:** 79 (79 with a doc comment)
 
 ### Entry-point functions
 
@@ -16,10 +16,11 @@
 | `scx_prismatic::exit_since` | `fn exit_since<C, E>(feature: Feature, base: &Brep, done: Done<C>, cx: &mut Cx<'_>, contacts: Contacts) -> Result<Featured<C>, FeatureError<E>>` | [exit.rs](../../crates/scx-prismatic/src/exit.rs) | As `exit`, for a feature that edited `base`: `scx_check::contract_since` proves only what the edit touched when `base` was proved under the same `contacts` (research 74 CF7), and is the whole contract otherwise. |
 | `scx_prismatic::extrude_cut` | `fn extrude_cut(body: &Brep, cut: &ExtrudeCut<'_>, cx: &mut Cx<'_>) -> Result<Featured<NoItems>, CutError>` | [extrude_cut.rs](../../crates/scx-prismatic/src/extrude_cut.rs) | `body` with the profile cut through `extent`: one extruded tool, one subtraction, then the contract. A cut that parts the body leaves its pieces in one result. The input is unchanged. |
 | `scx_prismatic::extrude_to_next` | `fn extrude_to_next(up_to: &UpTo<'_>, stops: &[&Brep], cx: &mut Cx<'_>) -> Result<Next, Error>` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | The extrusion of `up_to.profile` from its plane to the first of `stops` in its way, as a solid: `prism_to_next` of the extrusion made to `up_to.reach` along the plane's `z`. |
+| `scx_prismatic::faces_tool` | `fn faces_tool(body: &Brep, faces: &[FaceId], cx: &mut Cx<'_>) -> Result<FacesTool, PatternError>` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | The solid the picked `faces` of `body` stand for: what differs between the body and the body with them, and the faces they need to close (`closing_faces`), taken off. |
 | `scx_prismatic::hole` | `fn hole(body: &Brep, hole: &Hole, cx: &mut Cx<'_>) -> Result<Featured<NoItems>, CutError>` | [hole.rs](../../crates/scx-prismatic/src/hole.rs) | `body` with the hole cut: one revolved tool, one subtraction, then the contract. The input is unchanged. |
 | `scx_prismatic::pattern` | `fn pattern(body: &Brep, pattern: &Pattern<'_>, cx: &mut Cx<'_>) -> Result<Featured<Skip>, PatternError>` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | `body` with every instance of the pattern cut or joined in one n-ary Boolean, then the contract (module docs for the set rules). The input is unchanged. |
 | `scx_prismatic::pocket` | `fn pocket(body: &Brep, pocket: &Pocket<'_>, cx: &mut Cx<'_>) -> Result<Featured<NoItems>, CutError>` | [pocket.rs](../../crates/scx-prismatic/src/pocket.rs) | `body` with the pocket cut: the profile extruded `depth` along `plane`'s z axis and subtracted, then the contract. The input is unchanged. |
-| `scx_prismatic::prism_to_next` | `fn prism_to_next(prism: &Brep, ends: &PrismEnds, along: Vec3, bodies: &[&Brep], cx: &mut Cx<'_>) -> Result<Next, Error>` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | A solid extrude To Next: the prism `prism`, run along `along` from its start cap past every body, cut where each part of it first meets the material of `bodies`; where the profile starts inside their material, cut where it leaves it (the pin's ops `stop::prism_to_next`). |
+| `scx_prismatic::prism_to_next` | `fn prism_to_next(prism: &Brep, ends: &PrismEnds, along: Vec3, bodies: &[&Brep], mixed: MixedStart, cx: &mut Cx<'_>) -> Result<Next, Error>` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | A solid extrude To Next: the prism `prism`, run along `along` from its start cap past every body, cut where each part of it first meets the material of `bodies`; where the profile starts inside their material, cut where it leaves it (the pin's ops `stop::prism_to_next`). |
 | `scx_prismatic::stop_extension` | `fn stop_extension(long: &Brep, original: &Brep, seeds: &[FaceId], far: &[EdgeId], along: Option<Vec3<f64>>, body: &Brep, cx: &mut Cx<'_>) -> Result<ToNext, Error>` | [to_next.rs](../../crates/scx-prismatic/src/to_next.rs) | The extension `long` of the sheet `original`, cut where it first runs into `body`: `stop::stop_extension` as the feature `Feature::ToNext`. The inputs are unchanged. |
 | `scx_prismatic::straight_wall` | `fn straight_wall(wall: &StraightWall, cx: &mut Cx<'_>) -> Result<Made<WallFaces>, WallError>` | [straight_wall.rs](../../crates/scx-prismatic/src/straight_wall.rs) | The solid wall `wall`, its faces and its tip named as it is made. |
 | `scx_prismatic::to_next` | `fn to_next(walls: &Brep, start: Start<'_>, reach: Reach<'_>, bodies: &[&Brep], cx: &mut Cx<'_>) -> Result<ToNext, Error>` | [to_next.rs](../../crates/scx-prismatic/src/to_next.rs) | Cuts `walls` (a sheet) where its generators, running `start.along` from `start.edges`, first meet one of `bodies`, and keeps what lies before: `stop::stop_at_bodies` as the feature `Feature::ToNext`. |
@@ -36,6 +37,7 @@
 | `scx_prismatic::Depth` | `enum Depth` | [hole.rs](../../crates/scx-prismatic/src/hole.rs) | How far the hole goes. |
 | `scx_prismatic::Extent` | `enum Extent` | [extrude_cut.rs](../../crates/scx-prismatic/src/extrude_cut.rs) | How far the cut runs from the profile's plane (lengths in mm). |
 | `scx_prismatic::ExtrudeCut` | `struct ExtrudeCut<'a>` | [extrude_cut.rs](../../crates/scx-prismatic/src/extrude_cut.rs) | An extruded cut: the profile, its plane and how far it runs. |
+| `scx_prismatic::FacesTool` | `struct FacesTool` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | The solid a set of faces stands for (`faces_tool`). |
 | `scx_prismatic::Feature` | `enum Feature` | [params.rs](../../crates/scx-prismatic/src/params.rs) | A feature, by name: the tag on every parameter record and the feature of every step. |
 | `Feature::name` | `const fn name(self) -> &'static str` | [params.rs](../../crates/scx-prismatic/src/params.rs) | The feature's stable name: lowercase letters, digits and `_`. |
 | `scx_prismatic::Featured` | `type Featured<C = crate::Cause> = scx_check::Featured<C>` | [exit.rs](../../crates/scx-prismatic/src/exit.rs) | What a feature returns: `scx_check::Featured`, with this crate's `crate::Cause` as the default cause. |
@@ -44,6 +46,7 @@
 | `Layout::maps` | `fn maps(&self, zone: f64) -> Result<Vec<Affine>, PatternCause>` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | The maps that place each instance from the seed, instance 0 the identity, in instance order. |
 | `scx_prismatic::Leg` | `enum Leg` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | One leg of a path, from where the last leg ended (or the path's start). |
 | `scx_prismatic::LegFault` | `enum LegFault` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | What is wrong with one leg of a path. |
+| `scx_prismatic::MixedStart` | `enum MixedStart` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | What `prism_to_next` keeps of a prism whose start cap lies partly inside the bodies' material and partly in air. A cut to the next face keeps what is inside, a boss what is in air. |
 | `scx_prismatic::Next` | `struct Next` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | The solid an extrude To Next keeps. |
 | `scx_prismatic::NextFace` | `enum NextFace` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | What a face of the solid `prism_to_next` keeps is a piece of. |
 | `scx_prismatic::Op` | `enum Op` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | What a tool body does to the body. |
@@ -123,6 +126,7 @@ Names a `pub use` makes public at a path other than where they are defined.
 | `scx_prismatic::Depth` | `Depth` | [hole.rs](../../crates/scx-prismatic/src/hole.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::Extent` | `Extent` | [extrude_cut.rs](../../crates/scx-prismatic/src/extrude_cut.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::ExtrudeCut` | `ExtrudeCut` | [extrude_cut.rs](../../crates/scx-prismatic/src/extrude_cut.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
+| `scx_prismatic::FacesTool` | `FacesTool` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::Feature` | `Feature` | [params.rs](../../crates/scx-prismatic/src/params.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::FeatureError` | `FeatureError` | [error.rs](../../crates/scx-prismatic/src/error.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::Featured` | `Featured` | [exit.rs](../../crates/scx-prismatic/src/exit.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
@@ -133,6 +137,7 @@ Names a `pub use` makes public at a path other than where they are defined.
 | `scx_prismatic::MAGIC` | `MAGIC` | [params.rs](../../crates/scx-prismatic/src/params.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::MAX_BODIES` | `MAX_BODIES` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::MOST_INSTANCES` | `MOST_INSTANCES` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
+| `scx_prismatic::MixedStart` | `MixedStart` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::Next` | `Next` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::NextFace` | `NextFace` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::ON_PAST` | [`scx-boolean`](scx-boolean.md) `ON_PAST` | [stop.rs](../../crates/scx-boolean/src/stop.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
@@ -174,6 +179,7 @@ Names a `pub use` makes public at a path other than where they are defined.
 | `scx_prismatic::exit_since` | `exit_since` | [exit.rs](../../crates/scx-prismatic/src/exit.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::extrude_cut` | `extrude_cut` | [extrude_cut.rs](../../crates/scx-prismatic/src/extrude_cut.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::extrude_to_next` | `extrude_to_next` | [extrude_to_next.rs](../../crates/scx-prismatic/src/extrude_to_next.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
+| `scx_prismatic::faces_tool` | `faces_tool` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::hole` | `hole` | [hole.rs](../../crates/scx-prismatic/src/hole.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::pattern` | `pattern` | [pattern.rs](../../crates/scx-prismatic/src/pattern.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |
 | `scx_prismatic::pocket` | `pocket` | [pocket.rs](../../crates/scx-prismatic/src/pocket.rs) | [lib.rs](../../crates/scx-prismatic/src/lib.rs) |

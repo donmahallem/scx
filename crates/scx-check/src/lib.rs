@@ -102,6 +102,7 @@
 
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 
+mod carried;
 mod clearance;
 mod crease_turn;
 mod cross;
@@ -161,7 +162,7 @@ pub use knee::{Knee, knees_pass, reads_knees, true_knee};
 pub use largest_gap::{Along, Gap, GapAt, largest_gap};
 pub use loops::{LoopTouch, loops_cross_beside, loops_crossed, loops_touching};
 pub use nest::{Placed, ShellOutline, shell_side_of, shells_placed};
-pub use nest_loops::loops_unnested;
+pub use nest_loops::{loops_unnested, loops_unnested_paid};
 /// What [`contract`] does with an edge of more than two fins (see the crate doc); defined
 /// in scx-brep beside the proof a contract keeps on a body ([`ContractProof`]).
 pub use scx_brep::Contacts;

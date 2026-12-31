@@ -37,6 +37,7 @@ mod exit;
 mod extrude_cut;
 mod extrude_to_next;
 mod hole;
+mod opening;
 mod params;
 mod pattern;
 mod pocket;
@@ -48,14 +49,14 @@ pub use error::{Cause, Caused, FeatureError, Stage, StepName};
 pub use exit::{Featured, contacts_of, exit, exit_since};
 pub use extrude_cut::{Extent, ExtrudeCut, extrude_cut};
 pub use extrude_to_next::{
-    CAP_ANGLE, MAX_BODIES, Next, NextFace, PrismEnds, UpTo, UpToCause, extrude_to_next,
+    CAP_ANGLE, MAX_BODIES, MixedStart, Next, NextFace, PrismEnds, UpTo, UpToCause, extrude_to_next,
     prism_to_next,
 };
 pub use hole::{Depth, Hole, Shape, hole};
 pub use params::{Canonical, Feature, MAGIC, ParamError, Params};
 pub use pattern::{
-    Layout, Leg, LegFault, MOST_INSTANCES, Op, Orient, Pattern, PatternCause, Seed, Skip, Spacing,
-    pattern,
+    FacesTool, Layout, Leg, LegFault, MOST_INSTANCES, Op, Orient, Pattern, PatternCause, Seed,
+    Skip, Spacing, faces_tool, pattern,
 };
 pub use pocket::{Pocket, pocket};
 pub use scx_boolean::stop::{DEPTH, Side, TOUCH, Work, side};

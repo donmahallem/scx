@@ -69,7 +69,7 @@ pub(crate) use band::Band;
 const PAST: f64 = 1.0;
 
 /// The solid one of a curved end face's surfaces bounds, continued as itself.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)] // a plain `Copy` value carried in each `Cut`; a band holds its section inline
 pub(crate) enum EndSolid {
     /// The solid cylinder about the axis through `foot` along the unit `axis`.
@@ -151,7 +151,6 @@ impl EndSolid {
     /// a cone): the quadratic `A t^2 + B t + C <= 0` of the surface's implicit form, on the
     /// cone's own nappe. `None` where the line misses the solid or only touches it.
     pub(crate) fn chord(&self, o: Point3, d: Vec3) -> Option<[f64; 2]> {
-        let perp = |w: Vec3, z: Vec3| w - z * w.dot(z);
         if let Self::Band(band) = self {
             return band.chord(o, d);
         }
@@ -173,27 +172,7 @@ impl EndSolid {
         {
             return slab_chord(o - foot, d, axis, radius, toward);
         }
-        let (a, b, c) = match *self {
-            Self::Cylinder { foot, axis, radius } => {
-                let (e, pd) = (perp(o - foot, axis), perp(d, axis));
-                (pd.dot(pd), 2.0 * e.dot(pd), e.dot(e) - radius * radius)
-            }
-            Self::Sphere { centre, radius } => {
-                let e = o - centre;
-                (d.dot(d), 2.0 * e.dot(d), e.dot(e) - radius * radius)
-            }
-            Self::Cone { apex, axis, slope } => {
-                let e = o - apex;
-                let (pe, pd) = (perp(e, axis), perp(d, axis));
-                let (ez, dz, k2) = (e.dot(axis), d.dot(axis), slope * slope);
-                (
-                    pd.dot(pd) - k2 * dz * dz,
-                    2.0 * (pe.dot(pd) - k2 * ez * dz),
-                    pe.dot(pe) - k2 * ez * ez,
-                )
-            }
-            Self::Torus { .. } | Self::Slab { .. } | Self::Band(_) => return None,
-        };
+        let (a, b, c) = self.quadratic(o, d)?;
         let disc = b * b - 4.0 * a * c;
         if !(disc > 0.0 && a != 0.0) {
             return None;
@@ -225,6 +204,114 @@ impl EndSolid {
         } else {
             [f64::NEG_INFINITY, lo]
         })
+    }
+
+    /// `A`, `B` and `C` of the quadratic `A t^2 + B t + C` of the implicit form along `o + t d`,
+    /// below zero inside (in a cone's other nappe too). `None` for a kind that is not one quadric.
+    fn quadratic(&self, o: Point3, d: Vec3) -> Option<(f64, f64, f64)> {
+        let perp = |w: Vec3, z: Vec3| w - z * w.dot(z);
+        Some(match *self {
+            Self::Cylinder { foot, axis, radius } => {
+                let (e, pd) = (perp(o - foot, axis), perp(d, axis));
+                (pd.dot(pd), 2.0 * e.dot(pd), e.dot(e) - radius * radius)
+            }
+            Self::Sphere { centre, radius } => {
+                let e = o - centre;
+                (d.dot(d), 2.0 * e.dot(d), e.dot(e) - radius * radius)
+            }
+            Self::Cone { apex, axis, slope } => {
+                let e = o - apex;
+                let (pe, pd) = (perp(e, axis), perp(d, axis));
+                let (ez, dz, k2) = (e.dot(axis), d.dot(axis), slope * slope);
+                (
+                    pd.dot(pd) - k2 * dz * dz,
+                    2.0 * (pe.dot(pd) - k2 * ez * dz),
+                    pe.dot(pe) - k2 * ez * ez,
+                )
+            }
+            Self::Torus { .. } | Self::Slab { .. } | Self::Band(_) => return None,
+        })
+    }
+
+    /// The `t` at which the line `o + t d` is deepest in the solid by its implicit form, or
+    /// nearest to it where it misses. `None` where there is no such place, as [`Self::quadratic`].
+    pub(crate) fn deepest(&self, o: Point3, d: Vec3) -> Option<f64> {
+        let (a, b, _) = self.quadratic(o, d)?;
+        (a > 0.0).then_some(-0.5 * b / a)
+    }
+
+    /// The solid with its wall moved in by `by`, for the round kinds of [`Self::quadratic`]. `None`
+    /// where nothing is left.
+    pub(crate) fn thinner(&self, by: f64) -> Option<Self> {
+        match *self {
+            Self::Cylinder { foot, axis, radius } if radius > by => Some(Self::Cylinder {
+                foot,
+                axis,
+                radius: radius - by,
+            }),
+            Self::Sphere { centre, radius } if radius > by => Some(Self::Sphere {
+                centre,
+                radius: radius - by,
+            }),
+            // the same cone, its apex moved in by `by` over the sine of the half angle
+            Self::Cone { apex, axis, slope } if slope > 0.0 => Some(Self::Cone {
+                apex: apex + axis * (by * (1.0 + slope * slope).sqrt() / slope),
+                axis,
+                slope,
+            }),
+            _ => None,
+        }
+    }
+
+    /// How far `p` stands off the solid's wall, below zero inside, for the kinds of
+    /// [`Self::thinner`].
+    pub(crate) fn off(&self, p: Point3) -> Option<f64> {
+        let from = |e: Vec3, axis: Vec3| (e - axis * e.dot(axis)).length();
+        match *self {
+            Self::Cylinder { foot, axis, radius } => Some(from(p - foot, axis) - radius),
+            Self::Sphere { centre, radius } => Some((p - centre).length() - radius),
+            Self::Cone { apex, axis, slope } => {
+                let e = p - apex;
+                Some((from(e, axis) - slope * e.dot(axis)) / (1.0 + slope * slope).sqrt())
+            }
+            Self::Torus { .. } | Self::Slab { .. } | Self::Band(_) => None,
+        }
+    }
+
+    /// How far `p` stands out of the solid, negative inside it: a convex function of the point, as the
+    /// solid is convex. [`Self::off`] for its kinds. A torus is its hull. A band has no closed form:
+    /// the length of its chord along `d` on the nearer side of `p`, and `None` where that line misses it.
+    pub(crate) fn off_along(&self, p: Point3, d: Vec3) -> Option<f64> {
+        let split = |o: Point3, axis: Vec3| {
+            let e = p - o;
+            let along = e.dot(axis);
+            (along, e - axis * along)
+        };
+        match *self {
+            Self::Cylinder { .. } | Self::Sphere { .. } | Self::Cone { .. } => self.off(p),
+            Self::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => {
+                let (along, across) = split(centre, axis);
+                Some(fmath::hypot((across.length() - major).max(0.0), along) - minor)
+            }
+            Self::Slab {
+                foot,
+                axis,
+                radius,
+                toward,
+            } => {
+                let across = split(foot, axis).1;
+                Some((across - toward * across.dot(toward).max(0.0)).length() - radius)
+            }
+            Self::Band(band) => {
+                let [lo, hi] = band.chord(p, d)?;
+                Some(lo.max(-hi))
+            }
+        }
     }
 
     /// A bound `b` such that no point `at + q + t d` inside the solid with `|q| <= w` has
@@ -1451,6 +1538,73 @@ mod tests {
 
     fn near(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-12 * (1.0 + b.abs())
+    }
+
+    /// How far a point is out of each kind, against its chord: a point is in the solid where its
+    /// line is there, and the step out is no longer than the way along any line.
+    #[test]
+    fn a_point_is_out_of_a_solid_as_its_chord_says() {
+        let (foot, centre) = (Point3::new(0.3, -0.2, 0.1), Point3::new(-0.1, 0.4, 0.2));
+        let axis = unit(Vec3::new(0.2, -0.1, 1.0)).unwrap();
+        let toward = unit(axis.cross(Vec3::new(0.0, 1.0, 0.3))).unwrap();
+        let solids = [
+            EndSolid::Cylinder {
+                foot,
+                axis,
+                radius: 1.5,
+            },
+            EndSolid::Cone {
+                apex: foot,
+                axis,
+                slope: 0.7,
+            },
+            EndSolid::Sphere {
+                centre,
+                radius: 1.8,
+            },
+            EndSolid::Torus {
+                centre,
+                axis,
+                major: 1.2,
+                minor: 0.6,
+            },
+            EndSolid::Slab {
+                foot,
+                axis,
+                radius: 1.1,
+                toward,
+            },
+        ];
+        let d = unit(Vec3::new(0.8, 0.5, -0.2)).unwrap();
+        for solid in solids {
+            let (mut inside, mut outside) = (0, 0);
+            for i in 0..1331 {
+                let at = |k: i32| f64::from(i / k % 11) * 0.6 - 2.97;
+                let p = Point3::new(at(1), at(11), at(121));
+                let off = solid.off_along(p, d).unwrap();
+                match solid.chord(p, d) {
+                    Some([lo, hi]) if lo < 0.0 && hi > 0.0 => {
+                        inside += 1;
+                        assert!(
+                            off < 1e-12 && -off <= hi.min(-lo) + 1e-12,
+                            "{solid:?} {p:?}"
+                        );
+                    }
+                    Some([lo, hi]) => {
+                        outside += 1;
+                        assert!(
+                            off > -1e-12 && off <= lo.max(-hi) + 1e-12,
+                            "{solid:?} {p:?}"
+                        );
+                    }
+                    None => {
+                        outside += 1;
+                        assert!(off > -1e-12, "{solid:?} {p:?}");
+                    }
+                }
+            }
+            assert!(inside > 20 && outside > 20, "{solid:?}");
+        }
     }
 
     /// Each kind's chord against its closed form: a ball's through its centre is its

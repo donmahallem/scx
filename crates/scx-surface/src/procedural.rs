@@ -127,13 +127,13 @@ pub use offset::{
     Place, WholeBox, fit_floor,
 };
 pub use path::{Carry, PathMotion, RailPiece};
-pub(crate) use revolved::revolution_offset;
 pub use revolved::{
     MAX_PIECES as MAX_REVOLVED_PIECES, NetRevolution, PLANE as REVOLVED_PLANE,
     RECOGNISED as REVOLVED_RECOGNISED, RevolvedError, RevolvedOffset, Turning,
     collapses_everywhere, continued_along_meridian, net_revolution, net_revolution_proved,
     offset_revolved, offset_revolved_rimmed, revolution_axis, turning,
 };
+pub(crate) use revolved::{longest, net_revolution_proved_paid, revolution_offset};
 pub use same_revolution::same_revolution;
 pub use screw::{RadialLaw, Screw};
 pub use screwed::{
@@ -1308,6 +1308,19 @@ impl Revolution {
     #[must_use]
     pub fn generator_nurbs(&self) -> Option<NurbsCurve<3>> {
         self.profile.nurbs()
+    }
+
+    /// The most control points [`Self::generator_nurbs`] has, without making it: for a caller that
+    /// pays for them first.
+    #[must_use]
+    pub fn generator_points(&self) -> usize {
+        match &self.profile.shape {
+            Shape::Closed(Closed::Line { .. }) => 2,
+            // a turn at most, in quarters
+            Shape::Closed(Closed::Conic { .. }) => 9,
+            Shape::Nurbs(n) => n.points().len(),
+            Shape::Meridian(m) => m.fit().points().len(),
+        }
     }
 
     /// The generator over its range in the coordinates `f . (p - origin)`, one for each `f` of
@@ -3270,7 +3283,8 @@ impl Procedural {
     /// How many stored numbers (knots, control points, stations, path pieces, volume maps) one
     /// evaluation of the definition over a box may read, its bases' included, at least 1. Read,
     /// not counted: no list and no base is visited.
-    pub(crate) const fn reads(&self) -> usize {
+    #[must_use]
+    pub const fn reads(&self) -> usize {
         self.reads
     }
 
