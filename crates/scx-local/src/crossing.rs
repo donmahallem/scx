@@ -1075,7 +1075,7 @@ fn split_hanging_on_path(
     // A hanging edge the meet crosses inside one of its pieces (the single wall's seam:
     // #26597's chamfer cone moved out past the side, its seam vertex on the cut-off rim): the
     // piece is parted there, a junction of its own. An edge met nowhere inside a piece, or at
-    // more than one point, is left to the count of the cut edges below.
+    // more than one point, is left to [`join_hanging_edges`].
     // perf: one meeting search per hanging edge and piece of a cut lens's meet.
     for &(e, _) in hanging {
         let g = draft.edge(e).ok_or_else(|| absent(e.into()))?.geometry();
