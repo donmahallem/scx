@@ -10,6 +10,9 @@
 //! its own file. They are looked up there and copied with it, under numbers that nothing in the root
 //! has or names ([`Copied`]). The coordinates of the point take their units like any other point's.
 //!
+//! A file that supplies a point can state another length unit than the root. Its numbers are read in
+//! the root's unit all the same, and [`Bound::other_units`] names the file and both units.
+//!
 //! ```
 //! use std::collections::BTreeMap;
 //! use scx_num::budget::{Budget, Stop};
@@ -41,18 +44,23 @@
 //!   placement names, for a section or a record looked at, or for 32 parts of what is copied: a parameter at any depth, or up to 64 bytes of a text or a
 //!   keyword, the header, the anchors and the names of the targets included. The stop is asked for
 //!   at each payment. Memory is taken only for what is paid.
+//!   Each file that a point comes from is gone through once for the units it states, and where one
+//!   states any, the root is too: a unit for each of their records.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use scx_num::budget::{Budget, Exhausted, Stop, Stopped};
 use scx_num::error::ErrorKind;
 use scx_p21::exchange::Record;
+use scx_p21::units::{UnitKind, listed, unit_factor};
 use scx_p21::{DataSection, Exchange, Instance, Param, links};
 
 /// One member to read and the caller's index of supplied exchanges.
 pub struct Delivery<'a> {
+    name: &'a str,
     exchange: &'a Exchange,
+    files: BTreeMap<&'a str, &'a Exchange>,
     root: links::Root<'a>,
 }
 
@@ -68,6 +76,25 @@ pub struct Bound<'a> {
     /// The points and directions copied because a placement names them, by their number in
     /// [`Self::exchange`]. Reading may name one of these, which the caller's file does not have.
     pub copied: Vec<Copied<'a>>,
+    /// The documents that a point comes from and that state other length units than the root, in the
+    /// order of their names. The coordinates are still read in the root's.
+    pub other_units: Vec<OtherUnits<'a>>,
+}
+
+/// A document that supplies a point, by itself or as a placement's location, and that states other
+/// length units than the root. Nothing is converted: 2 is 2 of the root's unit, wherever the file it
+/// comes from means 2 of its own.
+///
+/// A file states a unit in each of its representation contexts. There is no note where both files
+/// state the same ones, or where either states none whose size can be read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtherUnits<'a> {
+    /// The document that supplies the point.
+    pub document: &'a str,
+    /// The sizes in millimetres of the length units it states, ascending.
+    pub units: Vec<f64>,
+    /// Those of the length units that the root states, ascending.
+    pub root: Vec<f64>,
 }
 
 /// A point or a direction that a placement of another file names. There is one copy of it however
@@ -185,6 +212,15 @@ enum Seen {
     Text(usize),
 }
 
+/// How far apart, as a part of either, two readings of one length unit may lie: an inch of 25.4 mm
+/// and one of 0.0254 m.
+const SAME_UNIT: f64 = 1e-12;
+
+/// Whether `a` and `b`, in millimetres, are one length unit.
+fn same_unit(a: f64, b: f64) -> bool {
+    (a - b).abs() <= SAME_UNIT * a.max(b)
+}
+
 /// Pays for what is read and copied, before it is.
 struct Meter<'b, F> {
     budget: &'b mut Budget,
@@ -251,6 +287,32 @@ impl<F: FnMut(Seen)> Meter<'_, F> {
             self.params(&r.params)?;
         }
         Ok(())
+    }
+
+    /// The sizes in millimetres of the length units that the representation contexts of `ex` list,
+    /// ascending, each once. A unit whose size the file does not state is left out.
+    fn length_units(&mut self, ex: &Exchange) -> Result<Vec<f64>, Unbound> {
+        let mut sizes = Vec::new();
+        for section in &ex.sections {
+            self.pay(1)?;
+            for (id, instance) in section.instances() {
+                // Looking what it is.
+                self.pay(1)?;
+                if !instance.has("GLOBAL_UNIT_ASSIGNED_CONTEXT") {
+                    continue;
+                }
+                self.records(instance.records())?;
+                for (kind, unit) in listed(ex, *id) {
+                    self.pay(1)?;
+                    if kind == UnitKind::Length {
+                        sizes.extend(unit_factor(ex, unit).map(|(_, size)| size));
+                    }
+                }
+            }
+        }
+        sizes.sort_by(f64::total_cmp);
+        sizes.dedup_by(|a, b| same_unit(*a, *b));
+        Ok(sizes)
     }
 }
 
@@ -345,6 +407,8 @@ struct Copies<'a> {
     /// one instance from another and nothing else: no order of addresses is seen outside.
     numbers: BTreeMap<*const Instance, u64>,
     copied: Vec<Copied<'a>>,
+    /// The documents that a point comes from.
+    measured: BTreeSet<&'a str>,
 }
 
 /// Why one reference supplies nothing, or all of the binding ends.
@@ -372,8 +436,13 @@ impl<'a> Delivery<'a> {
     /// two files of one name decides which is meant before it hands them in.
     pub fn new(name: &'a str, files: BTreeMap<&'a str, &'a Exchange>) -> Option<Self> {
         let exchange = *files.get(name)?;
-        let root = links::Resolver::new(files).into_root(name)?;
-        Some(Self { exchange, root })
+        let root = links::Resolver::new(files.clone()).into_root(name)?;
+        Some(Self {
+            name,
+            exchange,
+            files,
+            root,
+        })
     }
 
     /// Take each entity reference of the root as a point. Use only for deliveries
@@ -414,6 +483,10 @@ impl<'a> Delivery<'a> {
     ///
     /// Each local name has one record of its own, however many entities of the root use it. What
     /// placements name is copied once for all of them ([`Bound::copied`]).
+    ///
+    /// The coordinates of a location take the length unit of the representation in the root that uses
+    /// the placement, like every point's, and not the unit that their own file states. Where the two
+    /// files state different ones, [`Bound::other_units`] says so.
     ///
     /// # Errors
     ///
@@ -468,6 +541,7 @@ impl<'a> Delivery<'a> {
             last: ids.into_iter().flatten().fold(named, u64::max),
             numbers: BTreeMap::new(),
             copied: Vec::new(),
+            measured: BTreeSet::new(),
         };
         let mut findings = Vec::new();
         for source in self.root.ids() {
@@ -477,6 +551,7 @@ impl<'a> Delivery<'a> {
                 Err(Refused::Unbound(e)) => return Err(e),
             }
         }
+        let other_units = self.other_units(&copies.measured, &mut meter)?;
         if !copies.records.is_empty() {
             sections.push(DataSection::new(None, copies.records).0);
         }
@@ -491,7 +566,44 @@ impl<'a> Delivery<'a> {
             exchange,
             findings,
             copied: copies.copied,
+            other_units,
         })
+    }
+
+    /// Those of `documents` that state other length units than the root. Neither the root nor a file
+    /// is gone through where there is nothing to hold its units to.
+    fn other_units<'s>(
+        &'s self,
+        documents: &BTreeSet<&'s str>,
+        meter: &mut Meter<'_, impl FnMut(Seen)>,
+    ) -> Result<Vec<OtherUnits<'s>>, Unbound> {
+        let mut found = Vec::new();
+        for &document in documents {
+            let Some(file) = self.files.get(document).filter(|_| document != self.name) else {
+                continue;
+            };
+            let units = meter.length_units(file)?;
+            if !units.is_empty() {
+                found.push((document, units));
+            }
+        }
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = meter.length_units(self.exchange)?;
+        if root.is_empty() {
+            return Ok(Vec::new());
+        }
+        let same = |units: &[f64]| {
+            units.len() == root.len() && units.iter().zip(&root).all(|(&a, &b)| same_unit(a, b))
+        };
+        found.retain(|(_, units)| !same(units));
+        let others = found.into_iter().map(|(document, units)| OtherUnits {
+            document,
+            units,
+            root: root.clone(),
+        });
+        Ok(others.collect())
     }
 
     /// Copies what the root's `source` leads to and what that names: all of it is checked before any
@@ -559,6 +671,11 @@ impl<'a> Delivery<'a> {
             names.push(known.or(Some(last)));
         }
 
+        let supplied = new.iter().map(|(_, part)| part).chain([&target]);
+        let measured: Vec<_> = supplied
+            .filter(|t| t.instance.name() == "CARTESIAN_POINT")
+            .map(|t| t.document)
+            .collect();
         for (number, part) in new {
             meter.records(part.instance.records())?;
             copies.records.push((number, part.instance.clone()));
@@ -571,6 +688,8 @@ impl<'a> Delivery<'a> {
                 id: part.id,
             });
         }
+        // A location is new, or its document is in there already.
+        copies.measured.extend(measured);
         meter.records(target.instance.records())?;
         let params = target.instance.params().iter().zip(names);
         let params = params.map(|(p, name)| name.map_or_else(|| p.clone(), Param::Ref));
