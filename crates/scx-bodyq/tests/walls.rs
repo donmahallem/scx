@@ -209,6 +209,47 @@ fn a_wall_that_bows_is_not_square_though_it_meets_the_face_squarely() {
     }
 }
 
+// The same body far from the origin has the same walls.
+#[test]
+fn a_wall_that_bows_is_not_square_wherever_the_body_lies() {
+    let d = Document::default();
+    for far in [0.0, 1e2, 1e4, 1e6, 1e8] {
+        for [x, y] in [[far, 0.0], [0.0, -far], [far, far]] {
+            let outline = [[x, y], [x + 4.0, y], [x + 4.0, y + 3.0], [x, y + 3.0]];
+            let bows = [0.0, 1e-6, 1e-4];
+            for by in if far < 1e7 { &bows[..] } else { &bows[..1] } {
+                let prism = bowed_prism(&outline, 5.0, (*by, [0.0, 5.0]), &d).unwrap();
+                let prism = prism.finish(&d).unwrap().0;
+                for z in [1.0, -1.0] {
+                    let read = draft(&prism, facing(&prism, Vec3::new(0.0, 0.0, z))).unwrap();
+                    let straight = read != Draft::Other;
+                    assert_eq!(straight, *by == 0.0, "bowed by {by:e} at {x:e}, {y:e}");
+                }
+            }
+        }
+    }
+}
+
+// Far out the nets' points carry the rounding of their coordinates, and are straight walls still.
+#[test]
+fn straight_walls_held_as_nets_are_square_far_from_the_origin() {
+    let d = Document::default();
+    for far in [1e4, 1e6, 1e8] {
+        for f in [world(), turned()] {
+            let origin = f.origin() + Vec3::new(-0.6, 0.48, 0.64) * far;
+            let f = Frame::new(origin, f.z().as_vec(), f.x().as_vec()).unwrap();
+            let b = block(&f, [mm(3.0), mm(2.0), mm(1.5)], &d).unwrap();
+            let walls = common::nurbs_twin_but(&b.body, &[b.faces.top, b.faces.bottom]);
+            square(&walls, b.faces.top);
+            square(&walls, b.faces.bottom);
+            let c = cylinder(&f, mm(1.2), mm(2.5), &d).unwrap();
+            let tube = common::nurbs_twin_but(&c.body, &[c.faces.top, c.faces.bottom]);
+            square(&tube, c.faces.top);
+            square(&tube, c.faces.bottom);
+        }
+    }
+}
+
 // Only planes and cones are read as drafted walls: the same walls as nets are not.
 #[test]
 fn drafted_walls_held_as_nets_are_other() {
