@@ -11321,6 +11321,33 @@ fn a_rod_whose_rims_close_within_the_uncertainty_is_read() {
     }
 }
 
+/// A rim open by hardly more than a rounding, the two vertices no farther apart than that: the edge
+/// between them collapses, with healing and without, and no line of no length is asked for.
+#[test]
+fn a_rim_open_by_a_rounding_alone_is_read_with_healing_and_without() {
+    for heal in [true, false] {
+        let mut opts = ReadOptions::default();
+        opts.heal = heal;
+        for gap in [1e-7, 1e-9, 1e-11, 1e-12, 4e-13, 1e-14] {
+            let what = format!("{gap}, healing {heal}");
+            let disk = disk_in_a_ring_with_an_open_rim(gap, [[0.0; 3]; 2]);
+            let b = try_built_with(&disk, &opts).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(counts(&b), [1, 1, 2, 2, 2], "{what}");
+            assert!(b.findings.list.is_empty(), "{what}: {:?}", b.findings.list);
+            for (got, want) in face_areas(&b).into_iter().zip([9.0 * PI, 27.0 * PI]) {
+                assert!((got - want).abs() <= 1e-6, "{what}: {got}, {want}");
+            }
+            for turned in [false, true] {
+                let rod = rod_with_open_rims(gap, 2.0, turned);
+                let b = try_built_with(&rod, &opts).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(counts(&b), [2, 2, 3, 3, 2], "{what}, {turned}");
+                assert!(b.findings.list.is_empty(), "{what}: {:?}", b.findings.list);
+                near(vol(&b), 45.0 * PI);
+            }
+        }
+    }
+}
+
 /// A vertex too far beside the rim's end (about 1.7 times the gap) leaves the edge over the gap the
 /// whole rim, which the findings name. The disk between the two is still no wall: left out as one, the
 /// ring would lose its hole and nothing would tell.
