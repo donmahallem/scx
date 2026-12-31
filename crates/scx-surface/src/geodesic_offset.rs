@@ -222,13 +222,7 @@ pub fn geodesic_offset(
         &mut shoot,
         ivl,
         |shoot, t| {
-            // the interval may end at a corner of the curve: its end is read on the piece asked
-            let on = if t < ivl.max() {
-                Approach::Above
-            } else {
-                Approach::Below
-            };
-            let (end, along) = shoot.end_at(t, on)?;
+            let (end, along) = shoot.end_at(t, within(ivl, t))?;
             Ok(Shot { t, end, along })
         },
         folds,
@@ -322,12 +316,8 @@ pub fn geodesic_offset_between(
     for (a, b) in params.iter().zip(params.iter().skip(1)) {
         for f in [0.25, 0.75] {
             let t = a + f * (b - a);
-            worst = worst.max(
-                offset
-                    .curve
-                    .point(t)
-                    .distance(shoot.end_at(t, Approach::Above)?.0),
-            );
+            let (end, _) = shoot.end_at(t, within(ivl, t))?;
+            worst = worst.max(offset.curve.point(t).distance(end));
         }
     }
     Ok(Length::from_mm(worst))
@@ -663,6 +653,16 @@ fn breaks_of(surface: &Surface, axis: ParamAxis, lo: f64, hi: f64) -> Option<Vec
         Some(breaks.into_iter().rev().map(|x| -x).collect())
     } else {
         breaks_of(o.base(), axis, lo, hi)
+    }
+}
+
+/// The side of `t` that `ivl` lies on: the curve may turn a corner where the interval ends, and a
+/// station between can round to that end.
+fn within(ivl: Extent1d, t: f64) -> Approach {
+    if t < ivl.max() {
+        Approach::Above
+    } else {
+        Approach::Below
     }
 }
 

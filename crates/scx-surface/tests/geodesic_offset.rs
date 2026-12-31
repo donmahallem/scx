@@ -35,6 +35,7 @@ use scx_nurbs::{Approach, NurbsCurve};
 use scx_surface::{
     Cone, Cylinder, GeodesicOffset, GeodesicOffsetError, Plane, Ray, Side, Sphere, Surface,
     extend_to_hold, geodesic_end, geodesic_from, geodesic_leaves, geodesic_offset,
+    geodesic_offset_between,
 };
 
 fn mm(x: f64) -> Length {
@@ -673,6 +674,119 @@ fn bent_legs_that_meet_at_a_corner_on_a_sphere_offset_each_by_its_own_direction(
             assert!((off(Point3::ORIGIN + w, leg) - by.signum()).abs() <= 1e-9);
         }
     }
+}
+
+/// The degree 1 curve through `points`, each at its own parameter in `at`.
+fn bent_line(points: &[Point3], at: &[f64]) -> Curve {
+    let mut knots = vec![at[0]];
+    knots.extend(at);
+    knots.push(at[at.len() - 1]);
+    let knots = scx_nurbs::KnotVector::new(1, knots).unwrap();
+    let points = points.iter().map(|p| p.to_array()).collect();
+    Curve::Nurbs(NurbsCurve::new(knots, points, None).unwrap().into())
+}
+
+/// How far `o` lies from the geodesics 2 to `side` of `c` at the quarters of its spans.
+fn between(c: &Curve, over: Extent1d, o: &GeodesicOffset, side: Side) -> f64 {
+    let (s, dom) = sheet();
+    let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+    geodesic_offset_between(
+        &s,
+        &dom,
+        c,
+        over,
+        o,
+        mm(2.0),
+        side,
+        mm(1e-7),
+        &mut budget,
+        &stop,
+    )
+    .unwrap()
+    .mm()
+}
+
+/// Over an interval of a few roundings a quarter station rounds to the interval's end. At a corner
+/// there it is still measured against the leg that ends, not the next one.
+#[test]
+fn a_quarter_station_that_rounds_to_a_corner_is_measured_on_the_leg_that_ends_there() {
+    let (s, dom) = sheet();
+    let points = [
+        Point3::new(3.0, 5.0, 0.0),
+        Point3::new(10.0, 5.0, 0.0),
+        Point3::new(17.0, 4.3, 0.0),
+    ];
+    let mut off = Vec::new();
+    for j in [16.0, 17.0, 24.0, 31.0, 32.0] {
+        let b = 1.0 + j * f64::EPSILON;
+        let bent = bent_line(&points, &[1.0, b, 2.0]);
+        let over = Extent1d::new(1.0, b).unwrap();
+        for (side, y) in [(Side::Left, 7.0), (Side::Right, 3.0)] {
+            let o = offset(&s, &dom, &bent, over, 2.0, side, 1e-7).unwrap();
+            let end = o.curve.point(b);
+            assert!(
+                end.distance(Point3::new(10.0, y, 0.0)) <= 1e-7,
+                "{j} {side:?}: {end:?}"
+            );
+            let gap = between(&bent, over, &o, side);
+            if gap.is_nan() || gap > 1e-7 {
+                off.push((j, side, gap));
+            }
+        }
+    }
+    assert!(off.is_empty(), "{off:?}");
+}
+
+/// The same leg between two corners: a station that rounds to its start is read on it too, not on
+/// the leg before.
+#[test]
+fn a_short_leg_between_two_corners_is_measured_on_itself_at_both_ends() {
+    let (s, dom) = sheet();
+    let points = [
+        Point3::new(3.0, 4.3, 0.0),
+        Point3::new(6.0, 5.0, 0.0),
+        Point3::new(13.0, 5.0, 0.0),
+        Point3::new(17.0, 4.3, 0.0),
+    ];
+    let mut off = Vec::new();
+    for j in [16.0, 17.0, 24.0, 31.0, 32.0] {
+        let b = 1.0 + j * f64::EPSILON;
+        let bent = bent_line(&points, &[0.0, 1.0, b, 2.0]);
+        let over = Extent1d::new(1.0, b).unwrap();
+        for side in [Side::Left, Side::Right] {
+            let o = offset(&s, &dom, &bent, over, 2.0, side, 1e-7).unwrap();
+            let gap = between(&bent, over, &o, side);
+            if gap.is_nan() || gap > 1e-7 {
+                off.push((j, side, gap));
+            }
+        }
+    }
+    assert!(off.is_empty(), "{off:?}");
+}
+
+/// A quarter station on a corner inside the interval is read on the leg after the corner: here one
+/// span whose first quarter is the corner, against the parallel of the second leg.
+#[test]
+fn a_quarter_station_on_a_corner_inside_the_interval_is_measured_on_the_leg_after() {
+    let points = [
+        Point3::new(3.0, 5.0, 0.0),
+        Point3::new(10.0, 5.0, 0.0),
+        Point3::new(17.0, 4.3, 0.0),
+    ];
+    let bent = bent_line(&points, &[0.0, 0.25, 1.0]);
+    let speed = (points[2] - points[1]) * (1.0 / 0.75);
+    let left = Vec3::new(-speed.y, speed.x, 0.0) * (1.0 / speed.length());
+    let o = GeodesicOffset {
+        curve: Curve::Line(Line::new(points[1] - speed * 0.25 + left * 2.0, speed).unwrap()),
+        worst: mm(0.0),
+        stations: 2,
+        params: vec![0.0, 1.0],
+        basis: Basis::Sampled {
+            owed: Owed::GeodesicOffset,
+        },
+    };
+    let gap = between(&bent, Extent1d::new(0.0, 1.0).unwrap(), &o, Side::Left);
+    assert!(gap <= 1e-7, "{gap}");
 }
 
 /// SolidCraft's slanted half cylinder (`extend_a_trimmed_edge_of_a_half_cylinder`, PF5254):
