@@ -234,20 +234,25 @@ fn a_rational_spline_is_read() {
     }
 }
 
-/// A body is read as a simple instance alone, as the import reads it. A complex one is listed.
+/// A body is read as a complex instance too, whichever of its types comes first, as the import reads
+/// it. One without the type that has its shell is listed.
 #[test]
-fn a_complex_body_is_listed() {
+fn a_complex_body_is_read() {
+    let uses = "#50=CLOSED_SHELL('',());\n";
+    let bodies = |body: &str| {
+        let c = composites(&used("", "", "", 100, uses), &format!("({body}{NAMED})"));
+        (c.tables[0].shapes[0].bodies.len(), c.unread.len())
+    };
     for body in [
         "MANIFOLD_SOLID_BREP(#50)SOLID_MODEL()",
         "BREP_WITH_VOIDS((#50))MANIFOLD_SOLID_BREP(#50)SOLID_MODEL()",
         "FACETED_BREP()MANIFOLD_SOLID_BREP(#50)SOLID_MODEL()",
+        "SOLID_MODEL()MANIFOLD_SOLID_BREP(#50)",
         "SHELL_BASED_SURFACE_MODEL((#50))",
     ] {
-        let c = composites(&row("", "", ""), &format!("({body}{NAMED})"));
-        assert_eq!(c.unread.len(), 1, "{body}");
-        assert_eq!(c.unread[0].entity, 100);
-        assert!(c.tables[0].shapes[0].bodies.is_empty());
+        assert_eq!(bodies(body), (1, 0), "{body}");
     }
+    assert_eq!(bodies("BREP_WITH_VOIDS((#50))SOLID_MODEL()"), (0, 1));
 }
 
 /// The curves, surfaces and what they stand on in the schema of AP242 edition 4, and the

@@ -964,7 +964,7 @@ fn any_representation_lists_a_body(ex: &Exchange) -> bool {
             .is_some_and(|items| {
                 items.iter().filter_map(Param::as_ref_id).any(|i| {
                     ex.get(i).is_some_and(|ie| {
-                        product::body_kind(ie.name()).is_some_and(|k| !is_new(k))
+                        product::body_of(ie).is_some_and(|k| !is_new(k))
                             || (tessellated::is_item(ie) && !tessellated::is_scan(ie))
                     })
                 })

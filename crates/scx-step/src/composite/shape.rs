@@ -12,7 +12,7 @@ use scx_p21::error::EntityCause;
 use scx_p21::exchange::{Exchange, Instance, Param};
 use scx_p21::part42::geom::{Curve, P3, Placement, Surface};
 use scx_p21::part42::read::Reader;
-use scx_p21::product::body_kind;
+use scx_p21::product::body_of;
 use scx_p21::units::Units;
 use scx_p21::{DataSection, P21Error};
 
@@ -391,7 +391,7 @@ impl<'a> Geometry<'a> {
 
     fn read_body(&mut self, rep: u64, context: Context, id: u64) -> Result<Vec<Arc<ImportedBody>>> {
         let e = self.get(id)?;
-        let kind = body_kind(e.name()).ok_or_else(|| wrong(e, id, "a body"))?;
+        let kind = body_of(e).ok_or_else(|| wrong(e, id, "a body"))?;
         self.reader(context)?;
         let resolved = self
             .resolved(context)
@@ -402,7 +402,11 @@ impl<'a> Geometry<'a> {
         } else {
             skeleton::body(self.ex, id, kind, self.opts.closed_models)?
         };
-        let name = text(e.params(), 0);
+        let name = text(
+            e.record("REPRESENTATION_ITEM")
+                .unwrap_or_else(|| e.params()),
+            0,
+        );
         let pieces = skeleton::pieces(plan);
         let proved_to = self.opts.proved_to;
         let mut out = Vec::with_capacity(pieces.len());
@@ -567,7 +571,7 @@ impl<'a> Geometry<'a> {
     ) -> core::result::Result<(), UnreadKind> {
         let bad = UnreadKind::of;
         let e = self.get(id).map_err(bad)?;
-        if self.dry && (body_kind(e.name()).is_some() || is_geometry(e)) {
+        if self.dry && (body_of(e).is_some() || is_geometry(e)) {
             return Ok(());
         }
         // What two representations of one shape list in units of one size is one item of it.
@@ -579,7 +583,7 @@ impl<'a> Geometry<'a> {
         if !stated.met.insert((units, id)) {
             return Ok(());
         }
-        if body_kind(e.name()).is_some() {
+        if body_of(e).is_some() {
             to.bodies.extend(self.body(rep, context, id).map_err(bad)?);
         } else if e.has("AXIS2_PLACEMENT_3D") {
             to.placements
@@ -897,7 +901,7 @@ fn is_basis(e: &Instance) -> bool {
 }
 
 fn is_geometry(e: &Instance) -> bool {
-    body_kind(e.name()).is_none()
+    body_of(e).is_none()
         && (is_surface(e)
             || is_basis(e)
             || is_curve(e)

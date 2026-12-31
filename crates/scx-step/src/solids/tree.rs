@@ -31,7 +31,7 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_p21::error::{EntityCause, InvalidValue, Limit, Unsupported};
 use scx_p21::part42::geom::{self, BoxDomain, Solid, SolidOperator};
 use scx_p21::part42::read::Reader;
-use scx_p21::product::{BodyKind, body_kind};
+use scx_p21::product::{BodyKind, body_of};
 use scx_p21::{Exchange, P21Error, Param};
 use scx_surface::Surface;
 
@@ -430,7 +430,7 @@ fn shells(
 ) -> Result<Option<Vec<ShellPlan>>, P21Error> {
     let e = ex.get(id);
     let name = e.map_or("", |e| e.name());
-    match body_kind(name) {
+    match e.and_then(body_of) {
         Some(
             kind @ (BodyKind::ManifoldSolidBrep | BodyKind::BrepWithVoids | BodyKind::FacetedBrep),
         ) => {

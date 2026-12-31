@@ -5656,6 +5656,100 @@ fn a_solid_no_representation_lists_is_read_unless_a_body_is_listed() {
     assert!(r.bodies[0].representation.is_some());
 }
 
+/// The six faces of the box from `lo` to `hi`, each a `FACE_SURFACE` in one `POLY_LOOP`.
+fn poly_box(w: &mut W, lo: V, hi: V) -> Vec<u64> {
+    let corner = |k: usize| [0, 1, 2].map(|i| if k >> i & 1 == 1 { hi[i] } else { lo[i] });
+    let points: Vec<u64> = (0..8).map(|k| w.pt(corner(k))).collect();
+    // corners counter-clockwise from outside, the normal and a direction in the plane
+    let sides: [([usize; 4], V, V); 6] = [
+        ([0, 2, 3, 1], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+        ([4, 5, 7, 6], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+        ([2, 6, 7, 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0, 4, 6, 2], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([1, 3, 7, 5], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ];
+    sides
+        .map(|(of, z, x)| {
+            let l = w.add(format!("POLY_LOOP('',({}))", list(&of.map(|k| points[k]))));
+            let b = w.add(format!("FACE_OUTER_BOUND('',#{l},.T.)"));
+            let on = w.plane(corner(of[0]), z, x);
+            w.add(format!("FACE_SURFACE('',(#{b}),#{on},.T.)"))
+        })
+        .to_vec()
+}
+
+/// A body written as an entity of several types is the one those types make together, whichever
+/// comes first in the file: its outer shell is that of `MANIFOLD_SOLID_BREP`, its voids are those of
+/// `BREP_WITH_VOIDS`, its name that of `REPRESENTATION_ITEM`. A block of 10 x 20 x 30 with a void
+/// of 3 x 4 x 5.
+#[test]
+fn a_body_of_several_types_reads_each_from_its_own() {
+    // `types` with the outer shell for `O` and the turned shell of the void for `V`
+    let written = |types: &str, listed: bool| {
+        let mut w = W::default();
+        let faces = poly_box(&mut w, [0.0; 3], [10.0, 20.0, 30.0]);
+        let outer = closed_shell(&mut w, &faces);
+        let faces = poly_box(&mut w, [2.0; 3], [5.0, 6.0, 7.0]);
+        let void = closed_shell(&mut w, &faces);
+        let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{void},.F.)"));
+        let types = types.replace("(O)", &format!("(#{outer})"));
+        let id = w.add(format!("({})", types.replace("(V)", &format!("(#{void})"))));
+        let ex = if listed { w.file(&[id]) } else { w.unlisted(1) };
+        (ex, id)
+    };
+    let solid = "GEOMETRIC_REPRESENTATION_ITEM() MANIFOLD_SOLID_BREP(O) \
+                 REPRESENTATION_ITEM('n') SOLID_MODEL()";
+    for (types, faces, volume) in [
+        (
+            format!("BREP_WITH_VOIDS((V)) FACETED_BREP() {solid}"),
+            12,
+            5940.0,
+        ),
+        (
+            format!("FACETED_BREP() BREP_WITH_VOIDS((V)) {solid}"),
+            12,
+            5940.0,
+        ),
+        (format!("BREP_WITH_VOIDS((V)) {solid}"), 12, 5940.0),
+        (format!("{solid} BREP_WITH_VOIDS((V))"), 12, 5940.0),
+        (format!("FACETED_BREP() {solid}"), 6, 6000.0),
+        (solid.to_owned(), 6, 6000.0),
+        (
+            "GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('n') \
+             SHELL_BASED_SURFACE_MODEL((O))"
+                .to_owned(),
+            6,
+            6000.0,
+        ),
+    ] {
+        let (ex, id) = written(&types, true);
+        let r = read(&ex, &ReadOptions::default()).unwrap();
+        assert!(r.skipped.is_empty(), "{types}: {:?}", r.skipped);
+        assert_eq!((r.bodies[0].entity, r.bodies[0].name.as_str()), (id, "n"));
+        let b = built(&ex);
+        assert_eq!(b.body.faces().len(), faces, "{types}");
+        full_clean(&b);
+        near(vol(&b), volume);
+    }
+    // one that no representation lists
+    let (ex, _) = written(
+        &format!("BREP_WITH_VOIDS((V)) FACETED_BREP() {solid}"),
+        false,
+    );
+    near(vol(&built(&ex)), 5940.0);
+    // without the outer shell, or with a type of voids that lists none
+    for types in [
+        "BREP_WITH_VOIDS((V)) FACETED_BREP() REPRESENTATION_ITEM('n')".to_owned(),
+        format!("BREP_WITH_VOIDS() {solid}"),
+    ] {
+        let (ex, id) = written(&types, true);
+        let r = read(&ex, &ReadOptions::default()).unwrap();
+        let skipped: Vec<u64> = r.skipped.iter().map(|s| s.entity).collect();
+        assert_eq!((r.bodies.len(), skipped), (0, vec![id]), "{types}");
+    }
+}
+
 /// Unlisted topology is read in the file's one geometric representation context: with
 /// several, which units it is in is not said and the read refuses by name; with none, only
 /// assumed units read it, and the assumption is reported.

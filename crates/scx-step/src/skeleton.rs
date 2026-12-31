@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use scx_num::error::ErrorKind;
 use scx_p21::error::EntityCause;
 use scx_p21::exchange::InIdOrder;
-use scx_p21::product::BodyKind;
-use scx_p21::{Exchange, Instance, P21Error, Param};
+use scx_p21::product::{BodyKind, body_kind, body_of};
+use scx_p21::{Exchange, Instance, P21Error, Param, Record};
 
 use crate::complete::is_new;
 use crate::{ClosedModels, SolidOrSheet};
@@ -411,7 +411,15 @@ pub(crate) fn listed<'a>(
     ex: &'a Exchange,
     e: &'a Instance,
 ) -> impl Iterator<Item = (u64, &'a [Param])> + 'a {
-    let of = e.params().iter().skip(1).flat_map(|p| match p {
+    // Of a complex instance, what each of its types that lists shells has; a simple one has the name first.
+    let lists = |r: &&Record| body_kind(&r.name).is_some();
+    let skip = usize::from(!e.is_complex());
+    let records = e
+        .records()
+        .iter()
+        .filter(move |r| !e.is_complex() || lists(r));
+    let of = records.flat_map(move |r| r.params.iter().skip(skip));
+    let of = of.flat_map(|p| match p {
         Param::List(l) => l.as_slice(),
         p => core::slice::from_ref(p),
     });
@@ -506,6 +514,22 @@ pub(crate) fn body_while(
     body_at(ex, id, (kind, closed_models), Costs::Body, each)
 }
 
+/// Where the own attributes of `e`'s type `name` are: its parameters, and which is the first of them.
+/// A complex instance has them in a record of that type. A simple one, of whatever kind of that type,
+/// has them after the `inherited` ones.
+fn own<'a>(
+    e: &'a Instance,
+    id: u64,
+    name: &'static str,
+    inherited: usize,
+) -> Result<(&'a [Param], usize)> {
+    if !e.is_complex() {
+        return Ok((e.params(), inherited));
+    }
+    let of = e.record(name).ok_or_else(|| wrong(e, id, name))?;
+    Ok((of, 0))
+}
+
 /// [`body`]'s shells, which end with what `each` gives.
 #[cfg(test)]
 pub(crate) fn body_sparing(
@@ -525,13 +549,14 @@ fn body_at(
     each: Each<'_>,
 ) -> Result<(SolidOrSheet, Vec<ShellPlan>)> {
     let e = get(ex, id)?;
-    let p = e.params();
     match kind {
         BodyKind::ManifoldSolidBrep | BodyKind::FacetedBrep | BodyKind::BrepWithVoids => {
-            let outer = shell(ex, reference(id, p, 1)?, ShellRole::Outer, costs, each);
+            let (p, at) = own(e, id, "MANIFOLD_SOLID_BREP", 1)?;
+            let outer = shell(ex, reference(id, p, at)?, ShellRole::Outer, costs, each);
             let mut shells = vec![outer.map_err(|x| x.within(id))?];
             if kind == BodyKind::BrepWithVoids {
-                for v in refs_while(id, p, 2, &mut *each)? {
+                let (p, at) = own(e, id, "BREP_WITH_VOIDS", 2)?;
+                for v in refs_while(id, p, at, &mut *each)? {
                     shells.push(
                         shell(ex, v, ShellRole::Void, costs, each).map_err(|x| x.within(id))?,
                     );
@@ -540,7 +565,8 @@ fn body_at(
             Ok((SolidOrSheet::Solid, shells))
         }
         BodyKind::ShellBasedSurfaceModel => {
-            let mut shells = refs_while(id, p, 1, &mut *each)?
+            let (p, at) = own(e, id, "SHELL_BASED_SURFACE_MODEL", 1)?;
+            let mut shells = refs_while(id, p, at, &mut *each)?
                 .into_iter()
                 .map(|s| shell(ex, s, ShellRole::Model, costs, each).map_err(|x| x.within(id)))
                 .collect::<Result<Vec<_>>>()?;
@@ -561,7 +587,8 @@ fn body_at(
                 reversed: false,
                 faces: Vec::new(),
             };
-            for set in refs_while(id, p, 1, &mut *each)? {
+            let (p, at) = own(e, id, "FACE_BASED_SURFACE_MODEL", 1)?;
+            for set in refs_while(id, p, at, &mut *each)? {
                 let set =
                     shell(ex, set, ShellRole::Surface, costs, each).map_err(|x| x.within(id))?;
                 all.faces.extend(set.faces.into_iter().map(|mut f| {
@@ -659,8 +686,9 @@ pub(crate) fn unlisted(ex: &Exchange) -> Vec<(u64, Unlisted)> {
             }
         }
     }
-    let kind = |name: &str| {
-        scx_p21::product::body_kind(name)
+    let kind = |e: &Instance| {
+        let name = e.name();
+        body_of(e)
             .filter(|k| !is_new(*k))
             .map(Unlisted::Body)
             .or_else(|| SHELL_ITEMS.contains(&name).then_some(Unlisted::Shell))
@@ -669,7 +697,7 @@ pub(crate) fn unlisted(ex: &Exchange) -> Vec<(u64, Unlisted)> {
     let mut out: Vec<(u64, Unlisted)> = ex
         .instances()
         .filter(|(id, _)| !referenced.contains(id))
-        .filter_map(|(id, e)| kind(e.name()).map(|k| (id, k)))
+        .filter_map(|(id, e)| kind(e).map(|k| (id, k)))
         .collect();
     let rank = |k: &Unlisted| match k {
         Unlisted::Body(_) => 0,
