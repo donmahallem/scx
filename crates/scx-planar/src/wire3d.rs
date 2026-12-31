@@ -569,17 +569,9 @@ fn add_cycle_planes(edges: &[Edge3], pts: &[Point3], candidates: &mut Vec<Candid
             *slot = rb;
         }
     }
-    let mut pieces: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for v in 0..n {
-        if near.get(v).is_some_and(|l| !l.is_empty()) {
-            pieces
-                .entry(union_find::root(&mut parent, v))
-                .or_default()
-                .push(v);
-        }
-    }
-    for ids in pieces.values() {
-        add_spanning_plane(ids, pts, candidates);
+    let on_a_cycle = near.iter().enumerate().filter(|(_, l)| !l.is_empty());
+    for ids in union_find::groups(&mut parent, on_a_cycle.map(|(v, _)| (v, v))) {
+        add_spanning_plane(&ids, pts, candidates);
     }
     for (v, l) in near.iter_mut().enumerate() {
         l.sort_unstable();
