@@ -51,7 +51,8 @@
 //! - [`loop_corner`]: where a loop's moved arcs and lines meet again at a corner, and what closes
 //!   one that opens; [`rolling_circle`]: where a circle rolled along a closed path cuts into the
 //!   curve it traces; [`circle_points`]: which points place a circle or a line best (PF5074);
-//! - [`meeting_sine`]: how steeply a line through a point meets a straight segment.
+//! - [`meeting_sine`]: how steeply a line through a point meets a straight segment;
+//! - [`stretches_left`]: what is left of a straight side when segments on its line are taken out.
 //!
 //! Every decision is exact or certified: lines by the exact orientation sign, arcs by
 //! intervals rounded outward over the band of radii an arc's two ends allow. There is no
@@ -114,6 +115,7 @@ mod slab_fill;
 mod sources;
 pub mod spline;
 mod stack;
+mod stretches;
 pub mod tidy;
 mod touch_gap;
 mod touch_split;
@@ -209,6 +211,7 @@ pub use sketch_projection::{
 pub use slab_fill::{MAX_SLAB_EDGES, SlabFillError};
 pub use sources::{GivenPiece, SourceMap};
 pub use stack::{Directed, Stack, StackCorner, StackSource};
+pub use stretches::stretches_left;
 pub use transform::{
     chord_coordinates, scale_point, scale_value, scaled_axis, scaled_positive, transform_anchor,
     transformed_point,
