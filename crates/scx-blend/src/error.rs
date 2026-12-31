@@ -11,6 +11,7 @@ use scx_num::vector3d::Point3;
 use scx_surface::ProceduralError;
 use scx_surface::blend::{BlendError, RailError, StationError};
 
+use crate::bend_corner::BendLimit;
 use crate::size::SizeError;
 
 /// Why [`crate::Chain::new`], [`crate::sides`] or [`crate::trace`] gives no answer.
@@ -130,11 +131,14 @@ pub enum TraceError {
         /// what is owed ([`Owed::BallNotEnclosed`]); `None` where the face's radius is its
         /// definition's (a sphere, cylinder or torus).
         sampled: Option<Owed>,
+        /// Where the edge is a rim whose bend, tighter than the round, takes a corner of its own up to
+        /// `below` ([`Owed::BendRolled`], row `PF11513`): what is in the way of a larger one.
+        bend: Option<BendLimit>,
     },
     /// The rolling ball of constant radius `radius` folds over itself along the edge: at a
     /// station of the pin's scan (`ball_is_regular`, row `PF1292`) a point of its section is
     /// not progressive, `|c'|^2 - (p - c) . c'' <= 0`, so its touch circles move back and the
-    /// balls' envelope folds on itself. `fits` is the largest radius regular along the edge
+    /// balls' envelope folds on itself. `fits` is a suggested smaller size, sampled along the edge
     /// (`None`: no smaller ball is regular there either, or the blend was built at it and
     /// refused, `insert::blend_with`, the pin's #27797, row `PF3343`). Sampling, a round that
     /// folds inside itself alone is cut along its crease instead ([`Owed::BallsCover`], row
@@ -146,7 +150,7 @@ pub enum TraceError {
         edge: EdgeId,
         /// The ball's radius, millimetres.
         radius: f64,
-        /// The largest radius that is regular along the edge, millimetres.
+        /// A suggested smaller size, millimetres; not shown to be the largest that rolls.
         fits: Option<f64>,
     },
     /// A ball as wide as face `face` (a cylinder or torus of the ball's radius, the ball inside
@@ -329,6 +333,16 @@ pub enum TraceError {
         t: f64,
         /// How far the curve stands off the wall, in mm; infinite where the wall has no foot of it.
         off: f64,
+    },
+    /// Past an open end of its edge, the curve a held chamfer's sections are measured from
+    /// crosses the smooth seam its foot rolled over too (row `PF11737`), and where it crosses, or the
+    /// curve the next walls meet in from there, is not found. Measured on from the wall it has left, the
+    /// chamfer would be another one.
+    SeamCrossing {
+        /// The edge.
+        edge: EdgeId,
+        /// The spine parameter of the crossing, as near as it is known.
+        t: f64,
     },
     /// The curve the faces of an edge a chamfer is held from meet in is not solved, or is
     /// further from the edge than the edge's accuracy (row `PF5548`).
@@ -554,6 +568,7 @@ impl TraceError {
         | Self::Folds { edge, .. }
         | Self::LeavesWedge { edge, .. }
         | Self::SpineOffWall { edge, .. }
+        | Self::SeamCrossing { edge, .. }
         | Self::Rim { edge, .. }
         | Self::WedgeUnbounded { edge, .. }
         | Self::Station { edge, .. }
@@ -630,6 +645,7 @@ impl TraceError {
             | Self::Folds { .. }
             | Self::LeavesWedge { .. }
             | Self::SpineOffWall { .. }
+            | Self::SeamCrossing { .. }
             | Self::Rim { .. }
             | Self::WedgeUnbounded { .. }
             | Self::Undecided { .. }
@@ -710,6 +726,7 @@ impl TraceError {
             Self::Folds { .. } => "trace_folds",
             Self::LeavesWedge { .. } => "trace_leaves_wedge",
             Self::SpineOffWall { .. } => "trace_spine_off_wall",
+            Self::SeamCrossing { .. } => "trace_seam_crossing",
             Self::Rim { .. } => "trace_rim",
             Self::WedgeUnbounded { .. } => "trace_wedge_unbounded",
             Self::RegionUnproved { .. } => "trace_region_unproved",
@@ -773,6 +790,44 @@ impl fmt::Display for TraceError {
             }
             Self::StartsOutside { .. } => {
                 write!(f, "the first foot on the face at the edge is outside it")
+            }
+            Self::TooTight {
+                offset,
+                fits,
+                below,
+                bend: Some(limit),
+                ..
+            } => {
+                let below = below.unwrap_or(*offset);
+                match limit {
+                    BendLimit::Room => write!(
+                        f,
+                        "the edge bends tighter than the radius {offset}, and from {below} mm on the \
+                         round's corner at the bend runs past the end of the edge, past a jump in its \
+                         curvature or into the round across from it, which is not built yet"
+                    )?,
+                    BendLimit::RoundedCorner => write!(
+                        f,
+                        "the edge bends tighter than the radius {offset}, and from {below} mm on the \
+                         round's corner at the bend runs into the round of the picked edge that \
+                         meets this one"
+                    )?,
+                    BendLimit::BendRadius => write!(
+                        f,
+                        "the radius {offset} is near a local bend radius of the edge, where the \
+                         round's edge would turn too sharply; a little larger may fit"
+                    )?,
+                    BendLimit::Unsettled => write!(
+                        f,
+                        "the edge bends tighter than the radius {offset}, and cut for the round's \
+                         corner at the bend it does not hold the corner's ends where it was cut"
+                    )?,
+                }
+                if *fits > 0.0 {
+                    write!(f, ": a radius of {fits} fits")
+                } else {
+                    write!(f, "; no size shown to build is named")
+                }
             }
             Self::TooTight { offset, fits, .. } if *fits > 0.0 => write!(
                 f,
@@ -911,6 +966,11 @@ impl fmt::Display for TraceError {
                 "along the edge the held setbacks cannot be proved to stay in the wedge \
                  over t = {}..{}",
                 t[0], t[1]
+            ),
+            Self::SeamCrossing { t, .. } => write!(
+                f,
+                "past the edge's end the curve the chamfer's distances are measured from crosses a \
+                 smooth edge near t = {t}, and the walls' curve from there on is not found"
             ),
             Self::SpineOffWall { t, off, .. } => write!(
                 f,
@@ -1279,6 +1339,7 @@ impl scx_brep::Located for TraceError {
             | Self::Folds { edge, .. }
             | Self::LeavesWedge { edge, .. }
             | Self::SpineOffWall { edge, .. }
+            | Self::SeamCrossing { edge, .. }
             | Self::Rim { edge, .. }
             | Self::WedgeUnbounded { edge }
             | Self::Station { edge, .. }

@@ -14,8 +14,10 @@ use scx_qif::read::{
 use crate::model::{kept, uuid};
 
 mod choices;
+mod devices;
 mod items;
 mod plan;
+mod studies;
 
 fn results(bytes: &[u8]) -> Result<Results, ReadError> {
     scx_qif::read::results(bytes, &ReadOptions::default())
@@ -537,6 +539,22 @@ fn values_come_in_millimetres_and_radians() {
         );
     }
     assert!((one(&r)[2].uncertainty.unwrap() - 0.001).abs() < 1e-18);
+}
+
+/// The schema scales the lengths of `Product` and `Features` alone: what was measured is what it
+/// says, whatever the product's `ScaleCoefficient`.
+#[test]
+fn a_products_scale_is_not_the_results() {
+    let of = |product: &str| {
+        let values = "<Value>8.01</Value>";
+        let m = all(&[measured("Diameter", 201, "PASS", &item(101), values)]);
+        results(text(MM, &format!("{STANDARD}{product}"), &characteristics(), &m).as_bytes())
+            .unwrap()
+    };
+    let scale = "<Product><Header><ScaleCoefficient>2</ScaleCoefficient></Header></Product>";
+    let (one, two) = (of(""), of(scale));
+    assert_eq!(one.sets, two.sets);
+    assert_eq!(self::one(&two)[0].value, Some(8.01));
 }
 
 /// Every verdict of the schema and a document's own.
@@ -1218,6 +1236,7 @@ fn an_unreadable_plan_never_becomes_a_different_reference() {
     let check = |trace: &str, names: &[&str]| {
         let t = with_trace(&format!("<ReportNumber>R-01</ReportNumber>{trace}"));
         let r = results(t.as_bytes()).unwrap();
+        assert_eq!(r.sets[0].id, 900);
         assert_eq!(r.sets[0].plan, None, "{trace}");
         assert_eq!(r.sets[0].report_number.as_deref(), Some("R-01"));
         let expected: Vec<_> = names.iter().map(|name| skipped(name)).collect();
@@ -1233,10 +1252,19 @@ fn an_unreadable_plan_never_becomes_a_different_reference() {
     for bad in [
         String::new(),
         "<ItemQPId>101</ItemQPId>".into(),
+        format!("<ItemQPId>101</ItemQPId>{item}"),
         item.repeat(2),
+        format!("{item}<DocumentQPId>bad</DocumentQPId>"),
+        format!("{item}<DocumentQPId>bad</DocumentQPId><DocumentQPId>{OWN}</DocumentQPId>"),
         format!("{item}<DocumentQPId>{OWN}</DocumentQPId><DocumentQPId>bad</DocumentQPId>"),
     ] {
         check(&instance(&bad), &["ReferencedQIFPlanInstance"]);
+        let names = [
+            "ReferencedQIFPlanInstance",
+            "ReferencedQIFPlanInstance/Extra",
+        ];
+        check(&instance(&format!("{bad}<Extra/>")), &names);
+        check(&instance(&format!("<Extra/>{bad}")), &names);
     }
     let both = ["ReferencedQIFPlan", "ReferencedQIFPlanInstance"];
     check(&format!("{local}{}", instance(&item)), &both);

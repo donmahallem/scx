@@ -27,15 +27,20 @@ use std::sync::Arc;
 use scx_curve::{Curve, Curve2};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::{Basis, Cert, Claim, Method, Reads, Recorded};
+use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
 use scx_num::trig::Trig;
 use scx_num::units::{Accuracy, Length};
 use scx_num::vector3d::Point3;
-use scx_nurbs::fit::{Certified, CurveFn, Ended, FitAim, FitError, SpanCertificate, fit_within_by};
+use scx_nurbs::fit::{
+    Certified, CurveFn, Ended, FitAim, FitError, SpanCertificate, fit_within, fit_within_by,
+};
 use scx_nurbs::{Approach, KnotVector, MAX_DEGREE, NurbsCurve};
 use scx_nurbs_surface::parameter_line::{self, MAX_CUTS};
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 use scx_surface::{Aim, GapError, Short, Surface, pcurve_edge_gap};
+
+use crate::error::OffsetError;
 
 /// The fit's degree: the pin's `ApproximateCurve` makes cubic rails, as the offset sheets'
 /// fitted rails are (`crate::sheets`).
@@ -56,15 +61,24 @@ pub(crate) struct Fitted {
 pub(crate) enum Why {
     /// The exact restriction failed.
     Line,
-    /// The fitter or its certificate refused, ran out of budget or was stopped.
+    /// The fitter or its certificate refused.
     Fit,
     /// The fit's search ended with its bound past the aim.
     Unproven,
+    /// A step ran out of budget or was stopped: nothing is known of the image.
+    Spent(OffsetError),
+}
+
+impl Why {
+    /// A step's error of `kind`: [`Self::Spent`], or `refused` for any other.
+    fn of(kind: ErrorKind, refused: Self) -> Self {
+        OffsetError::of_spent(kind).map_or(refused, Self::Spent)
+    }
 }
 
 impl From<FitError> for Why {
-    fn from(_: FitError) -> Self {
-        Self::Fit
+    fn from(e: FitError) -> Self {
+        Self::of(e.kind(), Self::Fit)
     }
 }
 
@@ -81,8 +95,8 @@ pub(crate) fn image(
         && exact(net, pcurve, over)
     {
         let (a, b) = (pcurve.point(over.min()), pcurve.point(over.max()));
-        let unit =
-            parameter_line::extract(net, [a.x, a.y], [b.x, b.y], budget).map_err(|_| Why::Line)?;
+        let unit = parameter_line::extract(net, [a.x, a.y], [b.x, b.y], budget)
+            .map_err(|e| Why::of(e.kind(), Why::Line))?;
         return Ok(Fitted {
             curve: Curve::Nurbs(Arc::new(onto(&unit, over).ok_or(Why::Line)?)),
             bound: None,
@@ -139,11 +153,75 @@ pub(crate) fn image(
     })
 }
 
+/// `curve` over `over` as a spline on the same parameter, within `within` of it at every
+/// parameter, and that distance's record; `None` where the fit is not proved so.
+///
+/// # Errors
+///
+/// [`OffsetError::Stopped`] and [`OffsetError::Exhausted`], the fitter's.
+pub(super) fn own(
+    curve: &Curve,
+    over: Extent1d,
+    within: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<(NurbsCurve<3>, Arc<Recorded>)>, OffsetError> {
+    let want = FitAim {
+        within,
+        degree: DEGREE,
+        start: None,
+        end: None,
+    };
+    let fitted = match fit_within(&OnCurve { curve, over }, &want, budget, stop) {
+        Ok(f) if f.ended == Ended::Within => f,
+        Err(FitError::Stopped(_)) => return Err(OffsetError::Stopped),
+        Err(FitError::Exhausted(_)) => return Err(OffsetError::Exhausted),
+        _ => return Ok(None),
+    };
+    let bound = Length::from_mm(fitted.bound);
+    let cert = Cert {
+        claim: Claim::PcurveOnSurface,
+        bound,
+        method: Method::Interval,
+        reads: Reads::NONE,
+    };
+    let record = Accuracy::new(bound).map(|acc| Recorded {
+        acc,
+        basis: Basis::Certified(cert),
+    });
+    Ok(record.map(|r| (fitted.curve, Arc::new(r))))
+}
+
+/// The curve over its interval, [`own`]'s source.
+struct OnCurve<'a> {
+    curve: &'a Curve,
+    over: Extent1d,
+}
+
+impl CurveFn<3> for OnCurve<'_> {
+    fn domain(&self) -> Extent1d {
+        self.over
+    }
+
+    fn breaks(&self) -> &[f64] {
+        &[]
+    }
+
+    fn eval<T: Trig>(&self, t: T) -> [T; 3] {
+        let p = self.curve.point_over(t);
+        [p.x, p.y, p.z]
+    }
+}
+
 /// The record of an image `curve` fitted within `aim` to one pcurve ([`image`]'s `held`) made to
 /// hold for `pcurve` too, another use's of the same edge on `surface`: the larger of `held`'s
 /// bound (none where the image is exact) and the proved gap between the surface at `pcurve` and
 /// the curve over `over`. `None` where that gap is not proved within `aim`: the two uses do not
 /// run together.
+///
+/// # Errors
+///
+/// [`OffsetError::Stopped`] and [`OffsetError::Exhausted`], the proof's.
 pub(crate) fn also_holds(
     held: Option<&Arc<Recorded>>,
     (surface, pcurve, curve): (&Surface, &Curve2, &Curve),
@@ -151,19 +229,20 @@ pub(crate) fn also_holds(
     aim: f64,
     budget: &mut Budget,
     stop: &Stop,
-) -> Option<Arc<Recorded>> {
+) -> Result<Option<Arc<Recorded>>, OffsetError> {
     let ask = Aim::Decide {
         allowance: aim,
         width: aim / 8.0,
     };
-    let gap = pcurve_edge_gap(surface, pcurve, curve, &over, ask, budget, stop)
-        .ok()?
-        .upper();
+    let gap = match pcurve_edge_gap(surface, pcurve, curve, &over, ask, budget, stop) {
+        Ok(gap) => gap.upper(),
+        Err(e) => return OffsetError::of_spent(e.kind()).map_or(Ok(None), Err),
+    };
     if gap.is_nan() || gap > aim {
-        return None;
+        return Ok(None);
     }
     if let Some(held) = held.filter(|h| gap <= h.acc.length().mm()) {
-        return Some(Arc::clone(held));
+        return Ok(Some(Arc::clone(held)));
     }
     let bound = Length::from_mm(gap);
     let cert = Cert {
@@ -172,9 +251,11 @@ pub(crate) fn also_holds(
         method: Method::Interval,
         reads: Reads::NONE,
     };
-    Some(Arc::new(Recorded {
-        acc: Accuracy::new(bound)?,
-        basis: Basis::Certified(cert),
+    Ok(Accuracy::new(bound).map(|acc| {
+        Arc::new(Recorded {
+            acc,
+            basis: Basis::Certified(cert),
+        })
     }))
 }
 
@@ -272,8 +353,8 @@ impl Gap<'_> {
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<f64, Why> {
-        stop.check().map_err(|_| Why::Fit)?;
-        budget.charge(u64::from(SEEN)).map_err(|_| Why::Fit)?;
+        stop.check().map_err(FitError::from)?;
+        budget.charge(u64::from(SEEN)).map_err(FitError::from)?;
         let mut most = 0.0_f64;
         for i in 1..=SEEN {
             let s = (f64::from(i) - 0.5) / f64::from(SEEN);
@@ -347,7 +428,7 @@ impl SpanCertificate<3> for Gap<'_> {
                         method: Method::Interval,
                         floor: true,
                     },
-                    Err(_) => return Err(Why::Fit),
+                    Err(e) => return Err(Why::of(e.kind(), Why::Fit)),
                 };
             // One span not proved within the aim makes the round not the last.
             if slot.bound > within {

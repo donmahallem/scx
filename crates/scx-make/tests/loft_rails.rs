@@ -19,8 +19,8 @@ use scx_brep::op::Scratch;
 use scx_brep::op::{Cx, NoTrace, Outcome, Settings, WarningKind};
 use scx_brep::{Brep, Document};
 use scx_make::loft::{
-    Guides, Loft, LoftEnd, LoftError, LoftFaces, LoftRefusal, MAX_RAILS, RailNode, Section, Wire,
-    WireAt, loft_guided, loft_rails, loft_rails_to_point,
+    Guides, Loft, LoftEnd, LoftError, LoftFaces, LoftRefusal, LoftRules, MAX_RAILS, RailNode,
+    Section, Wire, WireAt, loft_guided, loft_rails, loft_rails_to_point,
 };
 use scx_make::{Made, MakeError};
 use scx_make::{RailFault, RailFit};
@@ -89,7 +89,7 @@ fn railed(
 ) -> Result<Made<LoftFaces>, LoftError> {
     match loft_rails(
         sections,
-        &Loft::new(),
+        &Loft::new(LoftRules::as_saved()),
         rails,
         RailFit::Scale,
         tol(tolerance),
@@ -342,6 +342,96 @@ fn a_rail_a_hair_off_a_section_is_held_through_it_and_reported() {
             section: 0
         })
     );
+}
+
+/// A strip 8 high: a line of 300, an arc (radius 600 below, 592 above) turning 2 degrees and a line of
+/// 180, lofted to a strip of two lines on a plane turned 25 degrees about y. A line against an arc
+/// sets the points of a station between them a hair off one plane. Up its corner runs a rail of 80
+/// chords bowed out by 4: the loft's certificate, which holds over every span, says the edge it
+/// guides is within the tolerance asked, 1e-4 of the loft's size or finer (#3657). The 81 distances
+/// from the rail's corners to the second nearest wall are a cross-check beside it.
+#[test]
+fn a_strip_a_hair_off_its_planes_follows_a_bent_rail_within_the_tolerance_asked() {
+    let turn = 2f64.to_radians();
+    let along = Point2::new(fmath::cos(turn), fmath::sin(turn));
+    let centre = Point2::new(300.0, 600.0);
+    let below = |r: f64, by: f64| {
+        Point2::new(
+            centre.x + r * along.y + by * along.x,
+            centre.y - r * along.x + by * along.y,
+        )
+    };
+    let p = Point2::new;
+    let ring = |c: &[Point2]| -> Vec<Segment> {
+        (0..c.len())
+            .map(|i| Segment::line(c[i], c[(i + 1) % c.len()]))
+            .collect()
+    };
+    let mut first = ring(&[
+        p(0.0, 0.0),
+        p(300.0, 0.0),
+        below(600.0, 0.0),
+        below(600.0, 180.0),
+        below(592.0, 180.0),
+        below(592.0, 0.0),
+        p(300.0, 8.0),
+        p(0.0, 8.0),
+    ]);
+    first[1] = Segment::arc(centre, p(300.0, 0.0), below(600.0, 0.0), Sense::Forward);
+    first[5] = Segment::arc(centre, below(592.0, 0.0), p(300.0, 8.0), Sense::Reversed);
+    let end = p(300.0 + 250.0 * along.x, 250.0 * along.y);
+    let second = ring(&[
+        p(0.0, 0.0),
+        p(300.0, 0.0),
+        end,
+        p(end.x, end.y + 8.0),
+        p(300.0, 8.0),
+        p(0.0, 8.0),
+    ]);
+    let tilt = 25f64.to_radians();
+    let (c, s) = (fmath::cos(tilt), fmath::sin(tilt));
+    let far = Point3::new(-70.0, 0.0, -200.0);
+    let turned = Frame::new(far, Vec3::new(s, 0.0, c), Vec3::new(c, 0.0, -s)).unwrap();
+    let sections = [
+        Section::new(level(0.0), first),
+        Section::new(turned, second),
+    ];
+    let points: Vec<[f64; 3]> = (0..=80)
+        .map(|i| f64::from(i) / 80.0)
+        .map(|f| [far.x * f - 16.0 * f * (1.0 - f), 0.0, far.z * f])
+        .collect();
+    let mut knots = vec![0.0];
+    knots.extend((0..=80).map(f64::from));
+    knots.push(80.0);
+    let rail = NurbsCurve::new(KnotVector::new(1, knots).unwrap(), points.clone(), None).unwrap();
+    for tolerance in [0.06, 0.01, 2e-3] {
+        let m = railed(&sections, std::slice::from_ref(&rail), tolerance).unwrap();
+        assert_certified(&m, 1, tolerance);
+        // (the edge is where two walls meet: the farther of the nearest two)
+        let mut worst = 0.0_f64;
+        for q in &points {
+            let to = |s: &Surface| {
+                s.invert(
+                    Point3::from_array(*q),
+                    None,
+                    None,
+                    &mut Budget::unlimited(),
+                    &Stop::new(),
+                )
+            };
+            let mut off: Vec<f64> = (m.faces.walls.iter())
+                .map(|&f| {
+                    to(m.body.face(f).unwrap().surface())
+                        .unwrap()
+                        .foot()
+                        .distance
+                })
+                .collect();
+            off.sort_by(f64::total_cmp);
+            worst = worst.max(off[1]);
+        }
+        assert!(worst <= tolerance, "asked {tolerance}: {worst}");
+    }
 }
 
 /// The natural cubic through `points` as one B-spline on `[0, 1]`: its Bezier pieces joined,
@@ -601,7 +691,7 @@ fn kept(
 ) -> Made<LoftFaces> {
     match loft_rails(
         sections,
-        &Loft::new(),
+        &Loft::new(LoftRules::as_saved()),
         rails,
         fit,
         tol(within),
@@ -813,6 +903,446 @@ fn a_half_frustum_along_two_straight_rails_is_exact() {
     assert!(on(&plane_walls(&m), Vec3::X, 0.0), "no flat side on x = 0");
     let (x, _) = reach(&m.body);
     assert!(x[0].abs() <= 1e-12, "{}", x[0]);
+}
+
+/// The rail from `a` to `b` that bows out by `out` half way.
+fn bowed(a: Point3, b: Point3, out: Vec3) -> NurbsCurve<3> {
+    let apex = a.midpoint(b) + out * 2.0;
+    bezier(vec![a.to_array(), apex.to_array(), b.to_array()])
+}
+
+/// The closed profile through `corners` on z = `z`, started at its corner `start`.
+fn outline(z: f64, corners: &[Point2], start: usize) -> Section {
+    let n = corners.len();
+    let side = |i: usize| Segment::line(corners[(start + i) % n], corners[(start + i + 1) % n]);
+    Section::new(level(z), (0..n).map(side).collect())
+}
+
+/// How far the wall nearest the plane through `at` of normal `n` reaches off it.
+fn off_side(m: &Made<LoftFaces>, at: Point3, n: Vec3) -> f64 {
+    let off = |f: &scx_brep::FaceId| match m.body.face(*f).unwrap().surface() {
+        Surface::Plane(p) => {
+            let normal: Vec3 = *p.frame().z();
+            (p.frame().origin() - at).dot(n).abs() + normal.cross(n).length() * 40.0
+        }
+        Surface::Nurbs(s) => (s.points().points().iter())
+            .map(|&q| (Point3::from_array(q) - at).dot(n).abs())
+            .fold(0.0, f64::max),
+        _ => f64::INFINITY,
+    };
+    m.faces.walls.iter().map(off).fold(f64::INFINITY, f64::min)
+}
+
+/// `f` over 0 to 1, by the midpoint rule.
+fn integral(f: impl Fn(f64) -> f64) -> f64 {
+    let n = 20_000;
+    (0..n)
+        .map(|i| f((f64::from(i) + 0.5) / f64::from(n)))
+        .sum::<f64>()
+        / f64::from(n)
+}
+
+/// Issue 1498: a plate 40 long and 10 thick whose top falls by `deg` along the loft, its bottom on
+/// y = 0, from x = `left` to 10. Each rail bows out by 1: over the bottom's left edge where `left`
+/// is not 0 (a half plate's stays on x = 0), and over the top's right edge.
+///
+/// Truth: every flat side is kept and the rails widen the plate, so its volume is width times
+/// thickness over the length. (With the top level, `deg = 0`, it is what the kept move of parallel
+/// planes gives too.)
+fn plate(left: f64, deg: f64, start: usize, swapped: bool, fit: RailFit) {
+    let what = format!("from x {left}, {deg} degrees, corner {start}, {swapped}, {fit:?}");
+    let (sin, cos) = fmath::sin_cos(deg.to_radians());
+    let high = |z: f64| 10.0 - z * sin / cos;
+    let p = Point2::new;
+    let section = |z: f64| {
+        let h = high(z);
+        outline(
+            z,
+            &[p(left, 0.0), p(10.0, 0.0), p(10.0, h), p(left, h)],
+            start,
+        )
+    };
+    let out = if left == 0.0 { 0.0 } else { 1.0 };
+    let edge = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+    let mut rails = vec![
+        bowed(edge(left, 0.0, 0.0), edge(left, 0.0, 40.0), Vec3::X * -out),
+        bowed(
+            edge(10.0, high(0.0), 0.0),
+            edge(10.0, high(40.0), 40.0),
+            Vec3::X,
+        ),
+    ];
+    if swapped {
+        rails.reverse();
+    }
+    let m = kept(&[section(0.0), section(40.0)], &rails, fit, 1e-4);
+    assert_valid(&m.body);
+    let mut sides = vec![
+        (Point3::ORIGIN, Vec3::Y),
+        (Point3::new(0.0, 10.0, 0.0), Vec3::new(0.0, cos, sin)),
+    ];
+    if left == 0.0 {
+        sides.push((Point3::ORIGIN, Vec3::X));
+    }
+    for (at, n) in sides {
+        let off = off_side(&m, at, n);
+        assert!(off <= 1e-12, "{what}: {off} off the side of normal {n:?}");
+    }
+    let wide = |t: f64| 10.0 - left + (1.0 + out) * 4.0 * t * (1.0 - t);
+    let truth = 40.0 * integral(|t| wide(t) * high(40.0 * t));
+    let v = volume(&m.body);
+    assert!((v - truth).abs() <= 1e-5, "{what}: {v} vs {truth}");
+}
+
+/// Issue 1498: the sides of a plate that thins along the loft meet in a line that lies in the
+/// sections. Sized across that line the sections leaned over instead of widening (8503.546 mm3 came
+/// out as 7972.075 at 0.1 degrees).
+#[test]
+fn a_plate_that_thins_along_the_loft_widens_between_its_flat_sides() {
+    for deg in [0.0, 0.1, 1.0, 10.0] {
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            plate(-10.0, deg, 0, false, fit);
+        }
+        for start in 1..4 {
+            plate(-10.0, deg, start, start % 2 == 1, RailFit::Scale);
+        }
+    }
+}
+
+/// Issue 1498: half of such a plate has a third flat side, on its mirror plane, and lost all three:
+/// each came out up to 1 mm off, and the two halves did not join into one body.
+#[test]
+fn half_a_plate_that_thins_along_the_loft_keeps_its_three_flat_sides() {
+    for deg in [0.0, 0.01, 0.1, 1.0, 10.0] {
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            plate(0.0, deg, 0, false, fit);
+        }
+        for start in 1..4 {
+            plate(0.0, deg, start, start % 2 == 1, RailFit::Scale);
+        }
+    }
+}
+
+/// Whether a span keeps its flat sides is read from its stations, and that work is charged: a grant
+/// that ends in it ends the loft, and never makes one with its sides turned. The plate of
+/// [`plate`] at 1 degree, given each 64th of the work it takes.
+#[test]
+fn a_plate_short_of_work_is_not_turned_instead() {
+    let high = [10.0, 10.0 - 40.0 * fmath::tan(1.0_f64.to_radians())];
+    let p = Point2::new;
+    let sections = [0, 1].map(|i| {
+        let h = high[i];
+        let corners = [p(-10.0, 0.0), p(10.0, 0.0), p(10.0, h), p(-10.0, h)];
+        outline([0.0, 40.0][i], &corners, 0)
+    });
+    let at = Point3::new;
+    let rails = [
+        bowed(at(-10.0, 0.0, 0.0), at(-10.0, 0.0, 40.0), -Vec3::X),
+        bowed(at(10.0, high[0], 0.0), at(10.0, high[1], 40.0), Vec3::X),
+    ];
+    let (doc, within) = (fine(), tol(1e-4));
+    let made = |limit: u64| {
+        let mut cx = PlainCx::with_budget(limit);
+        let fit = RailFit::Scale;
+        let m = loft_rails(
+            &sections,
+            &Loft::new(LoftRules::as_saved()),
+            &rails,
+            fit,
+            within,
+            &mut cx.cx(&doc),
+        );
+        (m, cx.charged())
+    };
+    let (whole, work) = made(1 << 40);
+    let truth = volume(&whole.unwrap().body);
+    for i in 0..64 {
+        match made(work * i / 64).0 {
+            Ok(m) => assert!((volume(&m.body) - truth).abs() <= 1e-9, "{i}"),
+            Err(e) => assert!(
+                matches!(e, MakeError::Loft(LoftError::Exhausted(_))),
+                "{i}: {e:?}"
+            ),
+        }
+    }
+}
+
+/// A plate 40 long, 20 wide and 10 thick at z = 0, its bottom on y = 0 and its top falling by 1 degree,
+/// whose far end sits `shift` further along x: the loft leans along the line its flat sides meet in.
+/// Each rail bows out by 1, one up the bottom's left edge and one up the top's right.
+///
+/// Truth: both flat sides are kept and the rails widen the plate, so its volume is width times
+/// thickness over the length, whatever the shift.
+#[test]
+fn a_plate_that_thins_widens_between_its_flat_sides_where_the_loft_leans_along_them() {
+    let (sin, cos) = fmath::sin_cos(1.0_f64.to_radians());
+    let high = |z: f64| 10.0 - z * sin / cos;
+    let p = Point2::new;
+    let truth = 40.0 * integral(|t| (20.0 + 8.0 * t * (1.0 - t)) * high(40.0 * t));
+    // up to and past a loft that leans as far as it is long
+    for shift in [1e-6, 1e-3, 5.0, 39.0, 41.0, 60.0] {
+        let section = |z: f64| {
+            let (l, r) = (shift * z / 40.0 - 10.0, shift * z / 40.0 + 10.0);
+            let corners = [p(l, 0.0), p(r, 0.0), p(r, high(z)), p(l, high(z))];
+            outline(z, &corners, 0)
+        };
+        let at = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let rails = [
+            bowed(at(-10.0, 0.0, 0.0), at(shift - 10.0, 0.0, 40.0), -Vec3::X),
+            bowed(
+                at(10.0, high(0.0), 0.0),
+                at(shift + 10.0, high(40.0), 40.0),
+                Vec3::X,
+            ),
+        ];
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            let m = kept(&[section(0.0), section(40.0)], &rails, fit, 1e-4);
+            assert_valid(&m.body);
+            for (at, n) in [
+                (Point3::ORIGIN, Vec3::Y),
+                (Point3::new(0.0, 10.0, 0.0), Vec3::new(0.0, cos, sin)),
+            ] {
+                let off = off_side(&m, at, n);
+                assert!(off <= 1e-12, "{shift} {fit:?}: {off} off {n:?}");
+            }
+            let v = volume(&m.body);
+            assert!((v - truth).abs() <= 3e-2, "{shift} {fit:?}: {v} vs {truth}");
+        }
+    }
+}
+
+/// A plate 40 long, 20 wide and 10 thick at z = 0, its bottom on y = 0, its top falling by `deg`
+/// and its far end `shift` further along x, thinned by its two rails to `least` at the share `at` of its
+/// length: one runs up the left edge of its bottom and the other up the right edge of its top, or, as
+/// `other`, the left of its top and the right of its bottom. `middle` widens the neck. The loft, and
+/// its width at a share.
+#[allow(clippy::type_complexity)] // the loft as `loft_rails` gives it, and the width asked
+fn necked(
+    (deg, shift): (f64, f64),
+    (at, middle, least): (f64, f64, f64),
+    other: bool,
+    proofs: Proofs,
+) -> (Result<Made<LoftFaces>, MakeError>, impl Fn(f64) -> f64) {
+    // (t - at)^2 times a polynomial that is 1 over it at both ends, as Bernstein coefficients
+    let a = [at * at, at * (at - 1.0), (1.0 - at) * (1.0 - at)];
+    let b = [1.0 / a[0], middle, 1.0 / a[2]];
+    let q = [
+        1.0,
+        0.5 * (a[0] * b[1] + a[1] * b[0]),
+        (a[0] * b[2] + 4.0 * a[1] * b[1] + a[2] * b[0]) / 6.0,
+        0.5 * (a[1] * b[2] + a[2] * b[1]),
+        1.0,
+    ];
+    let tan = fmath::tan(deg.to_radians());
+    let high = |z: f64| 10.0 - z * tan;
+    let section = |z: f64| {
+        let (m, h) = (shift * z / 40.0, high(z));
+        let (l, r) = (m - 10.0, m + 10.0);
+        let p = Point2::new;
+        outline(z, &[p(l, 0.0), p(r, 0.0), p(r, h), p(l, h)], 0)
+    };
+    let rail = |side: f64, top: bool| {
+        let pole = |(z, q): (f64, f64)| {
+            let wide = least + (20.0 - least) * q;
+            [
+                shift * z / 40.0 + side * 0.5 * wide,
+                if top { high(z) } else { 0.0 },
+                z,
+            ]
+        };
+        bezier(
+            [0.0, 10.0, 20.0, 30.0, 40.0]
+                .into_iter()
+                .zip(q)
+                .map(pole)
+                .collect(),
+        )
+    };
+    let coarse = Document::with_resolution(Resolution::new(Length::from_mm(1e-5)).unwrap());
+    let (doc, mut scratch, stop) = (coarse, Scratch::new(), Stop::new());
+    let settings = Settings::new().with_proofs(proofs);
+    let made = loft_rails(
+        &[section(0.0), section(40.0)],
+        &Loft::new(LoftRules::as_saved()),
+        &[rail(-1.0, other), rail(1.0, !other)],
+        RailFit::Scale,
+        tol(1e-3),
+        &mut Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace),
+    );
+    let wide = move |t: f64| {
+        let s = 1.0 - t;
+        let c = [1.0, 4.0, 6.0, 4.0, 1.0];
+        let q: f64 = (0..5)
+            .map(|i| c[i] * q[i] * fmath::powi(t, i as i32) * fmath::powi(s, 4 - i as i32))
+            .sum();
+        least + (20.0 - least) * q
+    };
+    (made, wide)
+}
+
+/// The x of a wall of a loft along z at the height `z`, halfway across it.
+fn wall_x(m: &Made<LoftFaces>, wall: usize, z: f64) -> f64 {
+    let face = m.body.face(m.faces.walls[wall]).unwrap();
+    let Surface::Nurbs(s) = face.surface() else {
+        panic!("wall {wall} is flat");
+    };
+    let d = s.domain();
+    let at = |u: f64, v: f64| {
+        let uv = [
+            d.x_min() + u * (d.x_max() - d.x_min()),
+            d.y_min() + v * (d.y_max() - d.y_min()),
+        ];
+        Point3::from_array(s.point(uv, [Approach::Above; 2]).unwrap())
+    };
+    let along_v = (at(0.5, 1.0).z - at(0.5, 0.0).z).abs() > (at(1.0, 0.5).z - at(0.0, 0.5).z).abs();
+    let point = |t: f64| if along_v { at(0.5, t) } else { at(t, 0.5) };
+    let up = point(1.0).z > point(0.0).z;
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if (point(mid).z < z) == up {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    point(0.5 * (lo + hi)).x
+}
+
+/// Rails that thin a plate to two resolutions between its flat sides, far under the tolerance they are
+/// held to: the skin's own error took the two other walls through each other and back beside the neck
+/// (-0.0000706 apart at z = 16.4), with every rail held and every station right. They stay apart by what
+/// the rails ask, along either two opposite edges, sampled and proved; and at a wider neck, and where the
+/// plate is level.
+#[test]
+fn a_plate_thinned_to_a_neck_under_the_tolerance_keeps_its_walls_apart() {
+    let (thinning, level) = ((1.0, 5.0), (0.0, 0.0));
+    for (plate, middle, other, proofs) in [
+        (thinning, 0.0, false, Proofs::Sample),
+        (thinning, 0.0, false, Proofs::Prove),
+        (thinning, 0.0, true, Proofs::Sample),
+        (thinning, 12.0, false, Proofs::Sample),
+        (thinning, 12.0, true, Proofs::Prove),
+        (level, 0.0, false, Proofs::Sample),
+        (level, 0.0, true, Proofs::Prove),
+    ] {
+        let what = format!("{plate:?} {middle} {other} {proofs:?}");
+        let (made, wide) = necked(plate, (0.41, middle, 2e-5), other, proofs);
+        let m = made.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_valid(&m.body);
+        // every 0.004 beside the neck, and every 0.1 over the length
+        let near = (-200..=200).map(|i| 16.4 + 0.004 * f64::from(i));
+        for z in near.chain((1..400).map(|i| 0.1 * f64::from(i))) {
+            let (gap, asked) = (wall_x(&m, 1, z) - wall_x(&m, 3, z), wide(z / 40.0));
+            assert!(gap > 1e-5, "{what}: {gap} apart at {z}");
+            assert!((gap - asked).abs() <= 2e-3, "{what}: {gap} for {asked}");
+        }
+        let tan = fmath::tan(plate.0.to_radians());
+        let truth = 40.0 * integral(|t| wide(t) * (10.0 - 40.0 * t * tan));
+        let v = volume(&m.body);
+        assert!((v - truth).abs() <= 0.1, "{what}: {v} vs {truth}");
+    }
+}
+
+/// Thinned to half the resolution the plate has no width there, and is refused by name: once its rails
+/// are held where a station is on the neck, and else when its walls are not proved apart on all the
+/// stations there can be.
+#[test]
+fn a_plate_thinned_under_the_resolution_is_refused() {
+    for (at, most) in [(0.5, 256), (0.41, 257)] {
+        for other in [false, true] {
+            match necked((1.0, 5.0), (at, 0.0, 5e-6), other, Proofs::Sample).0 {
+                Err(MakeError::Loft(LoftError::Refused(LoftRefusal::WidthLost {
+                    span: 0,
+                    wires,
+                }))) => assert!(wires <= most, "{at}: {wires} wires"),
+                e => panic!("{at} {other}: {e:?}"),
+            }
+        }
+    }
+}
+
+/// Two flat sides from the line x = y = 0 out: one 10 along -x, one 10 at `deg` over +x, under a
+/// roof at y = 12, tapering to 0.6 of that over 40; its section's area at z = 0.
+fn keel(deg: f64) -> ([Section; 2], f64) {
+    let (sin, cos) = fmath::sin_cos(deg.to_radians());
+    let corners = [
+        [-10.0, 0.0],
+        [0.0, 0.0],
+        [10.0 * cos, 10.0 * sin],
+        [8.0, 12.0],
+        [-8.0, 12.0],
+    ];
+    let at = |z: f64, k: f64| {
+        let scaled: Vec<Point2> = (corners.iter())
+            .map(|c| Point2::new(c[0] * k, c[1] * k))
+            .collect();
+        outline(z, &scaled, 0)
+    };
+    let next = corners.iter().cycle().skip(1);
+    let twice: f64 = (corners.iter().zip(next))
+        .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+        .sum();
+    ([at(0.0, 1.0), at(40.0, 0.6)], 0.5 * twice)
+}
+
+/// Issue 1498: two flat sides that cross at 0.1, 1 and 10 degrees in a line along the loft, a rail
+/// at the outer end of each, both bowing out by 1. Every station is its section sized as much both
+/// ways, so the volume is the section's area times the size squared over the length.
+#[test]
+fn two_flat_sides_crossing_at_a_small_angle_are_both_kept() {
+    for deg in [0.1f64, 1.0, 10.0] {
+        let (sin, cos) = fmath::sin_cos(deg.to_radians());
+        let (sections, area) = keel(deg);
+        let top = Point3::new(0.0, 0.0, 40.0);
+        let rails = [-Vec3::X, Vec3::new(cos, sin, 0.0)]
+            .map(|way| bowed(Point3::ORIGIN + way * 10.0, top + way * 6.0, way));
+        let sized = |t: f64| 1.0 - 0.4 * t + 0.4 * t * (1.0 - t);
+        let truth = 40.0 * area * integral(|t| sized(t) * sized(t));
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            let m = kept(&sections, &rails, fit, 1e-5);
+            for n in [Vec3::Y, Vec3::new(-sin, cos, 0.0)] {
+                let off = off_side(&m, Point3::ORIGIN, n);
+                assert!(off <= 1e-12, "{deg} {fit:?}: {off} off {n:?}");
+            }
+            let v = volume(&m.body);
+            assert!((v - truth).abs() <= 1e-3, "{deg} {fit:?}: {v} vs {truth}");
+        }
+    }
+}
+
+/// Issue 1498: the same two sides, one rail on the line they meet in and one at the first side's
+/// outer end, `4e-8` off its plane: within the `1e-9` of the loft's size (46) a rail counts as
+/// running in it. That hair, divided by the sine between the planes, read as a way the rails ask
+/// about, and both sides were lost.
+///
+/// Stretched, the section is sized along the first side only, which no move that keeps the second
+/// does without leaning it over by the sine's inverse: it is turned as before, and its volume is
+/// that of the stretched section, not of one sized both ways.
+#[test]
+fn a_rail_a_hair_off_its_side_keeps_both_sides() {
+    for deg in [0.1f64, 1.0, 10.0] {
+        let (sin, cos) = fmath::sin_cos(deg.to_radians());
+        let (sections, area) = keel(deg);
+        let hair = Vec3::Y * 4e-8;
+        let (low, top) = (Point3::ORIGIN, Point3::new(0.0, 0.0, 40.0));
+        let (from, to) = (low - Vec3::X * 10.0 + hair, top - Vec3::X * 6.0 + hair);
+        let rails = [bowed(from, to, -Vec3::X), straight(low, top)];
+        let plain = |t: f64| 1.0 - 0.4 * t;
+        let sized = |t: f64| plain(t) + 0.4 * t * (1.0 - t);
+        let m = kept(&sections, &rails, RailFit::Scale, 1e-4);
+        for n in [Vec3::Y, Vec3::new(-sin, cos, 0.0)] {
+            let off = off_side(&m, low, n);
+            assert!(off <= 1e-12, "{deg}: {off} off {n:?}");
+        }
+        let truth = 40.0 * area * integral(|t| sized(t) * sized(t));
+        let v = volume(&m.body);
+        assert!((v - truth).abs() <= 3e-2, "{deg}: {v} vs {truth}");
+        let m = kept(&sections, &rails, RailFit::Stretch, 1e-4);
+        let truth = 40.0 * area * integral(|t| sized(t) * plain(t));
+        let v = volume(&m.body);
+        assert!((v - truth).abs() <= 3e-2, "{deg} stretched: {v} vs {truth}");
+    }
 }
 
 /// The polyline through `points` as a degree-1 curve, its knots the points' indices.
@@ -1415,7 +1945,7 @@ fn a_loft_along_dense_polyline_rails_keeps_a_cut_off_its_rail_unhalved() {
     let mut cx = PlainCx::new();
     let m = loft_rails(
         &sections,
-        &Loft::new(),
+        &Loft::new(LoftRules::as_saved()),
         &rails,
         RailFit::Scale,
         tol(tolerance),
@@ -1725,29 +2255,16 @@ fn square_from(h: f64, k: usize) -> Vec<Segment> {
     s
 }
 
-// PF5446 (the reviewer's objection to PF5416's greedy turns): two rails on a square loft, A
-// from (-1, -1, 0) to (1, 0, 10) and B straight up the corner (1, -1). A's shorter way round
-// passes B's corner; one order of the rails sent A the long way, the other sent B a whole
-// turn round (a different six-face solid). All the rails' turns are now chosen together: A
-// goes the long way, B stays, in either order; the same with A leaving (-0.2, -1), and with
-// the far section's seam at each of its corners.
-//
-// The oracle (t2's PF5446 review): the station turned to the rails at height 10 f is the
-// square moved by the similarity in the station's plane taking A's guided point to A and B's
-// to B (RailFit::Scale, no lean: both rails' points at one height), so its corners leave the
-// square (at z = 5 with A from -1, the corner (0.2, -1.4)). Checked: Full clean in either
-// order, the wall corners at z = 2.5, 5 and 7.5 against that map, and the volume against the
-// continuous turned rows' (t2's integral: 15.58081258 from -1, 9.96676242 from -0.2; fitted
-// at 1e-3, 15.58399537 and 9.96755057, within 2.1e-4 of them).
-//
-// PF5455: the kept side planes (PF3014; x = 1 and y = -1, B's corner) cannot be kept across
-// the span (near its ends A's guided chord has no part along a side its rails' chord has), so
-// the span is turned throughout, decided once before any station is built; a station switching
-// from kept to turned part-way folded the skin.
+// PF12938 (#3659), overturning PF5446 for rails that pass each other: two rails on a square loft, A
+// from (-1, -1, 0) to (1, 0, 10) and B straight up the corner (1, -1). Both guide that corner two
+// thirds of the way up (A's `u` goes from 0 to 1.5, B's stays 1), 0.943 apart. PF5446 sent A round
+// the other three sides instead, though it never runs there, and the sections shrank to 0.45 of
+// their size to follow it (15.58 for a prism of 40). Refused in either order; so with A leaving
+// (-0.2, -1), and with the far section's seam at each of its corners, which twists the plain loft.
 #[test]
-fn two_rails_on_a_square_loft_give_one_solid_in_either_order() {
+fn two_rails_passing_on_a_square_loft_are_refused_in_either_order() {
     let b = bezier(vec![[1.0, -1.0, 0.0], [1.0, -1.0, 10.0]]);
-    for (start, continuous) in [(-1.0, 15.580_812_58), (-0.2, 9.966_762_42)] {
+    for (start, meet) in [(-1.0, 2.0 / 3.0), (-0.2, 0.6 / 1.1)] {
         let a = bezier(vec![[start, -1.0, 0.0], [1.0, 0.0, 10.0]]);
         for k in 0..4 {
             let sections = [
@@ -1755,44 +2272,20 @@ fn two_rails_on_a_square_loft_give_one_solid_in_either_order() {
                 Section::new(level(10.0), square_from(1.0, k)),
             ];
             let what = format!("A from x {start}, far seam {k}");
-            let ab = railed(&sections, &[a.clone(), b.clone()], 1e-3);
-            let ba = railed(&sections, &[b.clone(), a.clone()], 1e-3);
-            let (ab, ba) = match (ab, ba) {
-                (Ok(ab), Ok(ba)) => (ab, ba),
-                // A seam moved round twists the plain loft; refused, then alike.
-                (Err(x), Err(y)) if k > 0 => {
-                    assert_eq!(x.name(), y.name(), "{what}");
+            for rails in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+                let e = railed(&sections, &rails, 1e-3).unwrap_err();
+                if k > 0 {
                     continue;
                 }
-                (x, y) => panic!("{what}: {:?} vs {:?}", x.err(), y.err()),
-            };
-            same_solid(&ab.body, &ba.body, 10.0, &what);
-            if k > 0 {
-                continue;
-            }
-            // turned throughout: nothing rests on the sampled kept decision
-            let (_, owed) = railed_owing(&sections, &[a.clone(), b.clone()], 1e-3);
-            assert!(
-                !owed.contains(&scx_num::cert::Owed::KeptSpan),
-                "{what}: {owed:?}"
-            );
-            let v = volume_of(&ab.body);
-            assert!(
-                (v - continuous).abs() <= 2.5e-4 * continuous,
-                "{what}: {v} vs {continuous}"
-            );
-            for f in [0.25, 0.5, 0.75] {
-                let got = corners_at(&ab.body, 10.0 * f);
-                assert_eq!(got.len(), 4, "{what} at {f}: {got:?}");
-                for want in turned_square(start, f) {
-                    let near = got
-                        .iter()
-                        .map(|p| p.distance(want))
-                        .fold(f64::INFINITY, f64::min);
-                    // Ten times the rails' tolerance: the skin is fitted to its stations, and
-                    // a corner is no rail (PF5455 tightens this with the fit's bound).
-                    assert!(near <= 1e-2, "{what} at {f}: {want:?} vs {got:?}");
-                }
+                let LoftError::Refused(LoftRefusal::RailsMeetApart {
+                    span: 0,
+                    at,
+                    rails: [0, 1],
+                }) = e
+                else {
+                    panic!("{what}: {e:?}")
+                };
+                assert!((at - meet).abs() < 1e-9, "{what}: {at}");
             }
         }
     }
@@ -1815,7 +2308,7 @@ fn railed_owing(
         let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
         let m = loft_rails(
             sections,
-            &Loft::new(),
+            &Loft::new(LoftRules::as_saved()),
             rails,
             RailFit::Scale,
             tol(tolerance),
@@ -1897,39 +2390,6 @@ fn a_kept_span_and_a_turned_span_meet_at_a_section_in_either_order() {
     let got = corners_at(&ab.body, 5.0);
     assert_eq!(got.len(), 2, "{got:?}");
     assert!(got.iter().any(|p| (p.x - 1.0).abs() <= 1e-9), "{got:?}");
-}
-
-/// The corners of the square loft turned to its two rails at height `10 f` (A leaving
-/// `(start, -1)` for `(1, 0)` the long way round, B up the corner `(1, -1)`): the square's
-/// corners moved by the similarity of the plane taking A's guided point to A's point and B's
-/// corner to itself.
-fn turned_square(start: f64, f: f64) -> [Point3; 4] {
-    let c = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
-    let on = |u: f64| {
-        let u = u.rem_euclid(4.0);
-        let j = (u.floor() as usize).min(3);
-        let (p, q) = (c[j], c[(j + 1) % 4]);
-        let t = u - j as f64;
-        (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1))
-    };
-    // A leaves u = (start + 1) / 2 on the first side for u = 1.5, the long way (past B's 1).
-    let u0 = 0.5 * (start + 1.0);
-    let guided = on(u0 + f * (1.5 - u0 - 4.0));
-    let rail = (start + (1.0 - start) * f, -1.0 + f);
-    let fixed = (1.0, -1.0);
-    // The complex ratio (rail - fixed) / (guided - fixed): the similarity's turn and size.
-    let (gx, gy) = (guided.0 - fixed.0, guided.1 - fixed.1);
-    let (rx, ry) = (rail.0 - fixed.0, rail.1 - fixed.1);
-    let n = gx * gx + gy * gy;
-    let (re, im) = ((rx * gx + ry * gy) / n, (ry * gx - rx * gy) / n);
-    c.map(|(x, y)| {
-        let (dx, dy) = (x - fixed.0, y - fixed.1);
-        Point3::new(
-            fixed.0 + re * dx - im * dy,
-            fixed.1 + im * dx + re * dy,
-            10.0 * f,
-        )
-    })
 }
 
 /// The corners of `b`'s section at height `z`: on each wall, the point of its first side (its
@@ -2400,7 +2860,7 @@ fn rails_that_turn_where_flat_and_round_walls_meet_hold_both() {
     let half = |k: usize| {
         let m = scx_make::loft::loft(
             &sections[k..k + 2],
-            &Loft::new(),
+            &Loft::new(LoftRules::as_saved()),
             &mut PlainCx::new().cx(&fine()),
         )
         .unwrap();
@@ -2600,7 +3060,10 @@ fn stations_inside_a_wall_do_not_free_the_edge_a_rail_runs_along() {
         weight: 1.0,
         order: 1,
     };
-    for how in [Loft::new(), Loft::new().with_ends(square, square)] {
+    for how in [
+        Loft::new(LoftRules::as_saved()),
+        Loft::new(LoftRules::as_saved()).with_ends(square, square),
+    ] {
         let made = loft_guided(
             &sections,
             &how,

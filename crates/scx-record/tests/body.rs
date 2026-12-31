@@ -13,13 +13,17 @@
     clippy::unwrap_used
 )]
 
+use std::fmt::Write as _;
+
 use scx_base::hash::Rng;
 use scx_brep::op::{Removal, Removed};
 use scx_brep::{
-    Brep, Draft, EdgeId, EdgeShape, FinishCause, GeometryCause, LinePiece, StructureCause, VertexId,
+    Brep, CrossingRun, Draft, EdgeId, EdgeShape, FaceId, FinishCause, GeometryCause, LinePiece,
+    RegionId, ShellId, StructureCause, UseGeom, VertexId,
 };
 use scx_num::error::ErrorKind;
 use scx_record::{Limits, ReadCause, ReadError, WrittenBy, decode, encode, write_text};
+use scx_surface::Surface;
 use scx_testkit::bodies::Kind;
 
 mod common;
@@ -28,6 +32,9 @@ use common::{
     as_version, as_version_text, body, dec, dec_text, doc, gapped, recorded, round_trip, slots,
 };
 use scx_num::cert::{Basis, Debts, Owed, SeveralDebts};
+use scx_num::frame::Sense;
+use scx_num::units::Length;
+use scx_num::vector3d::Point3;
 
 #[test]
 fn every_kind_round_trips_to_the_bit() {
@@ -51,10 +58,13 @@ fn deleted_slots_and_recorded_accuracy_round_trip() {
         round_trip(&b, &format!("gapped {seed}"));
         // A gap in the middle of the vertex table and two at its end, as words, then the
         // empty removed list, the empty list of notes the sides, which hold, and
-        // the empty list of contacts.
+        // the empty lists of contacts and of runs.
         let text = write_text(&b).unwrap();
         let lone = text.find("\ngap 2\nlive 1000 -0 2.5 ").expect(&text);
-        assert!(text[lone..].ends_with("\ngap 3\n0\n0\ntrue\n0\n"), "{text}");
+        assert!(
+            text[lone..].ends_with("\ngap 3\n0\n0\ntrue\n0\n0\n"),
+            "{text}"
+        );
     }
 }
 
@@ -107,6 +117,196 @@ fn sampled_records_round_trip_with_their_owed_proof() {
     let bad = text.replacen(" sampled rib_trace", " sampled rib", 1);
     let e = dec_text(&bad).unwrap_err();
     assert_eq!(e.cause, ReadCause::BadToken { expected: "owed" });
+}
+
+/// #652: the runs of crossings noted at vertices read back as they were, in bytes and in words, and
+/// are no accuracy of the vertex. A record of version 37 has no list of them and reads with none. A
+/// run of no vertex, on a wall that is no cylinder or of no length is refused, and so is a second
+/// spelling of the list: another order of the vertices, a vertex with none, one run twice.
+#[test]
+fn the_runs_of_crossings_at_a_vertex_round_trip() {
+    let base = body(Kind::Cylinder, 0, 3);
+    let wall = |r: f64| {
+        let z = scx_num::vector3d::Vec3::new(0.0, 0.0, 1.0);
+        let x = scx_num::vector3d::Vec3::new(1.0, 0.0, 0.0);
+        let f = scx_num::frame::Frame::new(Point3::new(r, 0.5, 0.0), z, x).unwrap();
+        let c = scx_surface::Cylinder::new(f, Length::from_mm(r), Sense::Forward);
+        c.unwrap()
+    };
+    let mut d = base.edit();
+    let ids: Vec<VertexId> = d.vertices().map(|v| v.id()).take(2).collect();
+    let run = |at, r, mm| CrossingRun::new(at, [wall(15.0), wall(r)], Length::from_mm(mm)).unwrap();
+    // The second vertex has two pairs, the first one that no longer stands at its point.
+    let old = Point3::new(1.0, 2.0, 3.0);
+    let want = [vec![run(old, 5.0, 1.5e-4)], {
+        let at = d.vertex(ids[1]).unwrap().point();
+        vec![run(at, 5.0, 2.5e-4), run(at, 4.0, 3e-5)]
+    }];
+    for (&v, runs) in ids.iter().zip(&want) {
+        for &r in runs {
+            d.vertex_mut(v).unwrap().note_crossing_run(r);
+        }
+    }
+    let b = d.finish(&doc()).unwrap().0;
+    round_trip(&b, "crossing runs");
+    let (bytes, text) = (encode(&b).unwrap(), write_text(&b).unwrap());
+    for back in [dec(&bytes).unwrap(), dec_text(&text).unwrap()] {
+        assert!(back.same_content(&b));
+        for (&v, runs) in ids.iter().zip(&want) {
+            let v = back.vertex(v).unwrap();
+            assert_eq!(v.crossing_runs(), runs);
+            assert!(v.accuracy().is_none());
+        }
+    }
+    assert!(!b.same_content(&base));
+    // Cut anywhere in the list it is truncated.
+    let bare = encode(&base).unwrap();
+    for end in bare.len() - 4..bytes.len() {
+        let e = dec(&bytes[..end]).unwrap_err();
+        assert_eq!(e.cause, ReadCause::Truncated, "{end}");
+    }
+    let old = as_version(&bare, 37);
+    assert_eq!(old.len(), bare.len() - 4);
+    let read = dec(&old).unwrap();
+    assert!(read.vertices().all(|v| v.crossing_runs().is_empty()));
+
+    let lines: Vec<&str> = text.lines().collect();
+    let (head, tail) = lines.split_at(lines.len() - 3);
+    let head = head.join("\n");
+    let &[count, first, second] = tail else {
+        panic!("{tail:?}");
+    };
+    assert_eq!(count, "2");
+    assert!(
+        first.starts_with(&format!("{} 1 ", ids[0].raw())),
+        "{first}"
+    );
+    let of = first.splitn(3, ' ').nth(2).unwrap();
+    let v = ids[0].raw();
+    let twice = ReadCause::NonCanonical {
+        record: "crossing_run",
+    };
+    let bad = ReadCause::BadCrossingRun;
+    let (stem, length) = of.rsplit_once(' ').unwrap();
+    assert_eq!(length.parse::<f64>().unwrap(), 1.5e-4);
+    for (list, cause) in [
+        (format!("1\n4000 1 {of}"), bad.clone()),
+        (format!("1\n{v} 1 {stem} 0"), bad.clone()),
+        (format!("1\n{v} 1 {stem} -1"), bad),
+        (format!("1\n{v} 0"), twice.clone()),
+        (format!("1\n{v} 2 {of} {of}"), twice.clone()),
+        (format!("2\n{second}\n{first}"), twice.clone()),
+        (format!("2\n{first}\n{first}"), twice),
+    ] {
+        let e = dec_text(&format!("{head}\n{list}\n")).unwrap_err();
+        assert_eq!(e.cause, cause, "{list}");
+    }
+    // A wall of another kind: the first cylinder's words made a sphere's, which has the same.
+    let ball = of.replacen("cylinder", "sphere", 1);
+    let e = dec_text(&format!("{head}\n1\n{v} 1 {ball}\n")).unwrap_err();
+    assert_eq!(e.cause, ReadCause::BadCrossingRun);
+}
+
+/// #652: two runs at one vertex whose bores differ by a slide of `2^-33` along their axis alone are
+/// two, until a move by `2^20` along it rounds the two to one: the image has one, the longer, in the
+/// place of the first, and its record reads back. With a slide of `2^-31` there are still two.
+#[test]
+fn runs_that_a_move_makes_equal_are_one() {
+    use scx_num::frame::Frame;
+    use scx_num::vector3d::Vec3;
+    let wall = |o: Point3, z, x, r: f64| {
+        let f = Frame::new(o, z, x).unwrap();
+        scx_surface::Cylinder::new(f, Length::from_mm(r), Sense::Forward).unwrap()
+    };
+    let at = Point3::new(0.0, 15.0, 0.0);
+    let drum = wall(Point3::ORIGIN, Vec3::Z, Vec3::X, 15.0);
+    let bore = |slide: f64, r: f64| wall(Point3::new(slide, 15.0 - r, 0.0), Vec3::X, Vec3::Y, r);
+    let run = |b, mm| CrossingRun::new(at, [drum, b], Length::from_mm(mm)).unwrap();
+    let step = f64::from(1 << 20);
+    let by = scx_num::math::Affine::translation(Vec3::new(step, 0.0, 0.0));
+    for (slide, one) in [
+        (0.125 / f64::from(1 << 30), true),
+        (0.5 / f64::from(1 << 30), false),
+    ] {
+        let base = scx_testkit::bodies::made::block(
+            &Frame::new(Point3::new(0.0, 15.0, 0.0), Vec3::Z, Vec3::X).unwrap(),
+            [Length::from_mm(10.0); 3],
+            &doc(),
+        );
+        let mut d = base.unwrap().body.into_draft();
+        let v = d.vertices().find(|v| v.point() == at).unwrap().id();
+        let runs = [
+            run(bore(0.0, 5.0), 1e-4),
+            run(bore(0.0, 4.0), 2e-4),
+            run(bore(slide, 5.0), 3e-4),
+        ];
+        d.vertex_mut(v)
+            .unwrap()
+            .set_crossing_runs(runs.into_iter().collect());
+        assert_eq!(d.vertex(v).unwrap().crossing_runs(), runs);
+        d.transform(&by, &doc()).unwrap();
+        let b = d.finish(&doc()).unwrap().0;
+        round_trip(&b, "moved runs");
+        let (bytes, text) = (encode(&b).unwrap(), write_text(&b).unwrap());
+        for back in [&b, &dec(&bytes).unwrap(), &dec_text(&text).unwrap()] {
+            let got = back.vertex(v).unwrap().crossing_runs();
+            let radii: Vec<f64> = got.iter().map(|r| r.walls()[1].radius().mm()).collect();
+            assert_eq!(
+                radii,
+                if one {
+                    vec![5.0, 4.0]
+                } else {
+                    vec![5.0, 4.0, 5.0]
+                }
+            );
+            let longest = if one { 0 } else { 2 };
+            for (i, mm) in [(longest, 3e-4), (1, 2e-4)] {
+                assert!(
+                    (mm..mm + 1e-8).contains(&got[i].length().mm()),
+                    "{:?}",
+                    got[i]
+                );
+            }
+        }
+    }
+}
+
+/// #652: ten thousand runs at one vertex read back, and one of them again at the end, its walls the
+/// other way round, is refused.
+#[test]
+fn many_runs_at_a_vertex_read_back() {
+    use scx_num::vector3d::Vec3;
+    let wall = |x: f64, r: f64| {
+        let o = Point3::new(x, 0.0, 0.0);
+        let f = scx_num::frame::Frame::new(o, Vec3::Z, Vec3::X).unwrap();
+        scx_surface::Cylinder::new(f, Length::from_mm(r), Sense::Forward).unwrap()
+    };
+    let mut d = body(Kind::Cylinder, 0, 3).edit();
+    let (v, at) = d.vertices().map(|v| (v.id(), v.point())).next().unwrap();
+    let run = |a, b| CrossingRun::new(at, [a, b], Length::from_mm(1e-4)).unwrap();
+    let runs = (0..10_000).map(|i| run(wall(0.0, 5.0), wall(f64::from(i), 4.0)));
+    d.vertex_mut(v).unwrap().set_crossing_runs(runs.collect());
+    let b = d.finish(&doc()).unwrap().0;
+    let text = write_text(&b).unwrap();
+    for back in [dec(&encode(&b).unwrap()).unwrap(), dec_text(&text).unwrap()] {
+        assert!(back.same_content(&b));
+    }
+    // The last run's words again as the first run's, its walls the other way round.
+    let mut d = b.edit();
+    let again = run(wall(-0.0, 4.0), wall(0.0, 5.0));
+    let only = [again].into_iter().collect();
+    d.vertex_mut(v).unwrap().set_crossing_runs(only);
+    let one = write_text(&d.finish(&doc()).unwrap().0).unwrap();
+    let head = format!("{} 1 ", v.raw());
+    let words = one.lines().last().unwrap().strip_prefix(&head).unwrap();
+    let more = text.replacen(
+        &format!("\n{} 10000 ", v.raw()),
+        &format!("\n{} 10001 ", v.raw()),
+        1,
+    );
+    let e = dec_text(&format!("{} {words}\n", more.trim_end())).unwrap_err();
+    let record = "crossing_run";
+    assert_eq!(e.cause, ReadCause::NonCanonical { record });
 }
 
 /// Row PF7569: a record that owes several proofs round-trips with all of them; a list that is not
@@ -192,9 +392,7 @@ fn a_record_that_owes_several_proofs_keeps_them() {
     }
     let one = write_text(&owing(march)).unwrap();
     assert!(!one.contains("several"));
-    let now = format!("SCXB {} ", scx_record::FORMAT_VERSION);
-    let old = one.replacen(&now, "SCXB 28 ", 1);
-    assert_ne!(old, one);
+    let old = as_version_text(&one, 28);
     assert_eq!(write_text(&dec_text(&old).unwrap()).unwrap(), one);
 }
 
@@ -340,10 +538,10 @@ fn a_body_finish_refuses_keeps_its_cause() {
         })
     );
 
-    // A vertex moved off its edges' ends: a geometry cause. The last four lines are the empty
-    // removed list, the empty list of notes, the sides' flag and the empty list of contacts; the
-    // one before them the last vertex.
-    let last = text.lines().count() - 5;
+    // A vertex moved off its edges' ends: a geometry cause. The last five lines are the empty
+    // removed list, the empty list of notes, the sides' flag and the empty lists of contacts and
+    // of runs; the one before them the last vertex.
+    let last = text.lines().count() - 6;
     let moved = with_word(&text, last, 1, "0.25");
     assert!(matches!(
         invalid(dec_text(&moved)),
@@ -522,7 +720,7 @@ fn removed_features_round_trip_in_order() {
             text.ends_with(
                 "\n5\nopened 16 0.00016 false\nclosed 25.000000000000004 0.00025 false\n\
                  collapsed 0 0.000000003 false\nrounded 0.75 0 false\nopened 0.5 -0 false\n\
-                 0\ntrue\n0\n"
+                 0\ntrue\n0\n0\n"
             ),
             "{text}"
         );
@@ -597,7 +795,7 @@ fn a_removed_feature_keeps_the_debt_of_its_figure() {
         let e = dec_text(&unknown).unwrap_err();
         assert_eq!(e.cause, ReadCause::BadToken { expected: "owed" });
         // Before the sides' flag, the empty list of contacts and the notes, two bytes each.
-        let at = bytes.len() - 4 - 1 - 2 * notes.len() - 4 - 1;
+        let at = bytes.len() - 2 * 4 - 1 - 2 * notes.len() - 4 - 1;
         assert_eq!(bytes[at], 49);
         // No debt was given 112. When one is, take a code here that none has.
         let unknown = 112;
@@ -622,11 +820,13 @@ fn a_record_before_version_35_reads_as_unproved() {
     let (bytes, text) = (encode(&b).unwrap(), write_text(&b).unwrap());
     let now = format!("SCXB {} ", scx_record::FORMAT_VERSION);
     let spelled = |v: u16| {
-        let mut old = bytes.clone();
+        // Without the empty list of crossings' runs (version 38).
+        let mut old = bytes[..bytes.len() - 4].to_vec();
         old[4..6].copy_from_slice(&v.to_le_bytes());
-        drop_owed(&mut old, bytes.len() - 4 - 1 - 4 - 5 * 18, 5);
+        let first = old.len() - 4 - 1 - 4 - 5 * 18;
+        drop_owed(&mut old, first, 5);
         let old_text = without_owed(&text).replacen(&now, &format!("SCXB {v} "), 1);
-        (old, old_text + "\n")
+        (old, old_text.strip_suffix('0').unwrap().to_owned())
     };
     for v in [33, 34] {
         let (old, old_text) = spelled(v);
@@ -672,14 +872,14 @@ fn a_body_version_34_wrote_reads_with_its_leads_and_unproved() {
         assert_eq!(back.removed(), want);
         assert_eq!(back.noted().last(), Some(&strip));
         round_trip(back, "version 34");
-        // Nothing but the header and the debts is written otherwise.
+        // Nothing but the header, the debts and the empty list of runs is written otherwise.
         let now = write_text(back).unwrap();
         let old = without_owed(&now).replacen(
             &format!("SCXB {} ", scx_record::FORMAT_VERSION),
             "SCXB 34 ",
             1,
         );
-        assert_eq!(old + "\n", text);
+        assert_eq!(old.strip_suffix('0').unwrap(), text);
     }
 }
 
@@ -706,7 +906,7 @@ fn a_record_before_the_removed_list_reads_with_none() {
     let b = body(Kind::Holed, 1, 1);
     assert!(b.removed().is_empty());
     let bytes = encode(&b).unwrap();
-    assert!(bytes.ends_with(&[0, 0, 0, 0, 1, 0, 0, 0, 0]));
+    assert!(bytes.ends_with(&[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
     for v in [1, 14] {
         let back = dec(&as_version(&bytes, v)).unwrap();
         assert!(back.removed().is_empty());
@@ -755,8 +955,8 @@ fn a_removed_feature_that_bounds_nothing_is_refused() {
     );
     let bytes = encode(&b).unwrap();
     // The last record: tag, area, bound (1 + 8 + 8 bytes) and the debt's flag, before the empty list of notes,
-    // the sides' flag and the empty list of contacts.
-    let tag = bytes.len() - 4 - 1 - 4 - 18;
+    // the sides' flag and the empty lists of contacts and of runs.
+    let tag = bytes.len() - 2 * 4 - 1 - 4 - 18;
     let mut x = bytes.clone();
     x[tag] = 4;
     assert_eq!(
@@ -769,7 +969,7 @@ fn a_removed_feature_that_bounds_nothing_is_refused() {
     let mut x = bytes.clone();
     x[tag + 1..tag + 9].copy_from_slice(&f64::NAN.to_le_bytes());
     assert_eq!(dec(&x).unwrap_err().cause, ReadCause::NonFinite);
-    let list = bytes.len() - 4 - 1 - 4 - 5 * 18 - 4;
+    let list = bytes.len() - 2 * 4 - 1 - 4 - 5 * 18 - 4;
     assert_eq!(bytes[list..list + 4], 5u32.to_le_bytes());
     for len in list..bytes.len() {
         assert!(dec(&bytes[..len]).is_err(), "truncated at {len}");
@@ -817,12 +1017,12 @@ fn the_contact_a_removed_feature_names_round_trips() {
     }
     let text = write_text(&b).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    let (head, tail) = lines.split_at(lines.len() - 3);
+    let (head, tail) = lines.split_at(lines.len() - 4);
     let head = head.join("\n");
-    let &[count, first, second] = tail else {
+    let &[count, first, second, runs] = tail else {
         panic!("{tail:?}");
     };
-    assert_eq!(count, "2");
+    assert_eq!((count, runs), ("2", "0"));
     let tokens: Vec<&str> = first.split(' ').collect();
     assert_eq!(tokens.len(), 10, "{first}");
     assert_eq!(tokens[..2], ["5", "line_piece"]);
@@ -858,20 +1058,20 @@ fn the_contact_a_removed_feature_names_round_trips() {
         (format!("1\n5 {ends} 2 {low} {low}"), twice),
     ] {
         assert_eq!(
-            dec_text(&format!("{head}\n{list}\n")).unwrap_err().cause,
+            dec_text(&format!("{head}\n{list}\n0\n")).unwrap_err().cause,
             cause,
             "{list}"
         );
     }
 
     // A kind this reader does not know is refused where it stands, in both encodings.
-    let arc = format!("{head}\n1\n5 arc {point} {point} 1 {e0}\n");
+    let arc = format!("{head}\n1\n5 arc {point} {point} 1 {e0}\n0\n");
     let e = dec_text(&arc).unwrap_err();
     assert!(matches!(e.cause, ReadCause::BadToken { .. }), "{e:?}");
     assert_eq!(e.at, head.len() + "\n1\n5 ".len());
     let bytes = encode(&b).unwrap();
     // The list: a count, then 4 + 1 + 48 + 4 + 4 bytes each, the kind the fifth.
-    let list = bytes.len() - 2 * 61 - 4;
+    let list = bytes.len() - 4 - 2 * 61 - 4;
     for at in [list + 8, list + 8 + 61] {
         assert_eq!(bytes[at], 0);
         let mut other = bytes.clone();
@@ -946,7 +1146,7 @@ fn notes_round_trip_in_order() {
         let text = write_text(&b).unwrap();
         assert!(
             text.ends_with(&format!(
-                "opened 0.5 -0 false\n3\nsampled {}\ndecided {}\ndecided {}\ntrue\n0\n",
+                "opened 0.5 -0 false\n3\nsampled {}\ndecided {}\ndecided {}\ntrue\n0\n0\n",
                 Owed::PinRetry.record_word(),
                 Owed::MarchCert.record_word(),
                 Owed::WallsOrder.record_word()
@@ -996,8 +1196,8 @@ fn a_repeated_or_unknown_note_is_refused() {
     );
     let bytes = encode(&b).unwrap();
     // three notes of two tag bytes each after the list's count, then the sides' flag and the
-    // empty list of contacts
-    let list = bytes.len() - 4 - 1 - 3 * 2 - 4;
+    // empty lists of contacts and of runs
+    let list = bytes.len() - 2 * 4 - 1 - 3 * 2 - 4;
     assert_eq!(bytes[list..list + 4], 3u32.to_le_bytes());
     let mut x = bytes.clone();
     x[list + 4] = 2;
@@ -1025,17 +1225,20 @@ fn inside_out(b: &Brep) -> Draft {
     d
 }
 
-/// Where the sides' flag stands in `bytes`, a record that names no contact: before the empty list
-/// of contacts, four bytes.
+/// Where the sides' flag stands in `bytes`, a record that names no contact and no crossing's run:
+/// before the empty lists of both, four bytes each.
 fn flag(bytes: &[u8]) -> usize {
-    assert_eq!(bytes[bytes.len() - 4..], [0; 4]);
-    bytes.len() - 5
+    assert_eq!(bytes[bytes.len() - 8..], [0; 8]);
+    bytes.len() - 9
 }
 
 /// The text record `text` of a body that names no contact and makes no claim on its sides, its
 /// flag `word` instead.
 fn with_flag(text: &str, word: &str) -> String {
-    format!("{}{word}\n0\n", text.strip_suffix("false\n0\n").unwrap())
+    format!(
+        "{}{word}\n0\n0\n",
+        text.strip_suffix("false\n0\n0\n").unwrap()
+    )
 }
 
 fn is_orientation(c: &FinishCause) -> bool {
@@ -1043,7 +1246,7 @@ fn is_orientation(c: &FinishCause) -> bool {
 }
 
 /// Whether a body's closed shells' sides hold (`Brep::sides_hold`) round-trips in both
-/// encodings, as the word before the empty list of contacts (`true` or `false`): a body `finish` checked holds
+/// encodings, as the word before the empty lists of contacts and of runs (`true` or `false`): a body `finish` checked holds
 /// them and reads back holding them; the same body finished unoriented, and its inside-out
 /// twin (every face's sides swapped, which `finish` refuses), read back to the bit and make
 /// no claim. Read as written, the twin's next edit is checked whole and refused as inside
@@ -1065,7 +1268,10 @@ fn whether_the_sides_hold_round_trips() {
             assert_eq!(bytes[flag(&bytes)], u8::from(hold), "{what}");
             assert_eq!(dec(&bytes).unwrap().sides_hold(), hold, "{what}");
             let text = write_text(b).unwrap();
-            assert!(text.ends_with(&format!("\n{hold}\n0\n")), "{what}: {text}");
+            assert!(
+                text.ends_with(&format!("\n{hold}\n0\n0\n")),
+                "{what}: {text}"
+            );
             assert_eq!(dec_text(&text).unwrap().sides_hold(), hold, "{what} text");
         }
         let back = dec(&encode(&twin).unwrap()).unwrap();
@@ -1154,17 +1360,17 @@ fn a_record_of_version_26_reads_with_its_flag_and_no_contact() {
             assert!((0..b.removed().len()).all(|i| b.removed_on(i).is_none()));
             let mut now = encode(&b).unwrap();
             if hold {
-                // Before the contacts, the flag and the three notes.
-                let first = now.len() - 4 - 1 - (4 + 3 * 2) - (5 * 18 + 4);
+                // Before the runs, the contacts, the flag and the three notes.
+                let first = now.len() - 2 * 4 - 1 - (4 + 3 * 2) - (5 * 18 + 4);
                 drop_owed(&mut now, first, 5);
             }
             assert_eq!(now[..4], bytes[..4]);
             assert_eq!(now[4..6], scx_record::FORMAT_VERSION.to_le_bytes());
             assert_eq!(now[6..bytes.len()], bytes[6..]);
-            assert_eq!(now[bytes.len()..], [0; 4]);
+            assert_eq!(now[bytes.len()..], [0; 8]);
             let version = scx_record::FORMAT_VERSION;
             let now = without_owed(&write_text(&b).unwrap());
-            assert_eq!(now, format!("SCXB {version} {rest}0"));
+            assert_eq!(now, format!("SCXB {version} {rest}0\n0"));
         }
     }
 }
@@ -1202,6 +1408,249 @@ fn the_writer_decides_nothing_of_a_bodys_sides() {
     for (bytes, text) in [(claims, claims_text), (old, old_text)] {
         for back in read(&bytes, &text).into_iter().flatten() {
             assert!(is_orientation(&invalid(back)));
+        }
+    }
+}
+
+/// A body as a published version wrote it: a cylinder of radius 1 and height 2, its wall in three
+/// parts, with a feature left out, a flat a round took whole and three notes. `runs` are the runs of
+/// crossings of its first two vertices.
+fn holds_the_published_cylinder(b: &Brep, runs: &[Vec<CrossingRun>; 2]) {
+    let s = 0.75_f64.sqrt();
+    let at = [(1.0, 0.0), (-0.5, s), (-0.5, -s)]
+        .into_iter()
+        .flat_map(|(x, y)| [0.0, 2.0].map(|z| Point3::new(x, y, z)));
+    assert_eq!(b.vertices().count(), 6);
+    for (v, p) in b.vertices().zip(at) {
+        assert!(v.point().distance(p) < 1e-15, "{:?} for {p:?}", v.point());
+    }
+    let mut ends = Vec::new();
+    for f in b.faces() {
+        match f.surface() {
+            Surface::Cylinder(c) => {
+                assert_eq!((c.radius().mm(), c.sense()), (1.0, Sense::Forward));
+                assert_eq!(c.frame().origin(), Point3::ORIGIN);
+            }
+            Surface::Plane(p) => {
+                ends.push((p.frame().origin().z, p.frame().z().as_vec().z));
+            }
+            s => panic!("{s:?}"),
+        }
+    }
+    assert_eq!(
+        (b.faces().count(), ends),
+        (5, vec![(0.0, -1.0), (2.0, 1.0)])
+    );
+    assert!(b.sides_hold());
+    let gone = |how, area, bound, owed| Removed {
+        how,
+        area,
+        bound,
+        owed,
+    };
+    let want = [
+        gone(Removal::Opened, 0.5, 5e-6, Some(Owed::LegacyRemoved)),
+        gone(Removal::Rounded, 0.25, 0.0, None),
+    ];
+    assert_eq!(b.removed(), want);
+    assert!((0..2).all(|i| b.removed_on(i).is_none()));
+    assert_eq!(b.noted(), NOTES);
+    for (i, v) in b.vertices().enumerate() {
+        assert_eq!(
+            v.crossing_runs(),
+            runs.get(i).map_or(&[][..], Vec::as_slice)
+        );
+    }
+}
+
+/// The body scx 0.1.0 wrote, the first published version, format 37: both its records read with the
+/// values it had, and no run of a crossing, which that format does not know. The files are 0.1.0's
+/// own and stay as they are: every later version reads them (`scx_record`'s docs).
+#[test]
+fn a_published_body_of_version_37_reads_with_its_values() {
+    let bytes = include_bytes!("data/body_v37_published.bin");
+    let text = include_str!("data/body_v37_published.txt");
+    assert_eq!(bytes[4..6], 37_u16.to_le_bytes());
+    assert!(text.starts_with("SCXB 37 "));
+    for b in [dec(bytes).unwrap(), dec_text(text).unwrap()] {
+        holds_the_published_cylinder(&b, &[vec![], vec![]]);
+        round_trip(&b, "version 37");
+    }
+}
+
+/// The body scx 0.5.0 wrote, the first published version of format 38, with the runs of crossings that
+/// format adds: both its records read with the values they had. The files are 0.5.0's own and stay as
+/// they are.
+#[test]
+fn a_published_body_of_version_38_reads_with_its_values() {
+    use scx_num::vector3d::Vec3;
+    let bytes = include_bytes!("data/body_v38_published.bin");
+    let text = include_str!("data/body_v38_published.txt");
+    assert_eq!(bytes[4..6], 38_u16.to_le_bytes());
+    assert!(text.starts_with("SCXB 38 "));
+    let wall = |r: f64| {
+        let o = Point3::new(r, 0.5, 0.0);
+        let f = scx_num::frame::Frame::new(o, Vec3::Z, Vec3::X).unwrap();
+        scx_surface::Cylinder::new(f, Length::from_mm(r), Sense::Forward).unwrap()
+    };
+    let run = |at, r, mm| CrossingRun::new(at, [wall(15.0), wall(r)], Length::from_mm(mm)).unwrap();
+    let top = Point3::new(1.0, 0.0, 2.0);
+    let runs = [
+        vec![run(Point3::new(1.0, 2.0, 3.0), 5.0, 1.5e-4)],
+        vec![run(top, 5.0, 2.5e-4), run(top, 4.0, 3e-5)],
+    ];
+    for b in [dec(bytes).unwrap(), dec_text(text).unwrap()] {
+        holds_the_published_cylinder(&b, &runs);
+        round_trip(&b, "version 38");
+    }
+}
+
+/// The tables of `b` by id, read off the body and not off a record: how many slots each has, and of
+/// each live entry what stands under its id. Each number is spelled so that it reads back to the bit.
+fn ids_of(b: &Brep) -> String {
+    let mut s = String::new();
+    let slots = [
+        b.region_slots(),
+        b.shell_slots(),
+        b.face_slots(),
+        b.edge_slots(),
+        b.vertex_slots(),
+    ];
+    writeln!(s, "slots {slots:?}").unwrap();
+    for i in 0..b.region_slots() as u32 {
+        if let Some(r) = b.region(RegionId::from_raw(i)) {
+            writeln!(s, "region {i} solid {}", r.record().solid).unwrap();
+        }
+    }
+    for i in 0..b.shell_slots() as u32 {
+        if let Some(x) = b.shell(ShellId::from_raw(i)) {
+            writeln!(s, "shell {i} region {}", x.record().region.raw()).unwrap();
+        }
+    }
+    let p3 = |p: Point3| format!("{:?} {:?} {:?}", p.x, p.y, p.z);
+    for i in 0..b.face_slots() as u32 {
+        let Some(f) = b.face(FaceId::from_raw(i)) else {
+            continue;
+        };
+        let on = match f.surface() {
+            Surface::Plane(p) => {
+                let z = p.frame().z().as_vec();
+                format!(
+                    "plane {} normal {:?} {:?} {:?}",
+                    p3(p.frame().origin()),
+                    z.x,
+                    z.y,
+                    z.z
+                )
+            }
+            Surface::Cylinder(c) => {
+                format!(
+                    "cylinder {} radius {:?}",
+                    p3(c.frame().origin()),
+                    c.radius().mm()
+                )
+            }
+            Surface::Procedural(_) => "round".to_owned(),
+            other => panic!("{other:?}"),
+        };
+        let sides = f.record().sides.map(|x| x.raw());
+        writeln!(s, "face {i} {on} shells {sides:?}").unwrap();
+        for l in &f.record().loops {
+            writeln!(s, " loop").unwrap();
+            for u in &l.uses {
+                let range = match &u.geom {
+                    UseGeom::Pcurve { interval, .. } => {
+                        format!("{:?} {:?}", interval.min(), interval.max())
+                    }
+                    UseGeom::Point(p) => format!("point {:?} {:?}", p.x, p.y),
+                };
+                writeln!(s, "  edge {} {:?} {range}", u.edge.raw(), u.sense).unwrap();
+            }
+        }
+    }
+    for i in 0..b.edge_slots() as u32 {
+        let Some(e) = b.edge(EdgeId::from_raw(i)) else {
+            continue;
+        };
+        let ends = e.geometry().ends.map(|v| v.raw());
+        let fins: Vec<_> = e
+            .adjacency()
+            .fins
+            .iter()
+            .map(|f| format!("{} {:?}", f.face.raw(), f.sense))
+            .collect();
+        writeln!(s, "edge {i} vertices {ends:?} faces {fins:?}").unwrap();
+    }
+    for i in 0..b.vertex_slots() as u32 {
+        if let Some(v) = b.vertex(VertexId::from_raw(i)) {
+            writeln!(s, "vertex {i} {}", p3(v.point())).unwrap();
+        }
+    }
+    s
+}
+
+/// A block with a hole, a second hole, then a corner cut off with the first hole in it and an edge
+/// rounded (a smooth round of equal area), as the published versions wrote it: 0.1.0 (format 37),
+/// 0.5.0 (38), 0.7.1 (39) and 0.8.0 (40). The edits left gaps in the tables of faces, edges and
+/// vertices. Each `.ids` file is the list that version made of its own body before it saved it. Both
+/// records read back with the same slots, the same live ids and the same thing under each id, and so
+/// does what is saved again in the newest format. The files stay as they are.
+#[test]
+fn published_bodies_keep_the_ids_of_their_faces_edges_and_vertices() {
+    let kept: [(u16, &[u8], &str, &str); 4] = [
+        (
+            37,
+            include_bytes!("data/body_v37_gaps.bin"),
+            include_str!("data/body_v37_gaps.txt"),
+            include_str!("data/body_v37_gaps.ids"),
+        ),
+        (
+            38,
+            include_bytes!("data/body_v38_gaps.bin"),
+            include_str!("data/body_v38_gaps.txt"),
+            include_str!("data/body_v38_gaps.ids"),
+        ),
+        (
+            39,
+            include_bytes!("data/body_v39_gaps.bin"),
+            include_str!("data/body_v39_gaps.txt"),
+            include_str!("data/body_v39_gaps.ids"),
+        ),
+        (
+            40,
+            include_bytes!("data/body_v40_gaps.bin"),
+            include_str!("data/body_v40_gaps.txt"),
+            include_str!("data/body_v40_gaps.ids"),
+        ),
+    ];
+    for (v, bytes, text, ids) in kept {
+        assert_eq!(bytes[4..6], v.to_le_bytes());
+        assert!(text.starts_with(&format!("SCXB {v} ")));
+        for b in [dec(bytes).unwrap(), dec_text(text).unwrap()] {
+            // An id that moved would be seen: a live entry stands behind a gap in each table.
+            let last = [
+                b.faces().map(|f| f.id().raw()).max(),
+                b.edges().map(|e| e.id().raw()).max(),
+                b.vertices().map(|v| v.id().raw()).max(),
+            ];
+            let live = [b.faces().count(), b.edges().count(), b.vertices().count()];
+            for (last, live) in last.into_iter().zip(live) {
+                assert!(last.unwrap() as usize >= live, "version {v}: no gap");
+            }
+            assert_eq!(ids_of(&b), ids, "version {v}");
+            // Saved again, nothing but the header and the lists that format lacked is new.
+            let (again, again_text) = (encode(&b).unwrap(), write_text(&b).unwrap());
+            assert!(again == common::current(bytes), "version {v}: binary");
+            assert!(
+                again_text == common::current_text(text),
+                "version {v}: text"
+            );
+            assert_eq!(ids_of(&dec(&again).unwrap()), ids, "version {v} again");
+            assert_eq!(
+                ids_of(&dec_text(&again_text).unwrap()),
+                ids,
+                "version {v} again"
+            );
         }
     }
 }

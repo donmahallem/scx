@@ -581,12 +581,12 @@ impl<const D: usize> NurbsCurve<D> {
         let (curve, done) = match &self.rational {
             None => {
                 let ok = |q: &[[f64; D]]| check_finite(q).is_ok();
-                let new = raise(old, &self.points, degree, knots, ok);
+                let new = raise_unpaid(old, &self.points, degree, knots, ok);
                 let kv = KnotVector::new(degree, new.knots)?;
                 (Self::new(kv, new.points, None)?, new.done)
             }
             Some(r) => {
-                let new = raise(old, &r.homogeneous(), degree, knots, allowed);
+                let new = raise_unpaid(old, &r.homogeneous(), degree, knots, allowed);
                 let (weighted, weights) = split_weights(new.points);
                 let kv = KnotVector::new(degree, new.knots)?;
                 (Self::from_homogeneous(kv, weighted, weights)?, new.done)
@@ -607,26 +607,37 @@ impl<const D: usize> NurbsCurve<D> {
     /// The runs of `degree + 1` homogeneous control points (weight 1 for a polynomial curve),
     /// one every `degree`, of [`with_knots_raised`](Self::with_knots_raised)'s curve, bit for
     /// bit, without making the curve; `None` where it errs or the runs do not end at its end.
-    pub(crate) fn runs_raised(&self, knots: &[(f64, usize)]) -> Option<Vec<HomogeneousSpan<D>>> {
+    ///
+    /// `pay` is asked before each knot, for the points its insertion makes: what it answers ends the
+    /// raising.
+    pub(crate) fn runs_raised<E>(
+        &self,
+        knots: &[(f64, usize)],
+        pay: &mut dyn FnMut(usize) -> core::result::Result<(), E>,
+    ) -> core::result::Result<Option<Vec<HomogeneousSpan<D>>>, E> {
         let (old, degree) = (self.knots.knots(), self.degree());
         match &self.rational {
             None => {
                 let of = |&p: &[f64; D]| (p, 1.0);
                 if knots.is_empty() {
-                    return runs(&self.points, degree, of);
+                    return Ok(runs(&self.points, degree, of));
                 }
                 let ok = |q: &[[f64; D]]| check_finite(q).is_ok();
-                let new = raise(old, &self.points, degree, knots, ok);
-                (new.done == knots.len()).then(|| runs(&new.points, degree, of))?
+                let new = raise(old, &self.points, degree, knots, ok, pay)?;
+                Ok((new.done == knots.len())
+                    .then(|| runs(&new.points, degree, of))
+                    .flatten())
             }
             Some(r) => {
                 let of = |q: &Weighted<D>| (q.point, q.weight);
                 let points = r.homogeneous();
                 if knots.is_empty() {
-                    return runs(&points, degree, of);
+                    return Ok(runs(&points, degree, of));
                 }
-                let new = raise(old, &points, degree, knots, allowed);
-                (new.done == knots.len()).then(|| runs(&new.points, degree, of))?
+                let new = raise(old, &points, degree, knots, allowed, pay)?;
+                Ok((new.done == knots.len())
+                    .then(|| runs(&new.points, degree, of))
+                    .flatten())
             }
         }
     }
@@ -672,6 +683,35 @@ impl<const D: usize> NurbsCurve<D> {
             piece(left_knots, 0..left_count)?,
             piece(right_knots, right_from..full.points.len())?,
         ))
+    }
+
+    /// The one polynomial (or rational) piece the curve is on `[a, b]`, its parameter counted
+    /// from `a`: the piece at `s` is the curve at `a + s`, for `s` in `[0, b - a]`.
+    ///
+    /// On a span a few floats long there are too few parameters to read the curve at, however
+    /// far it runs there. Counted from `a` there are as many as anywhere: the span's own knots
+    /// are taken off exactly, the others within a rounding of their distance from it, which the
+    /// evaluation makes anyway. The control points are the curve's.
+    ///
+    /// `None` where a knot lies strictly between `a` and `b`, or they are not in order inside
+    /// the domain.
+    // perf: one search and a copy of `p + 1` points, however long the curve.
+    #[must_use]
+    pub fn piece_from(&self, a: f64, b: f64) -> Option<Self> {
+        let (p, knots) = (self.degree(), self.knots());
+        let s = knots.partition_point(|&k| k <= a).checked_sub(1)?;
+        let inside = s >= p && *knots.get(s)? <= a && a < b && b <= *knots.get(s + 1)?;
+        if !inside {
+            return None;
+        }
+        let near = knots.get(s - p..=s + p + 1)?.iter().map(|k| k - a);
+        let knots = KnotVector::new(p, near.collect()).ok()?;
+        let points = self.points.get(s - p..=s)?.to_vec();
+        let weights = match self.weights() {
+            Some(w) => Some(w.get(s - p..=s)?.to_vec()),
+            None => None,
+        };
+        Self::new(knots, points, weights).ok()
     }
 
     /// The same curve with its degree raised by `times` (A5.9): every distinct knot gains
@@ -961,13 +1001,16 @@ struct Raised<P> {
 /// One pass: an insertion reads and writes only the points and knots within a degree of its
 /// place, so both are written out in order no farther than the next one reads, and nothing
 /// after it moves (PF7602).
-fn raise<P: Control>(
+///
+/// `pay` is asked for `degree + 1` before each knot of the list; what it answers is returned.
+fn raise<P: Control, E>(
     knots: &[f64],
     points: &[P],
     degree: usize,
     list: &[(f64, usize)],
     ok: impl Fn(&[P]) -> bool,
-) -> Raised<P> {
+    pay: &mut dyn FnMut(usize) -> core::result::Result<(), E>,
+) -> core::result::Result<Raised<P>, E> {
     let room = list.len().saturating_mul(degree);
     let mut all = Vec::with_capacity(knots.len() + room);
     let mut out = Vec::with_capacity(points.len() + room);
@@ -1031,19 +1074,36 @@ fn raise<P: Control>(
         all.splice(above..above, core::iter::repeat_n(u, times));
         Some(())
     };
-    let done = list
-        .iter()
-        .take_while(|&&(u, want)| insert(u, want).is_some())
-        .count();
+    let mut done = 0;
+    for &(u, want) in list {
+        pay(degree + 1)?;
+        if insert(u, want).is_none() {
+            break;
+        }
+        done += 1;
+    }
     all.extend_from_slice(knots.0);
     out.extend_from_slice(points.0);
-    Raised {
+    Ok(Raised {
         knots: all,
         points: out,
         done,
         #[cfg(test)]
         moved,
-    }
+    })
+}
+
+/// [`raise`], paid by nobody.
+fn raise_unpaid<P: Control>(
+    knots: &[f64],
+    points: &[P],
+    degree: usize,
+    list: &[(f64, usize)],
+    ok: impl Fn(&[P]) -> bool,
+) -> Raised<P> {
+    let free = &mut |_| Ok::<_, core::convert::Infallible>(());
+    let Ok(made) = raise(knots, points, degree, list, ok, free);
+    made
 }
 
 /// What [`raise`] has yet to write out of a list.
@@ -1372,6 +1432,84 @@ mod tests {
     fn ours(d: &scx_testkit::data::CurveData<3>) -> NurbsCurve<3> {
         let knots = KnotVector::new(d.degree, d.knots.clone()).unwrap();
         NurbsCurve::new(knots, d.points.clone(), d.weights.clone()).unwrap()
+    }
+
+    /// The piece on each span, counted from its start or from a place in it, is the curve: at
+    /// an ordinary span place for place.
+    #[test]
+    fn a_piece_from_its_start_is_the_curve() {
+        for d in curves(0x10552).iter().filter(|d| !has_break(d)) {
+            let c = ours(d);
+            let size = c
+                .points()
+                .iter()
+                .flatten()
+                .fold(1.0_f64, |m, x| m.max(x.abs()));
+            for i in c.knot_vector().span_indices() {
+                let (lo, hi) = (c.knots()[i], c.knots()[i + 1]);
+                for a in [lo, 0.75 * lo + 0.25 * hi] {
+                    let p = c.piece_from(a, hi).unwrap();
+                    // (on a short span the curve itself is not at `a + s`, which rounds)
+                    let parts = if hi - lo > 1e-3 {
+                        &[0.0, 0.3, 0.9][..]
+                    } else {
+                        &[0.0]
+                    };
+                    for &part in parts {
+                        let s = part * (hi - a);
+                        let (q, w) = (
+                            p.point(s, Approach::Above).unwrap(),
+                            c.point(a + s, Approach::Above).unwrap(),
+                        );
+                        for (x, y) in q.iter().zip(&w) {
+                            assert!((x - y).abs() <= 1e-9 * size, "{x} for {y}");
+                        }
+                    }
+                }
+                let next = c.knots()[i + 1..].iter().copied().find(|&k| k > hi);
+                assert!(next.is_none_or(|k| c.piece_from(lo, k).is_none()));
+            }
+        }
+    }
+
+    /// On a span of `n` floats, far from the parameter 0, the piece runs from the curve's point
+    /// at the one end to its point at the other, and its derivative sums to that run.
+    #[test]
+    fn a_piece_a_few_floats_long_runs_from_end_to_end() {
+        for n in [1_u32, 2, 3, 10, 1000] {
+            for t in [0.4, 1000.3, -0.4] {
+                let up = |t: f64| (0..n).fold(t, |x, _| x.next_up());
+                let (a, b, c) = (t, up(t), up(up(t)));
+                let knots = [t - 1.0, a, b, c, t + 1.0];
+                let knots = [vec![knots[0]; 3], knots[1..4].to_vec(), vec![knots[4]; 3]].concat();
+                let y = [0.0, 0.0, 3.0, 3.0, 0.0, 0.0];
+                let x = [0.0, 4.0, 9.0, 11.0, 16.0, 20.0];
+                let points = x.iter().zip(y).map(|(&x, y)| [x, y]).collect();
+                let whole =
+                    NurbsCurve::<2>::new(KnotVector::new(2, knots).unwrap(), points, None).unwrap();
+                for (from, to) in [(a, b), (b, c)] {
+                    let p = whole.piece_from(from, to).unwrap();
+                    let w = to - from;
+                    let (first, last) = (
+                        whole.point(from, Approach::Above).unwrap(),
+                        whole.point(to, Approach::Above).unwrap(),
+                    );
+                    let slope = |s: f64| {
+                        let (_, [d]) = p.jet::<1>(s, Approach::Above).unwrap();
+                        d
+                    };
+                    let (d0, d1, d2) = (slope(0.0), slope(0.5 * w), slope(w));
+                    for k in 0..2 {
+                        assert!(
+                            (p.point(0.0, Approach::Above).unwrap()[k] - first[k]).abs() < 1e-13
+                        );
+                        assert!((p.point(w, Approach::Above).unwrap()[k] - last[k]).abs() < 1e-13);
+                        let run = w * (d0[k] + 4.0 * d1[k] + d2[k]) / 6.0;
+                        assert!((run - (last[k] - first[k])).abs() < 1e-13, "{n} {t}: {run}");
+                    }
+                }
+            }
+        }
     }
 
     /// Whether an interior knot repeats `p + 1` times (`Knots::Multiple` makes some).
@@ -1845,7 +1983,9 @@ mod tests {
                     let run = |i: usize| runs[i * p..=(i + 1) * p].to_vec();
                     (runs.len() == count * p + 1).then(|| (0..count).map(run).collect())
                 });
-                assert_eq!(c.runs_raised(&list), want_runs, "degree {p} round {round}");
+                let free = &mut |_| Ok::<_, core::convert::Infallible>(());
+                let Ok(runs) = c.runs_raised(&list, free);
+                assert_eq!(runs, want_runs, "degree {p} round {round}");
                 if want.is_ok() {
                     built += 1;
                 } else {
@@ -1877,7 +2017,7 @@ mod tests {
             let between: Vec<(f64, usize)> =
                 inside().flat_map(|u| [(u, 2), (u + 0.5, 1)]).collect();
             for list in [raised, between] {
-                let new = raise(&knots, &points, 3, &list, |_| true);
+                let new = raise_unpaid(&knots, &points, 3, &list, |_| true);
                 assert_eq!(new.done, list.len());
                 assert!(new.moved <= 4 * list.len(), "{n}: {} moved", new.moved);
                 if n == 300 {

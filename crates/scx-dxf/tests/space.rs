@@ -15,7 +15,7 @@
 )]
 
 use scx_dxf::{
-    ArcPieces, NoArc, WirePlacement, arc_pieces, bulge_middle, circle_pieces, object_frame,
+    ArcPieces, NoArc, Turn, WirePlacement, arc_pieces, bulge_middle, circle_pieces, object_frame,
 };
 use scx_num::extent3d::Extent3d;
 use scx_num::frame::Frame;
@@ -26,6 +26,52 @@ use scx_planar::wire3d::{MEET, arc_from_3_points};
 const UP: Frame = Frame::WORLD;
 /// `f64::MAX` modulo 360.
 const MAX_PAST_TURNS: f64 = 128.0;
+
+#[test]
+fn a_turn_keeps_the_sweep_and_the_gap_between_the_written_angles() {
+    for angles in [[0.0, 360.0], [360.0, 0.0], [0.0, 720.0]] {
+        let turn = Turn::of(angles).unwrap();
+        assert!(turn.is_whole());
+        assert_eq!((turn.from, turn.sweep, turn.left_out), (0.0, 360.0, 0.0));
+    }
+
+    let across_zero = Turn::of([350.0, 10.0]).unwrap();
+    assert!(!across_zero.is_whole());
+    assert_eq!(
+        (across_zero.from, across_zero.sweep, across_zero.left_out),
+        (350.0, 20.0, 340.0)
+    );
+    assert_eq!(Turn::of([10.0, 10.0]), None);
+}
+
+#[test]
+fn a_gap_too_small_to_change_the_sweep_still_rules_out_a_whole_turn() {
+    let gap = 1.0e-14;
+    let short = Turn::of([360.0, gap]).unwrap();
+    let long = Turn::of([gap, 360.0]).unwrap();
+    assert_eq!(short.sweep, gap);
+    assert_eq!(long.sweep, 360.0);
+    assert_eq!(long.left_out, gap);
+    assert!(!long.is_whole());
+}
+
+#[test]
+fn an_angle_that_is_no_finite_number_makes_no_turn() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for angles in [[bad, 0.0], [0.0, bad], [bad, bad]] {
+            assert_eq!(Turn::of(angles), None, "{angles:?}");
+        }
+    }
+    // each is asked by itself: the difference of these two is past the largest number
+    let far = Turn::of([f64::MAX, -f64::MAX]).unwrap();
+    assert_eq!(
+        (far.from, far.sweep, far.left_out),
+        (MAX_PAST_TURNS, 104.0, 256.0)
+    );
+    // the smallest difference that is an arc, and the number before it
+    assert!(Turn::of([0.0, 1.0e-9]).is_some());
+    assert_eq!(Turn::of([0.0, 1.0e-9_f64.next_down()]), None);
+}
 
 fn p3(x: f64, y: f64, z: f64) -> Point3 {
     Point3::new(x, y, z)
@@ -178,6 +224,49 @@ fn an_arc_of_a_whole_turn_is_its_circle() {
         assert_eq!(got, Ok(ArcPieces::Whole { halves, closed }), "{turn:?}");
     }
     one(c, 5.0, [0.0, 359.0], &UP);
+}
+
+/// A diameter too large to store can still leave a small, measurable gap in the sketch.
+#[test]
+fn a_scaled_arc_closes_by_its_gap_in_millimetres() {
+    for (radius, scale) in [(10.0, 1.0), (1e308, 1e-307)] {
+        let got = arc_pieces(Point3::ORIGIN, radius, [0.0, 359.999], &UP, scale).unwrap();
+        let ArcPieces::Whole {
+            closed: Some(c), ..
+        } = got
+        else {
+            panic!("{radius} at {scale}: {got:?}")
+        };
+        assert!((c.gap - 0.000_174_532_925_2).abs() < 1e-13, "{c:?}");
+        assert_eq!(c.limit, 1e-3);
+    }
+}
+
+/// Squaring a tiny distance before applying the scale would lose the ends.
+#[test]
+fn a_scaled_arc_keeps_its_distinct_ends() {
+    for (radius, scale) in [(10.0, 1.0), (1e-230, 1e231), (1e308, 1e-307)] {
+        let got = arc_pieces(Point3::ORIGIN, radius, [0.0, 270.0], &UP, scale).unwrap();
+        assert!(matches!(got, ArcPieces::One(_)), "{got:?}");
+    }
+}
+
+/// Both sides of the centre-error comparison used to overflow and compare equal.
+#[test]
+fn a_scaled_arc_too_large_for_three_points_is_split() {
+    for (radius, scale) in [(1e18, 1.0), (1e308, 1e-290), (1e-230, 1e248)] {
+        let got = arc_pieces(Point3::ORIGIN, radius, [0.0, 270.0], &UP, scale).unwrap();
+        assert!(
+            matches!(
+                got,
+                ArcPieces::Halves {
+                    ends_lost: false,
+                    ..
+                }
+            ),
+            "{got:?}"
+        );
+    }
 }
 
 /// 2e-11 degrees across 0, one way round and the other: a short arc, never a circle, and one nearly

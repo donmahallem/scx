@@ -35,6 +35,8 @@
 //!   the generator (`generator.rs`, row PF1996);
 //! - a sphere and a cylinder or ring torus off its axis, where they touch or stand apart:
 //!   the touch point or nothing (the off-axis pairs below, BO22);
+//! - a ring torus and a cylinder outside it, touching or apart: the touch points, or nothing
+//!   (`ring_rod.rs`, row PF5039);
 //! - a ring torus and a cylinder with parallel axes, their extents on opposite sides of the
 //!   plane through both axes: the points where the cylinder's rulings meet the torus's
 //!   meridians on that plane (`mirrored.rs`, row PF1586);
@@ -55,6 +57,10 @@
 //! - a screw sweep's wall of a line and a plane: the section on the net, rational quartics
 //!   and whole rulings in the plane (`screw_plane.rs`, rows PF1572, PF1577); and a cone on
 //!   the screw's axis, the same way (row PF2616);
+//! - a surface of revolution with any section (a procedural one or a net proved one) and a
+//!   cylinder, cone, sphere, torus or such a surface on its axis, or, for a procedural one, a
+//!   plane square to it: the circles through the places where the two meridians meet
+//!   (`parallels.rs`, row PF12005);
 //! - two procedural revolutions on one axis with planar generators that meet only on the
 //!   axis, their faces turned through apart angles or one wall inside the other: only the
 //!   shared poles, tangent (`axis_touch.rs`, rows PF2641, PF3544);
@@ -153,7 +159,7 @@
 //! | two cylinders or cones about one inscribed sphere | `a`'s sections by the two planes `L_a = +- L_b` (conics), cut at the branch points where the circles of contact cross, each a `Tangent` point | the axes' distance plus the spheres' radii apart past the tolerance; a section holding a tangent piece or a touch; the circles of contact touching |
 //! | two cylinders, axes not parallel, radii and axes at most two tolerances apart together, branches more than the tolerance apart | the section as cubics stating their distance, or empty | a neck, or the walls' overlap, within the tolerance |
 //!
-//! | a sphere and a cylinder or ring torus | the touch point where the centre stands the radii's sum from the spine (or, the sphere inside, their difference), or empty past it | every crossing (a quartic) |
+//! | a sphere and a cylinder or ring torus | the touch point where the centre stands the radii's sum from the spine (or, the sphere inside, their difference), or empty past it; with a cylinder also the section as cubics stating their distance, where the walls stand within two tolerances of touching inside the sphere or cross openly with a pole of the sphere that near the cylinder (`ball_post.rs`) | every other crossing (a quartic) |
 //! | a ring torus and a cylinder, axes parallel, extents on opposite sides of the plane through the axes | the rulings' crossings and touches of the meridians on that plane, or empty | a tilt moving a point past the tolerance, a miss between the tolerance and its slack, extents on one side (a quartic) |
 //! | two ring tori of one tube radius, axes parallel, centres level, extents outside the centre circles | the hyperbola's branch lifted onto the tubes, as cubics stating their distance from both | tubes unlike or not level by more than a rounding, an overlap within two tolerances, an extent inside a centre circle |
 //! | two ring tori linked, each centre on the other's centre circle, axes square, tube radii adding up to the major radius | the two contact circles, tangent, cut at their crossing (a branch point) | a departure from any of those past the tolerance |
@@ -185,8 +191,10 @@ mod nodal;
 mod oblique;
 mod overlap;
 mod paired;
+mod parallels;
 mod polygon;
 mod quadric;
+mod ring_rod;
 mod sampled;
 mod screw;
 mod screw_corner;
@@ -204,6 +212,7 @@ mod turned;
 mod twin;
 
 pub use ball_post::seam_crossings;
+pub use coaxial::{axis_across, axis_off};
 pub use nodal::tangent_tee;
 use screw::On;
 use section::Order;
@@ -220,7 +229,9 @@ use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::NurbsCurve;
 use scx_nurbs_surface::{NurbsSurface, ParamAxis, coincide};
-use scx_surface::{Closed, Cylinder, Plane, Procedural, Sphere, Surface};
+use scx_surface::{
+    Closed, Cylinder, Definition, Plane, Procedural, Sphere, Surface, net_revolution_proved,
+};
 
 /// The sine of the angle within which a crossing is a tangent: `sin 2deg` (the pin's
 /// `deg2rad(2.0)` with `is_perpendicular_to`), for the extrusion routes' crossings.
@@ -265,6 +276,16 @@ impl NearRuling {
 #[must_use]
 pub fn near_rulings(wall: &Surface, se: &Extent2d, plane: &Plane, tol: f64) -> Vec<NearRuling> {
     extruded::near::near_rulings(wall, se, plane, tol)
+}
+
+/// The direction of the rulings of `wall` over `se` where it is a net within `tol` mm of an extrusion along
+/// `plane`: the two meet in rulings, or over stretches of them, if at all.
+#[must_use]
+pub fn ruling_along(wall: &Surface, se: &Extent2d, plane: &Plane, tol: f64) -> Option<Vec3> {
+    match wall {
+        Surface::Nurbs(n) => extruded::ruling_along(n, se, plane, tol),
+        _ => None,
+    }
 }
 
 /// How the surfaces meet along a piece.
@@ -470,6 +491,15 @@ pub enum Places {
         /// all: the caller's own limit, which the tolerance the faces are read at does not give.
         capture: Length,
     },
+    /// As [`Places::Rounded`], for surfaces that stand for nets (a ring torus and a cylinder read off
+    /// them, row PF5039): their numbers are what the reading found and not what a caller stored, so a dip no
+    /// deeper than the two may stand off their nets is none the nets are known to have.
+    Read {
+        /// As [`Places::Rounded`]'s.
+        capture: Length,
+        /// How far the two surfaces together may stand off the nets they stand for.
+        off: Length,
+    },
 }
 
 /// How a lens no deeper than the tolerance between two cylinders whose axes lean too far
@@ -492,16 +522,30 @@ pub enum ThinLens {
     Closing,
 }
 
-/// Each surface's [`Rim`], where it is a planar face its caller read by its boundary.
+/// What a caller that has the two faces knows of them past their surfaces and extents.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Rims(pub [Option<Rim>; 2]);
+pub struct Rims {
+    /// Each surface's [`Rim`], where it is a planar face its caller read by its boundary.
+    pub planes: [Option<Rim>; 2],
+    /// Whether the two are cylinders whose material lies on opposite sides, the one's towards its
+    /// axis and the other's away from it: a post in a hole. Whatever lies between two such walls that
+    /// stand within the tolerance of each other is a gap, a web or a step thinner than it, which an
+    /// operation leaves out; so they are one wall over the heights both reach, however far either
+    /// runs on alone (PF11682). Between walls that face the same way lies no such thing: where they
+    /// cross is an edge of the result, and they are read over all of both. `false` where the caller
+    /// does not say.
+    pub facing: bool,
+}
 
 impl Rims {
     /// The pair seen from the other surface.
     #[must_use]
     pub const fn swapped(self) -> Self {
-        let [a, b] = self.0;
-        Self([b, a])
+        let [a, b] = self.planes;
+        Self {
+            planes: [b, a],
+            facing: self.facing,
+        }
     }
 }
 
@@ -1011,7 +1055,7 @@ pub fn intersect_lens(
         ae,
         b,
         be,
-        acc,
+        coincident(res, acc[0], acc[1]),
         res,
         rims,
         lens,
@@ -1019,6 +1063,78 @@ pub fn intersect_lens(
         beyond,
         &mut overlap::certified,
     )
+}
+
+/// [`intersect_lens`] of two exact surfaces over the places their faces state ([`Places::Stated`]), one place
+/// where they come as near as `one`: a check reads that under the resolution, since what stands exactly the
+/// resolution apart is two places (row PF10945), and [`coincident`] never is.
+#[must_use]
+pub fn intersect_within(
+    a: &Surface,
+    ae: &Extent2d,
+    b: &Surface,
+    be: &Extent2d,
+    one: Length,
+    res: Resolution,
+) -> Closed<Intersection> {
+    lens_by(
+        a,
+        ae,
+        b,
+        be,
+        one,
+        res,
+        Rims::default(),
+        ThinLens::Touch,
+        Places::Stated,
+        Beyond::untold(),
+        &mut overlap::certified,
+    )
+}
+
+/// [`intersect`] for a caller that wants its curves of touch alone, and takes one surface as it takes
+/// [`Closed::General`]. Any curve of touch it gives is [`intersect`]'s: the certificate that two NURBS nets are one
+/// surface is left out, and asked only where an arm after it found such a curve. Two nets of one surface over
+/// windows that share a strip hardly wider than the tolerance are read by those arms as touching along its end.
+// perf: the certificate reads dense nets against each other piece by piece, minutes for two of 412,000 and
+// 172,000 points (row PF12845), and most pairs beside a rim touch nowhere.
+#[must_use]
+pub fn intersect_unless_one(
+    a: &Surface,
+    ae: &Extent2d,
+    b: &Surface,
+    be: &Extent2d,
+    acc: [Accuracy; 2],
+    res: Resolution,
+) -> Closed<Intersection> {
+    let mut left = false;
+    let closed = lens_by(
+        a,
+        ae,
+        b,
+        be,
+        coincident(res, acc[0], acc[1]),
+        res,
+        Rims::default(),
+        ThinLens::Touch,
+        Places::AsStored,
+        Beyond::default(),
+        &mut |_, _, _, _| {
+            left = true;
+            None
+        },
+    );
+    let touches = |x: &Intersection| match x {
+        Intersection::Pieces { curves, .. } => curves.iter().any(|c| c.contact == Contact::Tangent),
+        _ => false,
+    };
+    match (&closed, a, b) {
+        (Closed::Solved(x), Surface::Nurbs(n), Surface::Nurbs(m)) if left && touches(x) => {
+            overlap::certified(n, ae, m, be)
+                .map_or(closed, |o| Closed::Solved(Intersection::Coincident(o)))
+        }
+        _ => closed,
+    }
 }
 
 /// [`intersect_lens`] under `proofs`: two NURBS nets are certified one surface at the
@@ -1050,7 +1166,7 @@ pub fn intersect_lens_under(
         ae,
         b,
         be,
-        acc,
+        coincident(res, acc[0], acc[1]),
         res,
         rims,
         lens,
@@ -1093,6 +1209,50 @@ pub fn intersect_lens_under(
         .map(|()| closed)
 }
 
+/// Whether what [`intersect_lens`] answers for a ring torus and a cylinder, asked `how`, rests on
+/// places asked and not on a proof: a lens between them thinner than the resolution, or one that storing
+/// the pair's numbers can have made ([`Places::Rounded`]), was read as one touch, and whether a side of a
+/// face cuts it was asked at five places of it (`ring_rod.rs`, row PF5039). What is built on such an answer owes
+/// [`Owed::RingRodSide`](scx_num::cert::Owed::RingRodSide). False for any other pair.
+///
+/// perf: the pair's closed form once more, for a ring torus and a cylinder alone.
+#[must_use]
+pub fn ring_rod_sides_sampled(
+    a: &Surface,
+    ae: &Extent2d,
+    b: &Surface,
+    be: &Extent2d,
+    acc: [Accuracy; 2],
+    res: Resolution,
+    how: (ThinLens, Places),
+) -> bool {
+    let tol = coincident(res, acc[0], acc[1]);
+    if !matches!(
+        (a, b),
+        (Surface::Torus(_), Surface::Cylinder(_)) | (Surface::Cylinder(_), Surface::Torus(_))
+    ) || ring_rod_first(a, ae, b, be, tol).is_some()
+    {
+        return false;
+    }
+    let mut told = quadric::Told::default();
+    let _ = coaxial::coaxial_told(a, ae, b, be, tol, res.zone().mm(), how, false, &mut told);
+    told.sides
+}
+
+/// The readings of a ring torus and a cylinder, or of two ring tori, asked before the pair is
+/// asked by its axes.
+fn ring_rod_first(
+    a: &Surface,
+    ae: &Extent2d,
+    b: &Surface,
+    be: &Extent2d,
+    tol: Length,
+) -> Option<Closed<Intersection>> {
+    bend::meridian(a, ae, b, be, tol.mm())
+        .or_else(|| linked::touching(a, ae, b, be, tol.mm()))
+        .or_else(|| level::section(a, ae, b, be, tol.mm()))
+}
+
 /// Where two NURBS nets meet that are extrusions along one line: along the rulings through
 /// their profiles' crossings and touches (row PF7702), [`intersect`]'s own answer for them.
 /// `None` for any other pair, and for profiles that run together.
@@ -1111,6 +1271,32 @@ pub fn one_sweep(
     let [acc_a, acc_b] = acc;
     let tol = coincident(res, acc_a, acc_b);
     swept::pair(x, ae, y, be, tol.mm(), res.zone().mm())
+}
+
+/// How many pairs of poles [`intersect`] may cross of the profiles of `a` and `b`: where both are nets of
+/// extrusions, and where both are revolutions of a generator. Whether the two share their line or axis is not
+/// asked. 0 rules out these two crossings and nothing else: it is no bound for the certificate that two nets
+/// are one surface, which [`intersect_unless_one`] defers until a tangent curve is found.
+// perf: a pass or two over each net, the second's only where the first is of the kind.
+#[must_use]
+pub fn profile_pairs(a: &Surface, b: &Surface, res: Resolution) -> u64 {
+    let swept = |s: &Surface| match s {
+        Surface::Nurbs(n) => swept::profile_poles(n, res.zone().mm()),
+        _ => None,
+    };
+    let turned = |s: &Surface| match s {
+        Surface::Nurbs(n) => net_revolution_proved(n).map(|r| r.meridian.points().len()),
+        Surface::Procedural(p) => match p.definition() {
+            Definition::Revolution(r) => Some(r.generator_points()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let both = |of: &dyn Fn(&Surface) -> Option<usize>| -> Option<u64> {
+        Some((of(a)? as u64).saturating_mul(of(b)? as u64))
+    };
+    let [swept, turned] = [both(&swept), both(&turned)].map(Option::unwrap_or_default);
+    swept.saturating_add(turned)
 }
 
 /// What [`near_node`] answers.
@@ -1223,6 +1409,75 @@ pub fn asks_capture(
     crossing::Pair::of(ra, rb, tol).is_some_and(|p| p.node(tol).is_none() && p.a_rounding_apart())
 }
 
+/// Whether two cylinders, one touching the other from inside, touch only as they were placed
+/// ([`Places::Rounded`]): told by their axes and radii alone, wherever the extents lie. False for any other pair, and
+/// for one whose touch the stored numbers have.
+#[must_use]
+pub fn touches_as_placed(
+    (a, ae): (&Surface, &Extent2d),
+    (b, be): (&Surface, &Extent2d),
+    [acc_a, acc_b]: [Accuracy; 2],
+    res: Resolution,
+) -> bool {
+    if !matches!((a, b), (Surface::Cylinder(_), Surface::Cylinder(_))) {
+        return false;
+    }
+    let on = [
+        coaxial::Revolution::of(a, ae),
+        coaxial::Revolution::of(b, be),
+    ];
+    let [Some(ra), Some(rb)] = &on else {
+        return false;
+    };
+    nodal::touches_as_placed([ra, rb], coincident(res, acc_a, acc_b).mm())
+}
+
+/// The touch of two cylinders that touch only as they were placed ([`touches_as_placed`]), where it is a corner of
+/// their walls: over the whole of either wall no more than one branch of their section runs from the touch into both.
+/// A cut may then ask for them as touching too, as it takes two branches for the walls to pinch it there. The first of either
+/// list is the wall asked about. The rest are its body's other faces, of which those that go on along the same
+/// cylinder are parts of the wall: a wall divided through the touch has one branch in each pair of its parts.
+/// The answer goes by neither list's order: every pair of the parts has to be near enough its touch, and where the
+/// faces of a wall are not told alike from each of them there is none. A pair whose touch the stored numbers have is
+/// not asked about ([`touches_as_placed`]); as stored it is read as touching already.
+///
+/// # Errors
+///
+/// What `pay` answers: it is asked before each look at a face or at a pair of the walls' parts, and before each
+/// section that is solved. One look comes before it, at the axes and radii of the two walls asked about
+/// ([`touches_as_placed`]): it takes the same few steps whatever the lists hold, and a pair it turns down pays nothing.
+pub fn touch_in_a_corner<E>(
+    walls: [&[(&Surface, Extent2d)]; 2],
+    [acc_a, acc_b]: [Accuracy; 2],
+    res: Resolution,
+    mut pay: impl FnMut() -> Result<(), E>,
+) -> Result<Option<Point3>, E> {
+    let tol = coincident(res, acc_a, acc_b).mm();
+    let [Some(a), Some(b)] = walls.map(<[_]>::first) else {
+        return Ok(None);
+    };
+    if !touches_as_placed((a.0, &a.1), (b.0, &b.1), [acc_a, acc_b], res) {
+        return Ok(None);
+    }
+    let mut parts = [Vec::new(), Vec::new()];
+    for (wall, parts) in walls.into_iter().zip(&mut parts) {
+        for (s, e) in wall {
+            pay()?;
+            if matches!(s, Surface::Cylinder(_))
+                && let Some(part) = coaxial::Revolution::of(s, e).zip(clip::Part::of(s, e))
+            {
+                parts.push(part);
+            }
+        }
+    }
+    let [parts_a, parts_b] = parts;
+    let places = Places::Rounded {
+        capture: res.capture(),
+    };
+    let clip = |a, b| clip::Clip::new(a, b, tol).placed(places, res.zone().mm());
+    nodal::touch_in_a_corner([&parts_a, &parts_b], clip, tol, pay)
+}
+
 /// How the closed form reads two cylinders on axes that cross, or pass each other within the tolerance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Necks {
@@ -1297,7 +1552,7 @@ pub fn necks<E>(
         return Ok(Some(Necks::Along));
     }
     let capture = match places {
-        Places::Rounded { capture } => Some(capture.mm()),
+        Places::Rounded { capture } | Places::Read { capture, .. } => Some(capture.mm()),
         Places::AsStored | Places::Stated => None,
     };
     // In the order the closed forms are asked in.
@@ -1312,10 +1567,14 @@ pub fn necks<E>(
         return Ok(stored);
     }
     pay()?;
-    let mut nodes = false;
+    let mut told = quadric::Told::default();
     let how = (ThinLens::Touch, places);
-    let _ = coaxial::coaxial_told(a, ae, b, be, reach, zone, how, &mut nodes);
-    Ok(if nodes { Some(Necks::Nodes) } else { stored })
+    let _ = coaxial::coaxial_told(a, ae, b, be, reach, zone, how, false, &mut told);
+    Ok(if told.nodes {
+        Some(Necks::Nodes)
+    } else {
+        stored
+    })
 }
 
 /// Whether the section of the cylinders `a` and `b`, nearly equal and their axes not parallel,
@@ -1362,7 +1621,7 @@ fn lens_by(
     ae: &Extent2d,
     b: &Surface,
     be: &Extent2d,
-    acc: [Accuracy; 2],
+    tol: Length,
     res: Resolution,
     rims: Rims,
     lens: ThinLens,
@@ -1370,8 +1629,6 @@ fn lens_by(
     beyond: Beyond<'_>,
     certify: &mut Certify<'_>,
 ) -> Closed<Intersection> {
-    let [acc_a, acc_b] = acc;
-    let tol = coincident(res, acc_a, acc_b);
     // The apple and the lemon of one spindle torus, each a procedural revolution. perf: two
     // definition matches per pair, a spindle view each only for a circle revolution.
     if let Some(x) = spindle::parts(a, ae, b, be, tol.mm()) {
@@ -1479,12 +1736,14 @@ fn lens_by(
         .map(Intersection::swapped),
         // An extrusion along the cylinder's axis, else a revolution about it (row PF2241):
         // each route proves its own reading of the net before it solves, and a net read as
-        // both (a NURBS cylinder on the axis) is an extrusion.
+        // both (a NURBS cylinder on the axis) is an extrusion. Else a screw's sweep about it, a
+        // thread's flank moved off (row PF11534).
         (Surface::Nurbs(n), Surface::Cylinder(c)) => {
             swept::cylinder(n, ae, (b, c), (be, beyond), tol.mm(), res.zone().mm(), true)
                 .or_else(|| {
                     swept::revolution((a, n), ae, (b, c), be, tol.mm(), res.zone().mm(), true)
                 })
+                .or_else(|| screw::net_cylinder(n, ae, (b, c), be, (tol.mm(), true)))
                 .map_or_else(
                     || coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()),
                     Closed::Solved,
@@ -1500,6 +1759,7 @@ fn lens_by(
             false,
         )
         .or_else(|| swept::revolution((b, n), be, (a, c), ae, tol.mm(), res.zone().mm(), false))
+        .or_else(|| screw::net_cylinder(n, be, (a, c), ae, (tol.mm(), false)))
         .map_or_else(
             || coaxial::coaxial(a, ae, b, be, tol, res.zone().mm()),
             Closed::Solved,
@@ -1530,10 +1790,10 @@ fn lens_by(
         // (PF5216, #32155); two posts' rounded top edges where the posts meet (issue #636). perf:
         // a few dot products per pair of these kinds.
         (Surface::Torus(_), Surface::Cylinder(_) | Surface::Torus(_))
-        | (Surface::Cylinder(_), Surface::Torus(_)) => bend::meridian(a, ae, b, be, tol.mm())
-            .or_else(|| linked::touching(a, ae, b, be, tol.mm()))
-            .or_else(|| level::section(a, ae, b, be, tol.mm()))
-            .unwrap_or_else(|| coaxial::coaxial(a, ae, b, be, tol, res.zone().mm())),
+        | (Surface::Cylinder(_), Surface::Torus(_)) => ring_rod_first(a, ae, b, be, tol)
+            .unwrap_or_else(|| {
+                coaxial::coaxial_lens(a, ae, b, be, tol, res.zone().mm(), (lens, places))
+            }),
         // A cone and the extrusion of one of its circles (PF2021: a cone's wall slid aslant).
         // perf: a definition match and a few dot products per pair of these kinds.
         // A screw sweep's wall of a line and a cone on its axis: the section on the net, as
@@ -1576,7 +1836,16 @@ fn lens_by(
             )
         }
         (Surface::Cylinder(_) | Surface::Cone(_), Surface::Cylinder(_) | Surface::Cone(_)) => {
-            coaxial::coaxial_lens(a, ae, b, be, tol, res.zone().mm(), (lens, places))
+            coaxial::coaxial_faced(
+                a,
+                ae,
+                b,
+                be,
+                tol,
+                res.zone().mm(),
+                (lens, places),
+                rims.facing,
+            )
         }
         _ => coaxial::coaxial_lens(
             a,

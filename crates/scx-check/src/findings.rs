@@ -121,13 +121,15 @@
 //! `SmBSplineCurve::AssertValid`):
 //!
 //! - [`Finding::TrimShape`]: the trim is slow or turns sharply where it is read, and the
-//!   certified bound on its image does not clear it. Sampled, as `basis` says.
+//!   certified bound on its image does not clear it. A plane conic uses the body's zone
+//!   on its spatial image, with a reading at the proved failure.
 //!
 //! and, under [`Scope::Full`] and [`Scope::Feature`], by the shape of each edge's NURBS curve
 //! in space ([`crate::curves`], `PF1882`, the pin's `BSplineCurve::assert_valid_on_edge` on every
 //! edge's curve):
 //!
-//! - [`Finding::CurveShape`]: a test of `scx_curve::ShapeCheck` is proved to fail.
+//! - [`Finding::CurveShape`]: a shape test fails. For an ellipse or a regular rational
+//!   quadratic, the radius test reads the used arc against the body's zone (#743).
 //!   [`Undecided::CurveShape`] where none is proved to fail and one is not decided.
 //!
 //! and, under [`Scope::Full`], by the way each shell faces ([`crate::outward`], `PF9299`):
@@ -154,6 +156,7 @@ use scx_ssi::SsiError;
 use scx_ssi::general::March;
 use scx_surface::{Bracket, Flaw};
 
+use crate::carried;
 use crate::clearance;
 use crate::cross::{self, Touching};
 use crate::curves;
@@ -598,11 +601,12 @@ pub enum Finding {
         /// How far the verdict is proved.
         basis: Basis,
     },
-    /// A NURBS UV trim of the face moves too slowly or turns too sharply where it is read, and
+    /// A UV trim of the face moves too slowly or turns too sharply where it is read, and
     /// the certified bound on its image on the face's surface does not clear it (row
     /// `R10K1`, tests 11 and 13 of the pin's `SmBSplineCurve::AssertValid` run on each edge
-    /// use's trim; [`crate::trims`], under [`Scope::Full`]). The readings are samples, so
-    /// `basis` is [`Basis::Sampled`], owed [`Owed::TrimShape`](scx_num::cert::Owed::TrimShape).
+    /// use's trim under [`Scope::Full`]). [`Basis::Measured`] gives the radius at a proved
+    /// failure on a plane conic. Other readings are [`Basis::Sampled`], owed
+    /// [`Owed::TrimShape`](scx_num::cert::Owed::TrimShape).
     TrimShape {
         /// The face.
         face: FaceId,
@@ -619,7 +623,7 @@ pub enum Finding {
         /// How far the verdict is proved.
         basis: Basis,
     },
-    /// The edge's NURBS curve fails a test of the pin's curve check
+    /// An exact conic has radius below the body resolution, or a NURBS edge fails a shape test
     /// (`BSplineCurve::assert_valid_on_edge`, which its body check runs on every edge's curve;
     /// [`crate::curves`], under [`Scope::Full`]): its end knots, coincident end or span
     /// control points, a kink or a stop at an inner knot, a least of the speed or a radius of
@@ -1047,6 +1051,13 @@ pub struct VanishingTouch {
 pub struct Findings {
     /// The defects, by kind and then id: the same list on every run.
     pub list: Vec<Finding>,
+    /// The faults the body had before the edit and the edit left as they were or only trimmed, by
+    /// kind and then id (row PF12554, 09 §6): [`Finding::WideEdge`], [`Finding::LooseEdge`],
+    /// [`Finding::WideVertex`] and [`Finding::CurveShape`] on what the body before the edit has too,
+    /// no wider there now. A warning, not a reason to refuse the edit. Filled only by a check that is
+    /// given the body before the edit ([`check_edit`], [`check_since`], [`check_feature`]); every
+    /// other check has them in [`Findings::list`].
+    pub carried: Vec<Finding>,
     /// What could not be decided, by kind and then id. A body with any is not known to be
     /// clean; its length is the count of items left undecided (74 R6).
     pub undecided: Vec<Undecided>,
@@ -1102,7 +1113,8 @@ pub struct Findings {
 }
 
 impl Findings {
-    /// Whether nothing was found and nothing is undecided, among what the check proved. Under
+    /// Whether nothing was found, a fault from before the edit included ([`Findings::carried`]),
+    /// and nothing is undecided, among what the check proved. Under
     /// [`Proofs::Defer`](scx_num::cert::Proofs::Defer) it does not exclude a defect under a use
     /// listed in [`Findings::unchecked`]: that use's gap was taken as its record states, so a
     /// fault the operation's own sampler missed there (defer-review-1 measured 100+ zones) is
@@ -1110,7 +1122,7 @@ impl Findings {
     /// body) asks [`Findings::is_proved`], or checks again under Prove.
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.list.is_empty() && self.undecided.is_empty()
+        self.list.is_empty() && self.carried.is_empty() && self.undecided.is_empty()
     }
 
     /// Whether the body is clean ([`Findings::is_clean`]) with no gap taken unproved
@@ -1153,6 +1165,7 @@ pub fn faces_cross(body: &Brep, cx: &mut Cx<'_>) -> Result<Findings, CheckError>
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class,
             spent: Spent {
@@ -1196,6 +1209,7 @@ pub fn faces_cross_new(
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class,
             spent: Spent {
@@ -1217,6 +1231,41 @@ pub fn faces_cross_new(
 #[must_use]
 pub fn pairs_since(body: &Brep, base: &Brep) -> Vec<(FaceId, FaceId)> {
     split_since(body, body.changed_since(base).as_ref(), false).0
+}
+
+/// Those of [`pairs_since`]'s pairs `keep` answers for, for a caller that pays and may stop: no list of
+/// the others is made. `keep` is asked in either order of the two faces, and twice of two faces the edit
+/// both moved.
+///
+/// `pay` is told how many units are read next, before they are: what the compare of the two bodies' records
+/// reads ([`Brep::changed_since_by`]), then, where a face could have moved, the boxes of the body
+/// ([`Brep::read_boxes_by`]), each such face with its uses, each box its search comes to, and so each pair,
+/// before `keep` is asked of it. The sum is the same whether or not earlier reads have filled any of it.
+///
+/// # Errors
+///
+/// The one `pay` gives, which ends the search.
+pub fn pairs_since_by<E>(
+    body: &Brep,
+    base: &Brep,
+    mut pay: impl FnMut(usize) -> Result<(), E>,
+    keep: impl FnMut(scx_brep::Face<'_>, scx_brep::Face<'_>) -> bool,
+) -> Result<Vec<(FaceId, FaceId)>, E> {
+    match body.changed_since_by(base, &mut pay)? {
+        None => {
+            body.read_boxes_by(&mut pay)?;
+            cross::pairs_at_by(body, body.faces(), pay, keep)
+        }
+        Some(since) => {
+            let moved = crate::touched_faces_by(body, &since, &mut pay)?;
+            if moved.is_empty() {
+                return Ok(Vec::new());
+            }
+            body.read_boxes_by(&mut pay)?;
+            let faces = moved.into_iter().filter_map(|id| body.face(id));
+            cross::pairs_at_by(body, faces, pay, keep)
+        }
+    }
 }
 
 /// The faces of `body` the edit from `base` could have moved, in id order: a face that
@@ -1277,6 +1326,7 @@ pub fn faces_cross_since(
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class,
             spent: Spent {
@@ -1329,7 +1379,7 @@ pub fn faces_cross_of_capped(
             Touching::Unasked,
             March::PROVED,
             gaps::Lifts::SEARCHED,
-            cap,
+            cross::Room::Shared { cap },
             budget,
             cx.stop,
         )?;
@@ -1339,6 +1389,7 @@ pub fn faces_cross_of_capped(
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class,
             spent: Spent {
@@ -1395,6 +1446,7 @@ pub fn faces_cross_lifted(
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class,
             spent: Spent {
@@ -1446,6 +1498,7 @@ pub fn faces_cross_except(
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class,
             spent: Spent {
@@ -1481,6 +1534,7 @@ pub fn loops_cross(body: &Brep, cx: &mut Cx<'_>) -> Result<Findings, CheckError>
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class,
             spent: Spent {
@@ -1534,6 +1588,93 @@ pub fn faces_cross_pairs_marched(
     pairs_asked(body, pairs, Touching::Unasked, march, budget, stop)
 }
 
+/// [`faces_touch_pairs`] with no pair granted over `cap` units: a pair that would take more is
+/// left undecided ([`Why::Ceiling`]), whatever is left of `budget`. For a caller that has the body
+/// either way and says what was left open.
+///
+/// Each pair given costs a unit before any is asked, one naming a face the body lacks too, and `stop` is
+/// polled at each: the list is read through once for its faces.
+///
+/// # Errors
+///
+/// As [`faces_cross_pairs`]; [`CheckError::Exhausted`] where `budget` does not pay for the list.
+pub fn faces_touch_pairs_within(
+    body: &Brep,
+    pairs: &[(FaceId, FaceId)],
+    cap: u64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<(Vec<Finding>, Vec<Undecided>), CheckError> {
+    stop.check().map_err(|_| CheckError::Cancelled)?;
+    let (touch, march, lifts) = (Touching::Any, March::PROVED, gaps::Lifts::SEARCHED);
+    let room = cross::Room::Shared {
+        cap: cap.min(cross::PAIR_WORK),
+    };
+    let mut asked = Vec::new();
+    for &(a, b) in pairs {
+        stop.check().map_err(|_| CheckError::Cancelled)?;
+        budget
+            .charge(1)
+            .map_err(|e| CheckError::Exhausted { limit: e.limit })?;
+        if body.face(a).is_some() && body.face(b).is_some() {
+            asked.push((a, b));
+        }
+    }
+    let found = cross::run_pairs_capped(body, &asked, touch, march, lifts, room, budget, stop)?;
+    Ok(in_order(found))
+}
+
+/// What [`faces_cross_each`] says: the findings, the undecided, and the faces that owe a pair taken on
+/// samples by what they owe.
+pub type CrossedEach = (Vec<Finding>, Vec<Undecided>, Vec<(Entity, Owed)>);
+
+/// [`faces_cross_pairs`] of `pairs` with `each` units for every one of them, whatever is left of
+/// `budget`: a pair that would take more is left undecided ([`Why::Ceiling`]), and one the budget
+/// does not pay for ends the ask. So the answer is the same on every budget it comes out on. For a
+/// caller that reports its work as the budget to do it again on.
+///
+/// `budget` pays, all as it goes, for each pair: a unit to copy it from the set, where `stop` is
+/// polled too; a unit to make its faces ready; and, coming to it, the loops, uses and poles of its two
+/// faces, a unit for every 64 pairs of their uses, and the work its search did. A pair naming a face
+/// the body lacks costs the two units alone. With the findings and the undecided come the faces a pair of which
+/// was taken on samples, by what they owe ([`Findings::unchecked`]).
+///
+/// # Errors
+///
+/// [`CheckError::Exhausted`] where `budget` ran out, whatever was found before;
+/// [`CheckError::Cancelled`] when `stop` is set.
+pub fn faces_cross_each(
+    body: &Brep,
+    pairs: &BTreeSet<FacePair>,
+    each: u64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<CrossedEach, CheckError> {
+    stop.check().map_err(|_| CheckError::Cancelled)?;
+    let (touch, march, lifts) = (Touching::Unasked, March::PROVED, gaps::Lifts::SEARCHED);
+    let room = cross::Room::Each(each.min(cross::PAIR_WORK));
+    let mut asked = Vec::new();
+    for &pair in pairs {
+        stop.check().map_err(|_| CheckError::Cancelled)?;
+        budget
+            .charge(1)
+            .map_err(|e| CheckError::Exhausted { limit: e.limit })?;
+        asked.push(pair);
+    }
+    let mut found = cross::run_pairs_capped(body, &asked, touch, march, lifts, room, budget, stop)?;
+    let owed = listed(std::mem::take(&mut found.owed));
+    let (list, undecided) = in_order(found);
+    Ok((list, undecided, owed))
+}
+
+/// The findings and the undecided of `found`, each in [`faces_cross`]'s order.
+fn in_order(found: Found) -> (Vec<Finding>, Vec<Undecided>) {
+    let (mut list, mut undecided) = (found.list, found.undecided);
+    list.sort_by_key(gaps::finding_key);
+    undecided.sort_by_key(gaps::undecided_key);
+    (list, undecided)
+}
+
 /// The findings and the undecided of the given pairs, each in [`faces_cross`]'s order.
 fn pairs_asked(
     body: &Brep,
@@ -1545,10 +1686,7 @@ fn pairs_asked(
 ) -> Result<(Vec<Finding>, Vec<Undecided>), CheckError> {
     stop.check().map_err(|_| CheckError::Cancelled)?;
     let crossed = cross::run_pairs_marched(body, pairs, touch, march, budget, stop)?;
-    let (mut list, mut undecided) = (crossed.list, crossed.undecided);
-    list.sort_by_key(gaps::finding_key);
-    undecided.sort_by_key(gaps::undecided_key);
-    Ok((list, undecided))
+    Ok(in_order(crossed))
 }
 
 /// [`faces_cross_pairs`], and of each pair that shares no edge and does not cross, whether it
@@ -1734,6 +1872,7 @@ pub fn gaps(body: &Brep, cx: &mut Cx<'_>, scope: Scope) -> Result<Findings, Chec
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class: classify(body).0,
             spent: Spent {
@@ -1764,6 +1903,7 @@ pub fn edge_gaps(body: &Brep, edges: &[EdgeId], cx: &mut Cx<'_>) -> Result<Findi
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class: classify(body).0,
             spent: Spent {
@@ -1784,7 +1924,9 @@ pub fn edge_gaps(body: &Brep, edges: &[EdgeId], cx: &mut Cx<'_>) -> Result<Findi
 /// curve's first failure, this lists every one the curve check proves
 /// ([`ShapeCheck::failures`](scx_curve::ShapeCheck::failures): one per run for tests 12
 /// and 14), as the pin's cusp heal reads each failing parameter (`heal::curve_cusps`). The
-/// trims are read as [`check`] reads them. No gap, structure or crossing test is asked.
+/// repair reading keeps the size-based radius test on NURBS curves and trims (PF4510).
+/// The resolution comparison for exact conics belongs to the body check alone.
+/// No gap, structure or crossing test is asked.
 /// `class` is the body's.
 ///
 /// A sharp turn where the edge crosses a crease of one of its faces, which [`check`] passes over
@@ -1800,10 +1942,12 @@ pub fn shapes(body: &Brep, edges: &[EdgeId], cx: &mut Cx<'_>) -> Result<Findings
     charged(cx, |cx, budget| {
         let only = (!edges.is_empty()).then_some(edges);
         let mut knees = Vec::new();
-        let mut list = trims::run_on(body, cx.scratch, only, None, &mut knees, budget, cx.stop)?;
+        let mut list = trims::run_on(
+            body, cx.scratch, only, None, &mut knees, budget, cx.stop, None,
+        )?;
         let proofs = cx.settings.proofs;
         let shaped = curves::run_on(
-            body, cx.scratch, only, true, proofs, &mut knees, budget, cx.stop,
+            body, cx.scratch, only, None, proofs, &mut knees, budget, cx.stop,
         )?;
         list.extend(shaped.list);
         let mut undecided = shaped.undecided;
@@ -1821,6 +1965,7 @@ pub fn shapes(body: &Brep, edges: &[EdgeId], cx: &mut Cx<'_>) -> Result<Findings
         unchecked.dedup();
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class: classify(body).0,
             spent: Spent {
@@ -1881,7 +2026,7 @@ pub fn radius_failures_read(
             body,
             cx.scratch,
             Some(edges),
-            true,
+            None,
             scx_num::cert::Proofs::Prove,
             &mut knees,
             budget,
@@ -1962,6 +2107,7 @@ pub fn tube_clearance(
         let found = tube::one(body, entity, budget, cx.stop)?;
         Ok(Findings {
             list: found.list,
+            carried: Vec::new(),
             undecided: found.undecided,
             class: classify(body).0,
             spent: Spent {
@@ -1998,6 +2144,7 @@ pub fn vertex_clearance(body: &Brep, cx: &mut Cx<'_>) -> Result<Findings, CheckE
         undecided.sort_by_key(gaps::undecided_key);
         Ok(Findings {
             list,
+            carried: Vec::new(),
             undecided,
             class: classify(body).0,
             spent: Spent {
@@ -2036,7 +2183,7 @@ pub fn check_proved(
 /// edit left as they were is `base`'s, and is taken as `base` passed it. Of the pairs left, a
 /// pair a live proof in `cross` names, and a pair the tube lemma decides from its two
 /// surfaces, are taken as decided without being asked ([`pairs_taken`], research 101). Under
-/// every other scope it is [`check`]. Reads only.
+/// every other scope it asks what [`check`] asks. Reads only.
 ///
 /// In a cx that does not prove, a pair taken as [`CrossWhy::Inherited`] is not taken: it
 /// stands on the operand's own check having passed it, and under Defer and Sample that check
@@ -2049,7 +2196,10 @@ pub fn check_proved(
 /// whose curve, accuracy, ends, fins, end points or accuracies, or faces' surfaces or own
 /// uses differ from `base`'s. Those are everything an edge's gaps read, so every other edge
 /// would get `base`'s answer, and is taken as `base` passed it. The ratio limit
-/// ([`Finding::WideEdge`], [`Finding::WideVertex`]) is still read of every edge and vertex.
+/// ([`Finding::WideEdge`], [`Finding::WideVertex`]) is still read of every edge and vertex; one
+/// `base` had, on what the edit left alone or only trimmed, is in [`Findings::carried`] and not in
+/// [`Findings::list`], and so is a curve's shape (row PF12554, 09 §6). That holds in every scope
+/// that asks them.
 ///
 /// Fold checks ([`Finding::FaceFolds`]) are scoped to [`faces_since`]: a face is asked only where
 /// it is one of these, as its surface and trims are all a fold reads. Every other face is taken as
@@ -2097,11 +2247,14 @@ pub fn check_since(
 /// asked only where [`Brep::edges_since`] lists it, a face's folds only where [`faces_since`]
 /// does, and every other edge and face is taken as `base` passed it. No face pair is asked under
 /// [`Scope::Feature`], as [`check`] asks none; that is what sets it apart from [`check_since`],
-/// which also asks the pairs the edit could have changed. Under every other scope it is [`check`]. Reads only.
+/// which also asks the pairs the edit could have changed. Under every other scope it asks what
+/// [`check`] asks. Reads only.
 ///
 /// The findings are [`check`]'s under `scope`, less the gaps and the folds `base` already had on
 /// edges and faces the edit left as they were (the caller checked `base` at its own feature),
 /// and less the creases of the surfaces `base` has a face on, as [`check_since`] leaves them out.
+/// The records past the ratio limit and the curves' shapes `base` had are told apart, in
+/// [`Findings::carried`].
 /// Nothing is carried between calls: what is reused is found by comparing `body` with `base` record by record
 /// ([`Brep::changed_since`]), so the caller holds only `base`. A `base` of another resolution
 /// scopes nothing, and the result is [`check`]'s.
@@ -2176,7 +2329,18 @@ pub fn check_feature(
         scope == FeatureScope::FullExceptOwedPairs
     );
     match scope {
-        FeatureScope::Full => check(body, cx, Scope::Full),
+        // every question of `check`, what `base` had already told apart (`Findings::carried`)
+        FeatureScope::Full => checked(
+            body,
+            &[],
+            Some(Edit {
+                base,
+                pairs: None,
+                every_fold: true,
+            }),
+            cx,
+            Scope::Full,
+        ),
         FeatureScope::FullExceptOwedPairs => {
             let edit = Edit {
                 base,
@@ -2497,10 +2661,20 @@ fn checked(
                 .settle_with(|_| ());
             unchecked.extend(owed);
             undecided.extend(rest);
-            list.extend(trims::run(body, cx.scratch, &mut knees, budget, cx.stop)?);
+            let mut sections = curves::section::Sections::new(body);
+            list.extend(trims::run(
+                body,
+                &mut sections,
+                &mut undecided,
+                cx.scratch,
+                &mut knees,
+                budget,
+                cx.stop,
+            )?);
             let shaped = curves::run(
                 body,
                 cx.scratch,
+                &mut sections,
                 cx.settings.proofs,
                 &mut knees,
                 budget,
@@ -2532,8 +2706,15 @@ fn checked(
         unchecked.dedup();
         list.sort_by_key(gaps::finding_key);
         undecided.sort_by_key(gaps::undecided_key);
+        let (list, carried) = match edit {
+            Some(e) if scope.own_result() && body.resolution() == e.base.resolution() => {
+                carried::part(body, e.base, list, budget, cx)?
+            }
+            _ => (list, Vec::new()),
+        };
         Ok(Findings {
             list,
+            carried,
             undecided,
             class,
             spent: Spent {

@@ -100,6 +100,9 @@ pub enum BlendKind {
     Round,
     /// An equal-distance chamfer.
     Chamfer,
+    /// A chamfer whose edges are those of a round of the given radius (`#{ size: "radius" }`,
+    /// PF11637).
+    ChamferByRadius,
     /// A circular round sized by the width of its chord (PF7661).
     Chord,
     /// The curvature-continuous round of the area a ball of the given radius takes off (PF7661).
@@ -425,6 +428,10 @@ pub enum Node {
         /// The point the piece kept is at.
         at: [f64; 3],
     },
+    /// Sheets stitched into one along the edges they share ([`crate::sheet::stitched`], PF7243).
+    Stitched(Vec<usize>),
+    /// A sheet made a solid of one thickness ([`crate::sheet::Thick`], PF7243).
+    Thickened(crate::sheet::Thick),
     /// A body hollowed to a wall ([`crate::hollow::Shell`], PF7686).
     Shell(crate::hollow::Shell),
     /// Faces of a body drafted ([`crate::hollow::Draft`], PF7687).
@@ -437,6 +444,12 @@ pub enum Edges {
     /// The edges of the blended body at these points ([`crate::hollow::edges_at`], PF7686).
     At {
         /// A point on each edge.
+        points: Vec<[f64; 3]>,
+    },
+    /// The edges of the outer boundary of the faces at these points
+    /// ([`crate::hollow::outline_at`], PF11176).
+    Outline {
+        /// A point on each face.
         points: Vec<[f64; 3]>,
     },
     /// `between(a, b)`: those between a face side `a` picks and a face side `b` picks
@@ -619,7 +632,7 @@ impl Edges {
             Self::Between(a, b) => vec![a.node(), b.node()],
             Self::Side { ref of, .. } => of.shapes(),
             // chosen on the blended body itself
-            Self::At { .. } => Vec::new(),
+            Self::At { .. } | Self::Outline { .. } => Vec::new(),
             Self::InPlane { of, .. }
             | Self::Meeting { of, .. }
             | Self::Bent { of, .. }
@@ -867,7 +880,8 @@ impl Case {
                 Some(Node::Blend { body, .. }) => todo.push(*body),
                 Some(Node::Turned(t)) => todo.push(t.body),
                 Some(Node::Moved(m)) => todo.push(m.body),
-                Some(Node::Bodies(all)) => todo.extend(all),
+                Some(Node::Bodies(all) | Node::Stitched(all)) => todo.extend(all),
+                Some(Node::Thickened(t)) => todo.push(t.body),
                 Some(Node::Shell(s)) => todo.push(s.body),
                 Some(Node::Draft(d)) => todo.push(d.body),
                 Some(Node::Pushed(p)) => todo.push(p.body),
@@ -945,7 +959,7 @@ impl Case {
     }
 
     /// The node whose inputs the NURBS switch converts and those inputs, once each in order:
-    /// the shown shape and its operands (a Boolean's, a trim's or a split's two, a blend's, a shell's, a draft's or a push's body). `None` for a
+    /// the shown shape and its operands (a Boolean's, a trim's or a split's two, a stitch's all, a blend's, a shell's, a thicken's, a draft's or a push's body). `None` for a
     /// primitive, a placed copy or several bodies shown, or no shape: there is no final operation to run on NURBS inputs.
     #[must_use]
     pub fn final_operation(&self) -> Option<(usize, Vec<usize>)> {
@@ -960,6 +974,8 @@ impl Case {
             Node::Blend { body, .. } => vec![*body],
             Node::Shell(s) => vec![s.body],
             Node::Draft(d) => vec![d.body],
+            Node::Stitched(all) => all.clone(),
+            Node::Thickened(t) => vec![t.body],
             Node::Pushed(p) => vec![p.body],
             Node::Cylinder { .. }
             | Node::Sphere { .. }

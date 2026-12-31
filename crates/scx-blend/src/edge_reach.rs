@@ -8,8 +8,8 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use scx_brep::{Brep, EdgeId, EdgeShape};
-use scx_curve::Curve;
 use scx_curve::circle_gap::distance_range;
+use scx_curve::{Curve, enclosure_units};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::Frame;
@@ -86,7 +86,53 @@ impl PartialEq for Left {
 
 impl Eq for Left {}
 
+/// What one enclosure of `curve` over `[a, b]` reads: the knot spans of a net's that it meets.
+pub(crate) fn spans_met(curve: &Curve, a: f64, b: f64) -> u64 {
+    let Curve::Nurbs(n) = curve else {
+        return 1;
+    };
+    knots_met(n.knots(), a, b) as u64
+}
+
+/// The spans between `knots` that `[a, b]` meets, by a search.
+pub(crate) fn knots_met(knots: &[f64], a: f64, b: f64) -> usize {
+    let past = knots.partition_point(|&k| k <= a);
+    let to = knots.partition_point(|&k| k < b);
+    1 + to.saturating_sub(past)
+}
+
+/// The poles `curve` stores: what a copy of it in another frame reads.
+pub(crate) fn poles(curve: &Curve) -> usize {
+    match curve {
+        Curve::Nurbs(n) => n.points().len(),
+        _ => 0,
+    }
+}
+
+/// `[a, b]` in parts, in order, each an enclosure of `curve` over which reads no more than `most`
+/// knot spans or so (a knot repeated counts each time): one but for a long net's.
+pub(crate) fn parts(curve: &Curve, [a, b]: [f64; 2], most: usize) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    let mut from = a;
+    if let Curve::Nurbs(n) = curve {
+        let inner = n.knots().iter().copied().filter(|&k| a < k && k < b);
+        for k in inner.skip(most.saturating_sub(1)).step_by(most.max(1)) {
+            if k > from {
+                out.push([from, k]);
+                from = k;
+            }
+        }
+    }
+    out.push([from, b]);
+    out
+}
+
 impl Framed {
+    /// The curve, in the frame.
+    pub(crate) const fn curve(&self) -> &Curve {
+        &self.curve
+    }
+
     /// Edge `e` seen in `frame`; `None` for an edge with no curve, or not finite there.
     pub(crate) fn new(body: &Brep, e: EdgeId, frame: &Frame) -> Option<Self> {
         let EdgeShape::Curve { curve, interval } = body.edge(e)?.shape() else {
@@ -103,6 +149,12 @@ impl Framed {
             curve,
             over: [interval.min(), interval.max()],
         })
+    }
+
+    /// The point at the middle of its range.
+    pub(crate) fn middle(&self) -> Point3 {
+        let [a, b] = self.over;
+        self.curve.point(0.5 * (a + b))
     }
 
     /// The span of the piece `[a, b]` along the unit `n`: a line's and a conic's own, another
@@ -122,6 +174,23 @@ impl Framed {
             })
     }
 
+    /// This edge in blocks, in order, an enclosure over one of which reads no more than `most` knot
+    /// spans or so ([`parts`]).
+    pub(crate) fn blocks(&self, most: usize) -> impl Iterator<Item = Self> + '_ {
+        parts(&self.curve, self.over, most)
+            .into_iter()
+            .map(|over| Self {
+                curve: self.curve.clone(),
+                over,
+            })
+    }
+
+    /// What one enclosure of the piece `[a, b]` costs by its content: every span of a net it meets, by
+    /// its degree.
+    pub(crate) fn price(&self, [a, b]: [f64; 2]) -> u64 {
+        spans_met(&self.curve, a, b).saturating_mul(enclosure_units(&self.curve))
+    }
+
     /// The least value of the points of the edge that `read` counts, within `tol`; `None` where
     /// enclosures prove that none counts. Where the pieces across a boundary are smaller than
     /// `tol`, or [`PIECES`] are read, the least of what is left is told: a value too low or a
@@ -135,6 +204,22 @@ impl Framed {
         tol: f64,
         budget: &mut Budget,
         stop: &Stop,
+        read: impl Fn(&Self, [f64; 2], &Piece) -> Found,
+    ) -> Result<Option<f64>, InsertError> {
+        self.least_priced(tol, budget, stop, |_| 1, read)
+    }
+
+    /// [`Framed::least`], each piece paid by `price` before it is read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Framed::least`].
+    pub(crate) fn least_priced(
+        &self,
+        tol: f64,
+        budget: &mut Budget,
+        stop: &Stop,
+        price: impl Fn([f64; 2]) -> u64,
         read: impl Fn(&Self, [f64; 2], &Piece) -> Found,
     ) -> Result<Option<f64>, InsertError> {
         let look = |at: [f64; 2], made: u32| {
@@ -157,7 +242,7 @@ impl Framed {
                 told,
             })
         };
-        budget.charge(1)?;
+        budget.charge(price(self.over))?;
         let mut left: BinaryHeap<Left> = look(self.over, 0).into_iter().collect();
         let mut made = 1;
         while let Some(lowest) = left.pop() {
@@ -165,9 +250,9 @@ impl Framed {
                 return Ok(Some(lowest.least));
             }
             stop.check().map_err(|_| InsertError::Stopped)?;
-            budget.charge(2)?;
             let [a, b] = lowest.at;
             let m = 0.5 * (a + b);
+            budget.charge(price([a, m]).saturating_add(price([m, b])))?;
             left.extend(look([a, m], made));
             left.extend(look([m, b], made + 1));
             made += 2;

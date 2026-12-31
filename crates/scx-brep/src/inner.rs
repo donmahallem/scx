@@ -77,14 +77,41 @@ impl FaceRecord {
     /// line finds such a run (a region the test cannot prove, a sliver the scans miss).
     #[must_use]
     pub fn inner_uv(&self) -> Option<Point2> {
-        DENSITIES.into_iter().find_map(|n| {
-            let mut got = None;
-            scan_each(self, n, &SCANS, |uv| {
-                got = Some(uv);
-                true
-            });
-            got
-        })
+        DENSITIES.into_iter().find_map(|n| self.inner_uv_at(n))
+    }
+
+    /// [`FaceRecord::inner_uv`] at one of the sampling densities.
+    fn inner_uv_at(&self, samples: usize) -> Option<Point2> {
+        let mut got = None;
+        scan_each(self, samples, &SCANS, |uv| {
+            got = Some(uv);
+            true
+        });
+        got
+    }
+
+    /// [`FaceRecord::inner_uv`] for a caller that pays for it or may stop it: `charge` is told
+    /// before each sampling density what it comes to, one unit for each [`SAMPLES`] samples of
+    /// the loops' uses. The answer is the same.
+    ///
+    /// The boundary the points are proved against is not told: a caller with a budget or a stop
+    /// calls [`Face::read_region_within`] before.
+    ///
+    /// # Errors
+    ///
+    /// The one `charge` gives, which ends the look.
+    pub fn inner_uv_by<E>(
+        &self,
+        mut charge: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Option<Point2>, E> {
+        let uses: usize = self.loops.iter().map(|l| l.uses.len()).sum();
+        for n in DENSITIES {
+            charge((uses * (n / SAMPLES)) as u64)?;
+            if let Some(uv) = self.inner_uv_at(n) {
+                return Ok(Some(uv));
+            }
+        }
+        Ok(None)
     }
 
     /// Points inside the record's region, one for each scan line that finds one, along then
@@ -94,16 +121,42 @@ impl FaceRecord {
     pub fn inner_uvs(&self) -> Vec<Point2> {
         DENSITIES
             .into_iter()
-            .map(|n| {
-                let mut uvs = Vec::new();
-                scan_each(self, n, &SCANS_ACROSS, |uv| {
-                    uvs.push(uv);
-                    false
-                });
-                uvs
-            })
+            .map(|n| self.inner_uvs_at(n))
             .find(|uvs| !uvs.is_empty())
             .unwrap_or_default()
+    }
+
+    /// [`FaceRecord::inner_uvs`] at one of the sampling densities.
+    fn inner_uvs_at(&self, samples: usize) -> Vec<Point2> {
+        let mut uvs = Vec::new();
+        scan_each(self, samples, &SCANS_ACROSS, |uv| {
+            uvs.push(uv);
+            false
+        });
+        uvs
+    }
+
+    /// [`FaceRecord::inner_uvs`] for a caller that pays for it or may stop it, as
+    /// [`FaceRecord::inner_uv_by`] is for the first of the points: `charge` is told before each
+    /// sampling density one unit for each [`SAMPLES`] samples of the loops' uses and each scan
+    /// line they are held against. The answer is the same.
+    ///
+    /// # Errors
+    ///
+    /// The one `charge` gives, which ends the look.
+    pub fn inner_uvs_by<E>(
+        &self,
+        mut charge: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Vec<Point2>, E> {
+        let uses: usize = self.loops.iter().map(|l| l.uses.len()).sum();
+        for n in DENSITIES {
+            charge((uses * (n / SAMPLES) * 2 * SCANS_ACROSS.len()) as u64)?;
+            let uvs = self.inner_uvs_at(n);
+            if !uvs.is_empty() {
+                return Ok(uvs);
+            }
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -143,6 +196,19 @@ impl<S: Stage> Face<'_, S> {
     #[must_use]
     pub fn inner_point(self) -> Option<Point3> {
         self.rec.inner_uv().map(|uv| self.rec.surface.point(uv))
+    }
+
+    /// [`Face::inner_point`], paid as [`FaceRecord::inner_uv_by`] is.
+    ///
+    /// # Errors
+    ///
+    /// The one `charge` gives, which ends the look.
+    pub fn inner_point_by<E>(
+        self,
+        charge: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Option<Point3>, E> {
+        let uv = self.rec.inner_uv_by(charge)?;
+        Ok(uv.map(|uv| self.rec.surface.point(uv)))
     }
 }
 

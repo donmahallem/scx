@@ -19,6 +19,7 @@ use scx_surface::{Surface, blend::Section};
 
 mod apex;
 mod arc;
+mod ball_end;
 mod band_end;
 mod bar;
 mod blend_end;
@@ -34,6 +35,7 @@ mod net_ball;
 mod net_end;
 mod notch;
 mod overhung;
+mod overrun;
 mod parted;
 mod parting;
 mod post;
@@ -49,6 +51,7 @@ mod steep;
 mod stops;
 mod taper;
 mod termination;
+mod thin_wall;
 mod unread_round;
 mod web;
 
@@ -546,7 +549,7 @@ fn a_prepared_rim_keeps_each_round_or_refuses_the_sample() {
             &[id],
             &neutral,
             neutral.frame().z(),
-            deg.to_radians(),
+            scx_local::DraftAngle::FromPull(deg.to_radians()),
             cx,
         )
         .unwrap();
@@ -1120,9 +1123,25 @@ fn drafting_the_top_carries_its_four_mitred_rounds() {
     let pull = Vec3::Y.normalized().unwrap();
     let neutral = scx_surface::Plane::new(Frame::new(Point3::ORIGIN, Vec3::Y, Vec3::X).unwrap());
     for angle in [3_f64.to_radians(), -3_f64.to_radians()] {
-        let first = scx_local::draft_faces(&sharp, &[lid], &neutral, pull, angle, cx).unwrap();
+        let first = scx_local::draft_faces(
+            &sharp,
+            &[lid],
+            &neutral,
+            pull,
+            scx_local::DraftAngle::FromPull(angle),
+            cx,
+        )
+        .unwrap();
         let want = round(&first.body, cx);
-        let got = scx_offset::draft_faces(&rounded, &[lid], &neutral, pull, angle, cx).unwrap();
+        let got = scx_offset::draft_faces(
+            &rounded,
+            &[lid],
+            &neutral,
+            pull,
+            scx_local::DraftAngle::FromPull(angle),
+            cx,
+        )
+        .unwrap();
         assert!((valid(&got.body, cx) - valid(&want, cx)).abs() < 1e-7);
         assert!((area(&got.body) - area(&want)).abs() < 1e-7);
         let mut kept = std::collections::BTreeSet::new();
@@ -1155,6 +1174,32 @@ fn drafting_the_top_carries_its_four_mitred_rounds() {
     }
 }
 
+/// On a convex block the turn is the last charge. One unit short, the
+/// caller must keep that charge and the cause, without trying replacement.
+#[test]
+fn the_parallel_ends_stop_the_direct_edit_on_exhaustion() {
+    let d = Document::default();
+    let mut pc = PlainCx::new();
+    let block = scx_make::block(&frame(0., 0., 0.), [mm(10.); 3], &mut pc.cx(&d)).unwrap();
+    let ends = [block.faces.bottom, block.faces.top];
+    let turn = Motion::Rotate {
+        point: Point3::new(5., 5., 5.),
+        axis: Vec3::X.normalized().unwrap(),
+        angle: 60_f64.to_radians(),
+    };
+    let run = |pc: &mut PlainCx| direct::move_faces(&block.body, &ends, turn, &mut pc.cx(&d));
+    let mut counter = PlainCx::new();
+    let done = run(&mut counter).unwrap();
+    assert_eq!(counter.charged(), done.report.work);
+    assert!((valid(&done.body, &mut pc.cx(&d)) - 2000.).abs() < 1e-7);
+    let mut short = PlainCx::with_budget(done.report.work - 1);
+    let err = run(&mut short).unwrap_err();
+    assert_eq!(err.kind(), scx_base::error::ErrorKind::Exhausted);
+    assert!(matches!(err, scx_offset::OffsetError::Local(local)
+        if local == scx_local::LocalError::from(scx_local::MoveUnsupported::CarryExhausted)));
+    assert_eq!(short.charged(), done.report.work);
+}
+
 /// The final crossing check sees only what the lift and split left.
 #[test]
 fn the_turned_end_shares_one_budget_with_its_crossing_check() {
@@ -1175,14 +1220,16 @@ fn the_turned_end_shares_one_budget_with_its_crossing_check() {
     // retain those checks in the caller's budget, too.
     for limit in [1, 2] {
         let mut pc = PlainCx::with_budget(limit);
-        assert!(matches!(
-            run(&mut pc),
-            Err(scx_offset::OffsetError::Local(
-                scx_local::LocalError::Unsupported(scx_local::LocalCause::Move(
-                    scx_local::MoveUnsupported::ClipBudget { .. }
-                ))
-            ))
-        ));
+        let err = run(&mut pc).unwrap_err();
+        assert_eq!(err.kind(), scx_base::error::ErrorKind::Exhausted);
+        let scx_offset::OffsetError::Local(local) = err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(
+            local,
+            scx_local::MoveUnsupported::ClipBudget { face: lid }.into()
+        );
+        assert!(local.spent());
         // Budget::charge records the final check that exhausted the limit.
         assert_eq!(pc.charged(), limit + 1);
     }
@@ -1196,6 +1243,10 @@ fn the_turned_end_shares_one_budget_with_its_crossing_check() {
             .is_err()
     );
     let exact = run(&mut PlainCx::with_budget(used)).unwrap();
+    // Above z = -10 the section is a triangle, bounded by z = 10 + y tan(70°).
+    let slope = scx_num::fmath::tan(70_f64.to_radians());
+    let want = 20. * (10. + 20. / slope) * (20. + 10. * slope) / 2.;
+    assert!((valid(&exact.body, &mut counter.cx(&d)) - want).abs() < 1e-7);
     assert_eq!(
         scx_record::encode(&exact.body).unwrap(),
         scx_record::encode(&done.body).unwrap()
@@ -5569,10 +5620,10 @@ fn a_pocket_wall_opens_through_a_leaning_or_a_round_side() {
     }
 }
 
-/// Every face held as a NURBS net. With promotion off no net may be read as a plane: the direct
-/// move says that it cannot tell, and no body is made.
+/// Every face held as a NURBS net. With promotion off the body made keeps them, and it is the same
+/// body (issue #1252).
 #[test]
-fn a_pocket_wall_of_nets_opens_where_it_may_be_read_as_a_plane() {
+fn a_pocket_wall_of_nets_opens_and_keeps_its_nets_with_promotion_off() {
     let doc = Document::default();
     let mut pc = PlainCx::new();
     let cx = &mut pc.cx(&doc);
@@ -5584,19 +5635,11 @@ fn a_pocket_wall_of_nets_opens_where_it_may_be_read_as_a_plane() {
         let settings = cx.settings.with_geometry_promotion_disabled(true);
         let mut plain = Cx::new(&doc, &settings, cx.scratch, cx.stop, cx.trace);
         for by in [16., 50.] {
-            let refused = direct::move_faces(&b, &[wall], Motion::Offset(mm(-by)), &mut plain)
-                .map(|made| made.body.faces().len());
-            assert!(
-                matches!(
-                    &refused,
-                    Err(scx_offset::OffsetError::Local(
-                        scx_local::LocalError::Refused(scx_local::LocalRefusal::Move(
-                            scx_local::MoveRefusal::PassesAsNet { .. }
-                        ))
-                    ))
-                ),
-                "{by}: {refused:?}"
-            );
+            let made = direct::move_faces(&b, &[wall], Motion::Offset(mm(-by)), &mut plain);
+            let made = made.unwrap().body;
+            assert!((valid(&made, &mut plain) - open).abs() < 1e-7, "{by}");
+            let nets = |f: scx_brep::Face<'_>| matches!(f.surface(), Surface::Nurbs(_));
+            assert!(made.faces().all(nets), "{by}");
         }
     }
 }

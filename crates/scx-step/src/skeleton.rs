@@ -2,15 +2,19 @@
 //! The entity plan of a body: its shells and their faces as entity ids, read from the exchange
 //! without building geometry. SP2 to SP4 fill each face with its surface, loops and edges.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use scx_base::union_find::Sets;
+use scx_num::budget::Stop;
+use scx_num::error::ErrorKind;
 use scx_p21::error::EntityCause;
 use scx_p21::exchange::InIdOrder;
 use scx_p21::product::BodyKind;
 use scx_p21::{Exchange, Instance, P21Error, Param};
 
+use crate::build::few_enough_uses;
 use crate::complete::is_new;
-use crate::{ClosedModels, SolidOrSheet};
+use crate::{ClosedModels, ImportedBody, SolidOrSheet};
 
 /// What a shell is to its body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +30,9 @@ pub enum ShellRole {
     /// (a lump) where every edge its faces use has two uses or more, else a sheet's, decided
     /// where the body is assembled, from those uses (rows PF3605 and PF3606; the pin's
     /// `Assembly::closed` over `Kind::Model`). The assembly makes the shells that do not
-    /// close [`ShellRole::Sheet`] and keeps this role on those that do.
+    /// close [`ShellRole::Sheet`] and keeps this role on those that do. One that faces inward
+    /// in another is that one's hollow, told where the body is finished
+    /// ([`Note::ClosedShellWithin`](crate::Note::ClosedShellWithin)).
     Model,
     /// A shell of a surface model read as the surface it is ([`ClosedModels::Surfaces`], and
     /// any of a `FACE_BASED_SURFACE_MODEL`, whose faces bound nothing), or a shell on its own in
@@ -41,13 +47,20 @@ pub enum ShellRole {
 /// One face of a shell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacePlan {
-    /// The `ADVANCED_FACE` or `FACE_SURFACE` (the face an `ORIENTED_FACE` in the shell
-    /// wraps).
+    /// The `ADVANCED_FACE`, `FACE_SURFACE` or `FACE` of polygons (the face an `ORIENTED_FACE` in
+    /// the shell wraps); what the shell lists itself where that does not read ([`Self::reads`]).
     pub entity: u64,
-    /// Its surface entity.
+    /// Whether the face's own records read. What a shell lists may not be in the file, or be no
+    /// face, or a face without a surface, a sense or a list of bounds. Such a face is planned by
+    /// its number alone, the attributes below being those of no face (0, empty, `false`): the
+    /// build refuses the body at it, or leaves it out of a body kept as surfaces, with what is
+    /// wrong.
+    pub reads: bool,
+    /// Its surface entity. A `FACE` of polygons (`POLY_LOOP`s) has none: it lies on the plane
+    /// they span, and this is the face itself.
     pub surface: u64,
     /// The surface's entity type, as the file names it (the finite pending list of 04 is made
-    /// of these).
+    /// of these); empty where the file has no such entity.
     pub surface_kind: String,
     /// The face's `same_sense`: whether its normal is the surface's.
     pub same_sense: bool,
@@ -56,6 +69,10 @@ pub struct FacePlan {
     /// Whether an `ORIENTED_FACE` listing it reverses it (ISO 10303-42: its normal and
     /// each of its bounds turned).
     pub reversed: bool,
+    /// Its place among the faces its solid or surface model lists, from 0: the shells in their
+    /// order, a face listed again counted again, one that does not read too
+    /// ([`Numbering::File`](crate::Numbering::File)).
+    pub place: usize,
 }
 
 /// One shell of a body.
@@ -75,6 +92,9 @@ pub struct ShellPlan {
     pub reversed: bool,
     /// Its faces, in the file's order.
     pub faces: Vec<FacePlan>,
+    /// Its place among the shells its surface model lists, from 0. Those of a solid are all of its
+    /// one body, and those of a `FACE_BASED_SURFACE_MODEL` one shell: 0.
+    pub place: usize,
 }
 
 pub(crate) type Result<T> = core::result::Result<T, P21Error>;
@@ -109,14 +129,21 @@ pub(crate) fn get(ex: &Exchange, id: u64) -> Result<&Instance> {
     ex.get(id).ok_or_else(|| fail(id, EntityCause::Missing))
 }
 
+/// The most bytes of an entity's name that a refusal holds: more than any name of the standard
+/// has. A name in a file has no limit, and one instance may be at fault for any number of others.
+pub(crate) const NAME_HELD: usize = 128;
+
 pub(crate) fn wrong(e: &Instance, id: u64, expected: &'static str) -> P21Error {
-    fail(
-        id,
-        EntityCause::WrongType {
-            expected,
-            found: e.name().to_owned(),
-        },
-    )
+    let name = e.name();
+    // a long name is cut before it is copied
+    let found = if name.len() > NAME_HELD {
+        let mut cut: String = name.chars().take(NAME_HELD / 4).collect();
+        cut.push_str("...");
+        cut
+    } else {
+        name.to_owned()
+    };
+    fail(id, EntityCause::WrongType { expected, found })
 }
 
 pub(crate) fn param<'a>(
@@ -188,6 +215,23 @@ pub(crate) fn refs_while<E: From<P21Error>>(
     Ok(out)
 }
 
+/// Gives `on` each reference of the list at `index` of the attributes `p` of `#id`, in turn, none
+/// of them kept: what `on` gives ends the walk.
+pub(crate) fn each_ref<E: From<P21Error>>(
+    id: u64,
+    p: &[Param],
+    index: usize,
+    mut on: impl FnMut(u64) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    let expected = "a list of entity references";
+    let bad = || fail(id, EntityCause::BadParam { index, expected });
+    let list = param(id, p, index, expected)?.as_list().ok_or_else(bad)?;
+    for x in list {
+        on(x.as_ref_id().ok_or_else(bad)?)?;
+    }
+    Ok(())
+}
+
 /// Parameter `index` of `#id` as a boolean.
 pub(crate) fn boolean(id: u64, p: &[Param], index: usize) -> Result<bool> {
     param(id, p, index, "a boolean")?.as_bool().ok_or_else(|| {
@@ -201,8 +245,84 @@ pub(crate) fn boolean(id: u64, p: &[Param], index: usize) -> Result<bool> {
     })
 }
 
-/// A face's plan: an `ADVANCED_FACE` or `FACE_SURFACE`, or an `ORIENTED_FACE` of one.
-fn face(ex: &Exchange, id: u64, each: Each<'_>) -> Result<FacePlan> {
+/// What a listed face that does not read costs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Costs {
+    /// Itself: it is planned as one that does not read ([`FacePlan::reads`]).
+    Itself,
+    /// The body, which ends at it: an operand of a solid is used whole or not at all.
+    Body,
+}
+
+/// The faces of one body that were read and do not read, by their own numbers, each with why: any
+/// number of `ORIENTED_FACE`s may wrap one, and a shell may list it any number of times. A list of
+/// bounds with a fault at its end is walked once for all of them.
+#[derive(Default)]
+pub(crate) struct Faults(BTreeMap<u64, P21Error>);
+
+impl Faults {
+    /// [`plain_face`], once for each that does not read.
+    fn face(&mut self, ex: &Exchange, id: u64, each: Each<'_>) -> Result<FacePlan> {
+        if let Some(why) = self.0.get(&id) {
+            return Err(why.clone());
+        }
+        let read = plain_face(ex, id, each);
+        // What `each` gives is not of the face.
+        if let Err(why) = &read
+            && why.kind() == ErrorKind::Refused
+        {
+            self.0.insert(id, why.clone());
+        }
+        read
+    }
+
+    /// Why the face `plan` does not read ([`FacePlan::reads`]); nothing where it does. The plan
+    /// holds no cause, so it is read again for that, `each` asked before.
+    ///
+    /// # Errors
+    ///
+    /// The face's fault, or what `each` gives.
+    pub(crate) fn why(&mut self, ex: &Exchange, plan: &FacePlan, each: Each<'_>) -> Result<()> {
+        if plan.reads {
+            return Ok(());
+        }
+        each()?;
+        let read = face(ex, plan.entity, self, each);
+        read.map(|_| ()).map_err(|x| x.within(plan.entity))
+    }
+}
+
+/// The plan of what a shell lists as `#id`: its [`face`], or one that does not read. That is this
+/// face's fault, and the body's others do not need it (row PF12200), but where it `costs` the body.
+///
+/// # Errors
+///
+/// What `each` gives, which is of the read and not of the face; and the face's, for
+/// [`Costs::Body`].
+fn listed_face(
+    ex: &Exchange,
+    id: u64,
+    (costs, faults): (Costs, &mut Faults),
+    each: Each<'_>,
+) -> Result<FacePlan> {
+    match face(ex, id, faults, each) {
+        Err(e) if costs == Costs::Itself && e.kind() == ErrorKind::Refused => Ok(FacePlan {
+            entity: id,
+            reads: false,
+            surface: 0,
+            surface_kind: String::new(),
+            same_sense: false,
+            bounds: 0,
+            reversed: false,
+            place: 0,
+        }),
+        read => read.map_err(|x| x.within(id)),
+    }
+}
+
+/// A face's plan: an `ADVANCED_FACE`, a `FACE_SURFACE` or a `FACE` of polygons, or an
+/// `ORIENTED_FACE` of one.
+fn face(ex: &Exchange, id: u64, faults: &mut Faults, each: Each<'_>) -> Result<FacePlan> {
     let e = get(ex, id)?;
     if let Some(p) = e.record("ORIENTED_FACE") {
         // (name, bounds (derived, `*`), face_element, orientation). One level only: the
@@ -210,18 +330,52 @@ fn face(ex: &Exchange, id: u64, each: Each<'_>) -> Result<FacePlan> {
         // cycle of them from recursing.
         let inner = reference(id, p, 2)?;
         let orientation = boolean(id, p, 3)?;
-        let mut f = plain_face(ex, inner, each).map_err(|x| x.within(id))?;
+        let mut f = faults.face(ex, inner, each).map_err(|x| x.within(id))?;
         f.reversed ^= !orientation;
         return Ok(f);
     }
-    plain_face(ex, id, each)
+    faults.face(ex, id, each)
 }
 
 /// The attributes of a face with a surface, which the build makes a face of: an `ADVANCED_FACE`
-/// or `FACE_SURFACE`.
-fn face_params(e: &Instance) -> Option<&[Param]> {
+/// or `FACE_SURFACE`. Also those of a [`flat`] `FACE`, which gives its plane by its corners.
+fn face_params<'a>(
+    e: &'a Instance,
+    all: impl Fn(u64) -> Option<&'a Instance>,
+) -> Option<&'a [Param]> {
     e.record("ADVANCED_FACE")
         .or_else(|| e.record("FACE_SURFACE"))
+        .or_else(|| flat(e, all))
+}
+
+/// Whether the build makes a face of `e`: one with a surface, or a [`flat`] one.
+pub(crate) fn is_face(ex: &Exchange, e: &Instance) -> bool {
+    face_params(e, |i| ex.get(i)).is_some()
+}
+
+/// The attributes of a `FACE` of polygons: it names no surface, and none is missing, as a
+/// `POLY_LOOP` lies in a plane (ISO 10303-42), so its corners say which. Decided by its first
+/// bound; the build refuses one with a bound of another kind beside it. `None` for any other
+/// face: one with a surface, or a `FACE` whose edges leave the surface open.
+pub(crate) fn flat<'a>(
+    e: &'a Instance,
+    all: impl Fn(u64) -> Option<&'a Instance>,
+) -> Option<&'a [Param]> {
+    let p = e.record("FACE").filter(|_| !e.is_complex())?;
+    let b = all(p.get(1)?.as_list()?.first()?.as_ref_id()?)?;
+    let bound = b
+        .record("FACE_OUTER_BOUND")
+        .or_else(|| b.record("FACE_BOUND"))?;
+    let l = all(bound.get(1)?.as_ref_id()?)?;
+    matches!(Loop::of(l), Some(Loop::Poly(_))).then_some(p)
+}
+
+/// Whether the face `plan` plans is a [`flat`] `FACE`, which is its own surface
+/// ([`FacePlan::surface`]). A face with a surface that names itself as that surface is none: its
+/// surface does not read.
+pub(crate) fn is_own_plane(ex: &Exchange, plan: &FacePlan) -> bool {
+    plan.surface == plan.entity
+        && (ex.get(plan.entity)).is_some_and(|e| flat(e, |i| ex.get(i)).is_some())
 }
 
 /// The face the build makes of `e`, `#id`, by the id it lists it under ([`FacePlan::entity`]): its
@@ -233,7 +387,7 @@ pub(crate) fn face_entity(all: &InIdOrder<'_>, id: u64, e: &Instance) -> Option<
         Some(p) => p.get(wraps)?.as_ref_id()?,
         None => id,
     };
-    face_params(all.get(id)?).map(|_| id)
+    face_params(all.get(id)?, |i| all.get(i)).map(|_| id)
 }
 
 /// The edge the build makes of `e`, `#id`, by the id it lists it under: an `EDGE_CURVE`'s own, or
@@ -248,11 +402,23 @@ pub(crate) fn edge_entity(all: &InIdOrder<'_>, id: u64, e: &Instance) -> Option<
     all.get(id)?.has("EDGE_CURVE").then_some(id)
 }
 
-/// An `ADVANCED_FACE` or `FACE_SURFACE`.
+/// An `ADVANCED_FACE`, a `FACE_SURFACE` or a `FACE` of polygons.
 fn plain_face(ex: &Exchange, id: u64, each: Each<'_>) -> Result<FacePlan> {
     let e = get(ex, id)?;
-    let p = face_params(e).ok_or_else(|| wrong(e, id, "a face with a surface"))?;
+    let p = face_params(e, |i| ex.get(i)).ok_or_else(|| wrong(e, id, "a face with a surface"))?;
     let bounds = refs_while(id, p, 1, each)?.len();
+    if flat(e, |i| ex.get(i)).is_some() {
+        return Ok(FacePlan {
+            entity: id,
+            reads: true,
+            surface: id,
+            surface_kind: e.name().to_owned(),
+            same_sense: true,
+            bounds,
+            reversed: false,
+            place: 0,
+        });
+    }
     let surface = reference(id, p, 2)?;
     let same_sense = param(id, p, 3, "a boolean")?.as_bool().ok_or_else(|| {
         fail(
@@ -263,14 +429,20 @@ fn plain_face(ex: &Exchange, id: u64, each: Each<'_>) -> Result<FacePlan> {
             },
         )
     })?;
-    let surface_kind = get(ex, surface)?.name().to_owned();
+    // A surface that is not in the file is the fault of this face, which its build names. The
+    // body's other faces do not need it (row PF12146).
+    let surface_kind = ex
+        .get(surface)
+        .map_or_else(String::new, |s| s.name().to_owned());
     Ok(FacePlan {
         entity: id,
+        reads: true,
         surface,
         surface_kind,
         same_sense,
         bounds,
         reversed: false,
+        place: 0,
     })
 }
 
@@ -279,7 +451,13 @@ fn plain_face(ex: &Exchange, id: u64, each: Each<'_>) -> Result<FacePlan> {
 type Each<'a> = &'a mut dyn FnMut() -> Result<()>;
 
 /// A shell's plan: `CLOSED_SHELL`, `OPEN_SHELL`, or an `ORIENTED_*_SHELL` of one.
-fn shell(ex: &Exchange, id: u64, role: ShellRole, each: Each<'_>) -> Result<ShellPlan> {
+fn shell(
+    ex: &Exchange,
+    id: u64,
+    role: ShellRole,
+    costs: Costs,
+    each: Each<'_>,
+) -> Result<ShellPlan> {
     let e = get(ex, id)?;
     if let Some(p) = e
         .record("ORIENTED_CLOSED_SHELL")
@@ -297,11 +475,11 @@ fn shell(ex: &Exchange, id: u64, role: ShellRole, each: Each<'_>) -> Result<Shel
         })?;
         // One level only: an oriented shell of an oriented shell is not a shell, and this
         // keeps a cycle of them from recursing.
-        let mut s = plain(ex, inner, role, each).map_err(|x| x.within(id))?;
+        let mut s = plain(ex, inner, role, costs, each).map_err(|x| x.within(id))?;
         s.reversed ^= !same;
         return Ok(s);
     }
-    plain(ex, id, role, each)
+    plain(ex, id, role, costs, each)
 }
 
 /// The shells that the body `e` lists, each without the `ORIENTED_*_SHELL` that turns it, and the list
@@ -336,12 +514,18 @@ pub(crate) fn bounds_listed(ex: &Exchange, id: u64) -> Option<(u64, usize)> {
         Some(p) => p.get(2)?.as_ref_id()?,
         None => id,
     };
-    let bounds = face_params(ex.get(id)?)?.get(1)?.as_list()?;
+    let bounds = face_params(ex.get(id)?, |i| ex.get(i))?.get(1)?.as_list()?;
     Some((id, bounds.len()))
 }
 
 /// A `CLOSED_SHELL` or `OPEN_SHELL`, or the `CONNECTED_FACE_SET` they are kinds of.
-fn plain(ex: &Exchange, id: u64, role: ShellRole, each: Each<'_>) -> Result<ShellPlan> {
+fn plain(
+    ex: &Exchange,
+    id: u64,
+    role: ShellRole,
+    costs: Costs,
+    each: Each<'_>,
+) -> Result<ShellPlan> {
     let e = get(ex, id)?;
     let (p, closed) = if let Some(p) = e.record("CLOSED_SHELL") {
         (p, true)
@@ -355,11 +539,12 @@ fn plain(ex: &Exchange, id: u64, role: ShellRole, each: Each<'_>) -> Result<Shel
         return Err(wrong(e, id, "a shell"));
     };
     let ids = refs_while(id, p, 1, &mut *each)?;
+    let mut faults = Faults::default();
     let faces = ids
         .into_iter()
         .map(|f| {
             each()?;
-            face(ex, f, each).map_err(|x| x.within(id))
+            listed_face(ex, f, (costs, &mut faults), each).map_err(|x| x.within(id))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(ShellPlan {
@@ -368,6 +553,7 @@ fn plain(ex: &Exchange, id: u64, role: ShellRole, each: Each<'_>) -> Result<Shel
         closed,
         reversed: false,
         faces,
+        place: 0,
     })
 }
 
@@ -382,10 +568,12 @@ pub(crate) fn body(
     kind: BodyKind,
     closed_models: ClosedModels,
 ) -> Result<(SolidOrSheet, Vec<ShellPlan>)> {
-    body_while(ex, id, kind, closed_models, &mut || Ok(()))
+    let whole = &mut || Ok(());
+    body_at(ex, id, (kind, closed_models), Costs::Itself, whole)
 }
 
-/// [`body`], which ends with what `each` gives before a face or in a list where that is an error.
+/// [`body`] of an operand, which ends at a face that does not read, and with what `each` gives
+/// before a face or in a list where that is an error.
 pub(crate) fn body_while(
     ex: &Exchange,
     id: u64,
@@ -393,30 +581,56 @@ pub(crate) fn body_while(
     closed_models: ClosedModels,
     each: Each<'_>,
 ) -> Result<(SolidOrSheet, Vec<ShellPlan>)> {
+    body_at(ex, id, (kind, closed_models), Costs::Body, each)
+}
+
+/// [`body`]'s shells, which end with what `each` gives.
+#[cfg(test)]
+pub(crate) fn body_sparing(
+    ex: &Exchange,
+    id: u64,
+    kind: BodyKind,
+    each: Each<'_>,
+) -> Result<Vec<ShellPlan>> {
+    body_at(ex, id, (kind, ClosedModels::Solids), Costs::Itself, each).map(|read| read.1)
+}
+
+fn body_at(
+    ex: &Exchange,
+    id: u64,
+    (kind, closed_models): (BodyKind, ClosedModels),
+    costs: Costs,
+    each: Each<'_>,
+) -> Result<(SolidOrSheet, Vec<ShellPlan>)> {
     let e = get(ex, id)?;
     let p = e.params();
-    match kind {
+    let (kind, mut shells) = match kind {
         BodyKind::ManifoldSolidBrep | BodyKind::FacetedBrep | BodyKind::BrepWithVoids => {
-            let outer = shell(ex, reference(id, p, 1)?, ShellRole::Outer, each);
+            let outer = shell(ex, reference(id, p, 1)?, ShellRole::Outer, costs, each);
             let mut shells = vec![outer.map_err(|x| x.within(id))?];
             if kind == BodyKind::BrepWithVoids {
                 for v in refs_while(id, p, 2, &mut *each)? {
-                    shells.push(shell(ex, v, ShellRole::Void, each).map_err(|x| x.within(id))?);
+                    shells.push(
+                        shell(ex, v, ShellRole::Void, costs, each).map_err(|x| x.within(id))?,
+                    );
                 }
             }
-            Ok((SolidOrSheet::Solid, shells))
+            (SolidOrSheet::Solid, shells)
         }
         BodyKind::ShellBasedSurfaceModel => {
             let mut shells = refs_while(id, p, 1, &mut *each)?
                 .into_iter()
-                .map(|s| shell(ex, s, ShellRole::Model, each).map_err(|x| x.within(id)))
+                .map(|s| shell(ex, s, ShellRole::Model, costs, each).map_err(|x| x.within(id)))
                 .collect::<Result<Vec<_>>>()?;
             if closed_models == ClosedModels::Surfaces && shells.iter().all(|s| s.closed) {
                 for s in &mut shells {
                     s.role = ShellRole::Surface;
                 }
             }
-            Ok((SolidOrSheet::Sheet, shells))
+            for (place, s) in shells.iter_mut().enumerate() {
+                s.place = place;
+            }
+            (SolidOrSheet::Sheet, shells)
         }
         BodyKind::FaceBasedSurfaceModel => {
             // Its sets may meet along edges, as the faces of one do, so all are one shell, a set
@@ -427,17 +641,29 @@ pub(crate) fn body_while(
                 closed: false,
                 reversed: false,
                 faces: Vec::new(),
+                place: 0,
             };
             for set in refs_while(id, p, 1, &mut *each)? {
-                let set = shell(ex, set, ShellRole::Surface, each).map_err(|x| x.within(id))?;
+                let set =
+                    shell(ex, set, ShellRole::Surface, costs, each).map_err(|x| x.within(id))?;
                 all.faces.extend(set.faces.into_iter().map(|mut f| {
                     f.reversed ^= set.reversed;
                     f
                 }));
             }
-            Ok((SolidOrSheet::Sheet, vec![all]))
+            (SolidOrSheet::Sheet, vec![all])
         }
-        _ => Err(wrong(e, id, "a body this crate reads")),
+        _ => return Err(wrong(e, id, "a body this crate reads")),
+    };
+    number_faces(&mut shells);
+    Ok((kind, shells))
+}
+
+/// Gives each face of `shells`, all that a solid or surface model lists, its place in them.
+fn number_faces(shells: &mut [ShellPlan]) {
+    let faces = shells.iter_mut().flat_map(|s| &mut s.faces);
+    for (place, f) in faces.enumerate() {
+        f.place = place;
     }
 }
 
@@ -446,7 +672,8 @@ pub(crate) fn body_while(
 /// Poppy Humanoid's thighs, row PF3095) each closed shell is a body of its own and the open
 /// shells another: one body of all of them where there is one, else each open shell a body of
 /// its own (the pin's `items`, solidcore-step's topology). A model of open shells only, or of
-/// closed shells only, stays one body. The closed shells come first, in the file's order, then
+/// closed shells only, stays one body: closed shells that touch come apart where they are built
+/// ([`touching`]). The closed shells come first, in the file's order, then
 /// the open ones. Every piece stays a surface model of [`ShellRole::Model`] shells: which of
 /// them bound material is decided from their edges' uses where each is built (row PF3605: a
 /// `CLOSED_SHELL` whose edges do not close is a sheet, as the pin reads it).
@@ -465,6 +692,103 @@ pub(crate) fn pieces(plan: (SolidOrSheet, Vec<ShellPlan>)) -> Vec<(SolidOrSheet,
         open.into_iter().map(|s| (kind, vec![s])).collect()
     };
     closed.chain(sheets).collect()
+}
+
+/// Whether `body` is a surface model of closed shells only that are solids that touch (#3237): there
+/// are two or more, each uses every one of its `EDGE_CURVE`s twice, so it closes without the others,
+/// and the edges that two of them share tie all of them together. The plan has them as one body
+/// still: only a build of all of them can tell a solid from a hollow ([`crate::build_bodies`]).
+///
+/// One body can't hold them as read: which two of an edge's four uses or more bound one solid is
+/// not told by the edge, only by the shells. A shell that shares no edge may be the hollow of one
+/// that does, which only a body of both can tell, so with one of those the model stays one body.
+///
+/// A shell with something in it that does not read need not close, as long as one that reads does:
+/// an edge of it that does read ties it to the others, and it is refused on its own, not with them.
+/// A model with a loop that is no `EDGE_LOOP` stays one body. So does one that lists the same faces
+/// as two shells, which would be one solid twice, and one with so many uses that no body is made
+/// of it ([`few_enough_uses`]), which is asked before the loops are walked. After a `stop` nothing
+/// is built, and the answer is no.
+pub(crate) fn touching(ex: &Exchange, body: &ImportedBody, stop: &Stop) -> bool {
+    let shells = &body.shells;
+    let of_model = |s: &ShellPlan| s.closed && s.role == ShellRole::Model;
+    if body.kind != SolidOrSheet::Sheet || shells.len() < 2 || !shells.iter().all(of_model) {
+        return false;
+    }
+    if !few_enough_uses(ex, shells.iter().flat_map(|s| &s.faces)) {
+        return false;
+    }
+    let mut met: BTreeSet<BTreeSet<u64>> = BTreeSet::new();
+    if !(shells.iter()).all(|s| met.insert(s.faces.iter().map(|f| f.entity).collect())) {
+        return false;
+    }
+    // each edge's first shell, and the shells tied together
+    let mut first: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut tied = Sets::default();
+    let mut groups = shells.len();
+    let mut closes = false;
+    for (k, shell) in shells.iter().enumerate() {
+        let mut uses: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut whole = true;
+        for face in &shell.faces {
+            if stop.is_set() {
+                return false;
+            }
+            let Some(read) = edges_of(ex, face.entity, &mut uses) else {
+                return false;
+            };
+            whole &= read;
+        }
+        if whole && (uses.is_empty() || uses.values().any(|&n| n != 2)) {
+            return false;
+        }
+        closes |= whole;
+        for e in uses.into_keys() {
+            let other = *first.entry(e).or_insert(k);
+            groups -= usize::from(tied.join(other, k));
+        }
+    }
+    closes && groups == 1
+}
+
+/// Counts in `uses` each use of an `EDGE_CURVE` in the loops of the face `#id`, and gives whether
+/// all of them read; `None` where a loop is a `VERTEX_LOOP` or a `POLY_LOOP`.
+fn edges_of(ex: &Exchange, id: u64, uses: &mut BTreeMap<u64, usize>) -> Option<bool> {
+    fn listed(p: &[Param]) -> Option<&[Param]> {
+        p.get(1)?.as_list()
+    }
+    let at = |p: Option<&Param>| ex.get(p?.as_ref_id()?);
+    let face = ex.get(id).and_then(|e| face_params(e, |i| ex.get(i)));
+    let Some(bounds) = face.and_then(listed) else {
+        return Some(false);
+    };
+    let mut whole = true;
+    for bound in bounds {
+        let bound = at(Some(bound));
+        let p = bound.and_then(|b| {
+            b.record("FACE_OUTER_BOUND")
+                .or_else(|| b.record("FACE_BOUND"))
+        });
+        let used = match at(p.and_then(|p| p.get(1))).and_then(Loop::of) {
+            Some(Loop::Edge(p)) => listed(p),
+            Some(Loop::Vertex(_) | Loop::Poly(_)) => return None,
+            None => None,
+        };
+        let Some(used) = used else {
+            whole = false;
+            continue;
+        };
+        for used in used {
+            let used = at(Some(used));
+            let p = used.and_then(|u| u.record("ORIENTED_EDGE").or_else(|| u.record("SEAM_EDGE")));
+            let edge = p.and_then(|p| p.get(3)).and_then(Param::as_ref_id);
+            match edge.filter(|&e| ex.get(e).is_some_and(|e| e.has("EDGE_CURVE"))) {
+                Some(e) => *uses.entry(e).or_default() += 1,
+                None => whole = false,
+            }
+        }
+    }
+    Some(whole)
 }
 
 /// What an item of the file's unlisted topology is read as ([`unlisted`]).
@@ -568,10 +892,9 @@ pub(crate) fn unlisted_body(
             } else {
                 ShellRole::Model
             };
-            Ok((
-                SolidOrSheet::Sheet,
-                vec![shell(ex, id, role, &mut || Ok(()))?],
-            ))
+            let mut shells = vec![shell(ex, id, role, Costs::Itself, &mut || Ok(()))?];
+            number_faces(&mut shells);
+            Ok((SolidOrSheet::Sheet, shells))
         }
         Unlisted::Face => Ok((
             SolidOrSheet::Sheet,
@@ -580,7 +903,8 @@ pub(crate) fn unlisted_body(
                 role: ShellRole::Sheet,
                 closed: false,
                 reversed: false,
-                faces: vec![face(ex, id, &mut || Ok(()))?],
+                faces: vec![face(ex, id, &mut Faults::default(), &mut || Ok(()))?],
+                place: 0,
             }],
         )),
     }

@@ -65,8 +65,9 @@ use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
-use scx_num::interval::{Ivl, round_up};
+use scx_num::interval::{Ivl, norm3_upper, round_up};
 use scx_num::math::EFF_ZERO;
+use scx_num::tol::rounding_of_copies;
 use scx_num::units::{Accuracy, Length, Resolution};
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
@@ -698,6 +699,18 @@ impl Draft {
     /// starts from [`KeptUses::new`]. `None` for a face the draft does not hold.
     #[must_use]
     pub fn kept_uses(&self, face: FaceId, doc: &Document) -> Option<KeptUses> {
+        self.kept_uses_under(face, doc, Proofs::Prove)
+    }
+
+    /// [`Draft::kept_uses`] under the caller's `proofs`, as are the uses resolved into it later:
+    /// a near form's gap is measured as [`KeptUses::under`] says.
+    #[must_use]
+    pub fn kept_uses_under(
+        &self,
+        face: FaceId,
+        doc: &Document,
+        proofs: Proofs,
+    ) -> Option<KeptUses> {
         let res = doc.resolution();
         let view = self.face(face)?;
         let surface = view.surface();
@@ -716,7 +729,7 @@ impl Draft {
                     .then_some((u, edge, curve, *interval))
             })
             .collect();
-        let mut kept = KeptUses::new();
+        let mut kept = KeptUses::under(proofs);
         let mut held = false;
         for (u, _, _, _) in &uses {
             let Ok(item) = self.item(
@@ -724,7 +737,7 @@ impl Draft {
                 (u.edge, u.sense),
                 &[],
                 res,
-                &mut Mode::Exact(&[], Proofs::Prove),
+                &mut Mode::Exact(&[], proofs),
             ) else {
                 held = true;
                 break;
@@ -732,7 +745,7 @@ impl Draft {
             kept.items.insert((u.edge, u.sense == Sense::Forward), item);
         }
         if held {
-            kept = KeptUses::new();
+            kept = KeptUses::under(proofs);
             kept.held = true;
             for (u, edge, curve, interval) in uses {
                 let kind = Kind::Curve {
@@ -1222,7 +1235,12 @@ impl Draft {
         })?;
         let shape = view.shape().ok_or(PcurveWriteError::Pending { edge })?;
         let own = off_surfaces(view.accuracy());
-        let re = reach(own, zone);
+        // An edge the caller proved near the face reaches as far as that (a stitch's join).
+        let stands = match &*mode {
+            Mode::Fit(f) => f.stands.filter(|(e, _)| *e == edge).map(|(_, by)| by.mm()),
+            _ => None,
+        };
+        let re = stands.unwrap_or(0.0).max(reach(own, zone));
         let start = match sense {
             Sense::Forward => view.start(),
             Sense::Reversed => view.end(),
@@ -1458,7 +1476,12 @@ impl Draft {
                             } else {
                                 let rec =
                                     stated(view.accuracy(), curve).map(|r| r.acc.length().mm());
-                                let target = Target { zone, re, rec };
+                                let target = Target {
+                                    zone,
+                                    re,
+                                    rec,
+                                    stands: stands.is_some(),
+                                };
                                 // The exact form to certify, picked from the cause up
                                 // front. A curve off the surface: its projection's exact
                                 // form (PF46). So too a curve the exact writer read on the
@@ -1924,6 +1947,7 @@ fn place_items(
         centre,
         projected,
         proofs,
+        stand: Stand::Written,
     })
 }
 
@@ -1936,6 +1960,11 @@ fn place_items(
 /// across the seam taken for the period: a use moves by whole lengths to meet the use before,
 /// a pole turns by one, and the loop is moved back onto the domain. The pin's closed surfaces
 /// are periodic (PR #19561's `is_closed`), so this is the placement it makes.
+///
+/// A revolution of a section turned as one wall whose two ends are one point, with a joint there
+/// (an ellipse drawn as one curve from tip to tip), closes across its `v` with no period too: the
+/// rim at the joint is one circle, the start of one part of the wall and the end of the other
+/// (row PF12005).
 ///
 /// A blend's face is its exact net ([`scx_surface::Procedural::exact_net`], in the
 /// surface's own `uv`; no other procedural definition is), so where that net closes with no
@@ -1957,11 +1986,13 @@ impl Seams {
         let net = match surface {
             Surface::Nurbs(net) => &**net,
             // Only a surface whose points are its net's ([`scx_surface::Procedural::exact_net`],
-            // a blend's): any other definition's net is a fit within its bound, so the net's
-            // closure says nothing of where the surface's two ends meet.
-            Surface::Procedural(p) => match p.exact_net() {
-                Some(net) => net,
-                None => return none,
+            // a blend's), or a revolution, whose net turns the generator's own ends: any other
+            // definition's net is a fit within its bound, so the net's closure says nothing of
+            // where the surface's two ends meet.
+            Surface::Procedural(p) => match (p.exact_net(), p.definition()) {
+                (Some(net), _) => net,
+                (None, Definition::Revolution(_)) => p.net(),
+                (None, _) => return none,
             },
             _ => return none,
         };
@@ -2257,7 +2288,13 @@ fn common_ends(
         // on purpose (a tolerant vertex of a tangential cut, millimetres wide), not the two
         // roundings of one point, and stays as it is; within the zone a moved exact pcurve
         // stays within what the check allows it ([`reach`] of no bound).
-        let past = |m: &Option<(UseGeom, [Point2; 2], f64)>| m.as_ref().is_some_and(|m| m.2 > zone);
+        // A pcurve stands on its edge to the rounding of the numbers there alone, and the check
+        // measures both together, so that much of the zone is not the move's (PF11783: a pole and a
+        // corner merged `1e-5` apart, the moved end proved `4e-17` past the zone).
+        let o = surface.point(to);
+        let size = o.x.abs().max(o.y.abs()).max(o.z.abs());
+        let room = zone - rounding_of_copies(size).mm();
+        let past = |m: &Option<(UseGeom, [Point2; 2], f64)>| m.as_ref().is_some_and(|m| m.2 > room);
         if past(&a2) || past(&b2) {
             continue;
         }
@@ -3794,7 +3831,8 @@ fn circle_to_pole(
 
 /// The spline `curve` of the ball `ball` over `interval`, moved on the ball so that each end within
 /// `zone` of a pole and held to it ([`held_to_pole`]) is at the pole, and an end that is not stays;
-/// `None` where neither end is moved.
+/// `None` where neither end is moved. With the most a point of it over `interval` is moved by at one
+/// parameter, where that is bounded ([`most_moved`]).
 ///
 /// Each place `p` moves by `w x (p - o)`, `o` the ball's centre: a turn of the ball to first order,
 /// so the curve stays on the ball, and by no more than its ends do. `w` runs evenly over the
@@ -3817,7 +3855,7 @@ fn spline_to_poles(
     held: [Option<(Point3, f64)>; 2],
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<Option<NurbsCurve<3>>, FitCause> {
+) -> Result<Option<(NurbsCurve<3>, Option<f64>)>, FitCause> {
     stop.check().map_err(|_| FitCause::Stopped)?;
     budget.charge(2).map_err(FitCause::Exhausted)?;
     let Some(ends) = turns_to_poles(curve, ball, interval, zone, held) else {
@@ -3825,12 +3863,63 @@ fn spline_to_poles(
     };
     let work = POLE_WALKS.saturating_mul(curve.points().len() as u64);
     budget.charge(work).map_err(FitCause::Exhausted)?;
-    turned_to_poles(curve, ball, interval, &ends, stop)
+    let Some(turned) = turned_to_poles(curve, ball, interval, &ends, stop)? else {
+        return Ok(None);
+    };
+    let moved = most_moved(curve, &turned, interval, stop)?;
+    Ok(Some((turned, moved)))
 }
 
-/// The walks [`turned_to_poles`] takes over a spline's control points: their shares, and the points,
-/// the weights and the knots of each of the two curves it makes.
-const POLE_WALKS: u64 = 7;
+/// The most a point of `from` over `interval` stands from `to`'s at the same parameter, rounded up:
+/// on the same knots and positive weights both are the same mean of their control points, so it is
+/// no more than the most a control point that acts there is moved by. `None` where the weights are
+/// not the same or a move is not bounded.
+///
+/// A rational curve's control point is its stored numerator over its weight, not the point it was
+/// made from: the two differ by the rounding of the product, which far from the origin is as large
+/// as the move itself.
+///
+/// # Errors
+///
+/// [`FitCause::Stopped`].
+fn most_moved(
+    from: &NurbsCurve<3>,
+    to: &NurbsCurve<3>,
+    interval: Extent1d,
+    stop: &Stop,
+) -> Result<Option<f64>, FitCause> {
+    let (knots, reach) = (from.knots(), from.degree() + 1);
+    let stored = |c: &NurbsCurve<3>, i: usize| {
+        let h = *c.weighted_points().unwrap_or_else(|| c.points()).get(i)?;
+        let w = c.weights().map_or(Some(1.0), |w| w.get(i).copied())?;
+        Some((h, w))
+    };
+    let mut most = 0.0_f64;
+    for i in 0..from.points().len() {
+        if i % POLE_POLL == 0 {
+            stop.check().map_err(|_| FitCause::Stopped)?;
+        }
+        let acts = |(a, b): (&f64, &f64)| *a <= interval.max() && *b >= interval.min();
+        if !knots.get(i).zip(knots.get(i + reach)).is_none_or(acts) {
+            continue;
+        }
+        let Some(((p, w), (q, v))) = stored(from, i).zip(stored(to, i)) else {
+            return Ok(None);
+        };
+        if w.to_bits() != v.to_bits() {
+            return Ok(None);
+        }
+        let ([px, py, pz], [qx, qy, qz]) = (p, q);
+        let by = [(px, qx), (py, qy), (pz, qz)]
+            .map(|(a, b)| Ivl::difference(a, b).div_ulp(Ivl::from(w)).mag());
+        most = most.max(norm3_upper(by));
+    }
+    Ok(most.is_finite().then_some(most))
+}
+
+/// The walks [`spline_to_poles`] takes over a spline's control points: their shares, the points,
+/// the weights and the knots of each of the two curves it makes, and how far they moved.
+const POLE_WALKS: u64 = 8;
 
 /// The control points [`turned_to_poles`] walks between two looks at the stop flag.
 const POLE_POLL: usize = 1024;
@@ -5179,9 +5268,93 @@ pub struct ExactLoop {
     projected: Vec<bool>,
     /// The gap the writer proved of each use's pcurve (in the record's order), if any.
     proofs: Vec<Option<Length>>,
+    stand: Stand,
+}
+
+/// How an [`ExactLoop`] came to be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stand {
+    /// Its uses were written now.
+    Written,
+    /// It was taken as it was ([`ExactLoop::kept`]).
+    Kept,
+    /// So it was, and it lies beside the outer loop with this centre already ([`ExactLoop::beside`]).
+    /// Beside one with another centre it may have to move again.
+    Beside(Point2),
 }
 
 impl ExactLoop {
+    /// `record`, a loop of a face on `surface`, as it is: what a hole that nothing changed gives
+    /// [`placed`] in place of its uses written afresh. `None` where the loop winds round the surface,
+    /// each use's end beside the start of the next but one of them a whole period away, or has a
+    /// collapsed use at a point.
+    #[must_use]
+    pub fn kept(surface: &Surface, record: LoopRecord) -> Option<Self> {
+        let domain = surface.domain();
+        let periods = [domain.u.period(), domain.v.period()];
+        let ends = (record.uses.iter())
+            .map(|u| match &u.geom {
+                UseGeom::Pcurve { curve, interval } => Some(use_ends(curve, *interval, u.sense)),
+                UseGeom::Point(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut sum = Vec2::ZERO;
+        for ([start, end], [next, _]) in ends.iter().zip(ends.iter().cycle().skip(1)) {
+            if whole(*next - *end, periods) != [0.0, 0.0] {
+                return None;
+            }
+            sum += Vec2::new(start.x, start.y);
+        }
+        let n = ends.len();
+        (n > 0).then(|| Self {
+            centre: Point2::new(sum.x / n as f64, sum.y / n as f64),
+            projected: vec![false; n],
+            proofs: vec![None; n],
+            record,
+            stand: Stand::Kept,
+        })
+    }
+
+    /// This loop beside `first`, the outer loop of its piece on `surface`: one taken as it was
+    /// ([`ExactLoop::kept`]) is moved by whole periods as [`placed`] moves a loop, and what each of its
+    /// uses records grows by all the move does to the use's points. One that lies beside `first`
+    /// already stays there; one put beside another loop before is moved on from there. A loop written
+    /// now is left for [`placed`].
+    ///
+    /// # Errors
+    ///
+    /// The loop, as it was, where the move of a use has no certified bound: the surface's partials
+    /// have no enclosure there, or its step at the cut of a period has no bound. Such a loop has to
+    /// be written again.
+    pub fn beside(mut self, surface: &Surface, first: &Self) -> Result<Self, Self> {
+        if self.stand == Stand::Written || self.move_beside(surface, first).is_ok() {
+            Ok(self)
+        } else {
+            Err(self)
+        }
+    }
+
+    /// [`ExactLoop::beside`] of a loop taken as it was; the edge of the first use whose move is
+    /// declined, the loop then as it was.
+    fn move_beside(&mut self, surface: &Surface, first: &Self) -> Result<(), EdgeId> {
+        if self.stand == Stand::Beside(first.centre) {
+            return Ok(());
+        }
+        let domain = surface.domain();
+        let periods = [domain.u.period(), domain.v.period()];
+        let m = whole(first.centre - self.centre, periods);
+        if m != [0.0, 0.0] {
+            let mut uses = self.record.uses.clone();
+            for u in &mut uses {
+                move_use_by(surface, u, m, true).ok_or(u.edge)?;
+            }
+            self.record.uses = uses;
+            self.centre += turned_by(m, periods);
+        }
+        self.stand = Stand::Beside(first.centre);
+        Ok(())
+    }
+
     /// The loop as written alone: a face's only loop.
     #[must_use]
     pub const fn record(&self) -> &LoopRecord {
@@ -5197,16 +5370,19 @@ impl ExactLoop {
 
 /// The loop records of a face on `surface` whose loops, each written alone, are `loops`
 /// (the first the outer one): each loop after the first moved by whole periods so its
-/// centre is nearest the first's, as [`Draft::exact_loops`] places them.
+/// centre is nearest the first's, as [`Draft::exact_loops`] places them. A loop taken as it was
+/// ([`ExactLoop::kept`]) may be moved at every cut and is never written again, so it goes by
+/// [`ExactLoop::beside`], here where its caller has not asked that first.
 ///
 /// # Errors
 ///
+/// [`PcurveWriteError::NeedsFit`] for a loop taken as it was that cannot be moved so;
 /// [`PcurveWriteError::NeedsFit`] for a use whose pcurve cannot be moved by a period.
 pub fn placed(
     surface: &Surface,
     mut loops: Vec<ExactLoop>,
 ) -> Result<Vec<LoopRecord>, PcurveWriteError> {
-    nearest_first(&mut loops, &surface.domain())?;
+    nearest_first(&mut loops, surface)?;
     Ok(loops.into_iter().map(ExactLoop::into_record).collect())
 }
 
@@ -5267,31 +5443,37 @@ fn polyline_area(lp: &LoopRecord) -> f64 {
 }
 
 /// Moves each loop after the first by whole periods so its centre is nearest the first's.
-fn nearest_first(loops: &mut [ExactLoop], domain: &UvDomain) -> Result<(), PcurveWriteError> {
+fn nearest_first(loops: &mut [ExactLoop], surface: &Surface) -> Result<(), PcurveWriteError> {
+    let domain = surface.domain();
     let periods = [domain.u.period(), domain.v.period()];
-    let Some(c0) = loops.first().map(|l| l.centre) else {
+    let Some((first, rest)) = loops.split_first_mut() else {
         return Ok(());
     };
-    for ExactLoop {
-        record: LoopRecord { uses },
-        centre: c,
-        ..
-    } in loops.iter_mut().skip(1)
-    {
-        let m = whole(c0 - *c, periods);
+    for l in rest {
+        if l.stand != Stand::Written {
+            l.move_beside(surface, first)
+                .map_err(|edge| PcurveWriteError::NeedsFit { edge })?;
+            continue;
+        }
+        let m = whole(first.centre - l.centre, periods);
         if m == [0.0, 0.0] {
             continue;
         }
-        for u in uses.iter_mut() {
+        for u in &mut l.record.uses {
             u.geom =
                 moved(&u.geom, m, periods).ok_or(PcurveWriteError::NeedsFit { edge: u.edge })?;
         }
-        *c += Vec2::new(
-            m[0] * periods[0].unwrap_or(0.0),
-            m[1] * periods[1].unwrap_or(0.0),
-        );
+        l.centre += turned_by(m, periods);
     }
     Ok(())
+}
+
+/// `m` whole `periods` along u and v.
+fn turned_by(m: [f64; 2], periods: [Option<f64>; 2]) -> Vec2 {
+    Vec2::new(
+        m[0] * periods[0].unwrap_or(0.0),
+        m[1] * periods[1].unwrap_or(0.0),
+    )
 }
 
 /// `m` turns along u and v, none in a direction with no period.
@@ -5330,10 +5512,15 @@ pub fn moved_by_periods(surface: &Surface, geom: &UseGeom, m: [f64; 2]) -> Optio
 /// Moves `u`, a use on `surface`, by `m` whole periods along u and v ([`moved_by_periods`]), and
 /// grows the bound it records by how far the pcurve as stored stands from the old one a whole
 /// number of periods on ([`Shift`]), times the surface's partials enclosed over the strip between
-/// the two. What a proof says of the use still holds after it, or it is no longer said:
+/// the two, and by what the surface steps there at the cut of a period, which no partial counts: a
+/// point next to the cut rounds onto it. What a proof says of the use still holds after it, or it is
+/// no longer said:
 ///
 /// - A use that records none stays so where the shift is the period's to the rounding of the
-///   place the pcurve lies at, and records the certified gap otherwise.
+///   place the pcurve lies at and the surface does not step there, and records the certified gap
+///   otherwise.
+/// - One that records none is declined where neither bound is there: a net's step at the cut may
+///   have none.
 /// - Where the partials have no enclosure (an offset's, a blend's that is not its net), a shift
 ///   that is the period's to that rounding leaves a certified record [`Basis::Unproven`], its
 ///   bound as it was; any other is declined.
@@ -5341,15 +5528,25 @@ pub fn moved_by_periods(surface: &Surface, geom: &UseGeom, m: [f64; 2]) -> Optio
 /// `None`, with `u` as it was, for a move declined, and for a pcurve whose kind has no exact move
 /// by a period.
 pub fn move_use(surface: &Surface, u: &mut EdgeUse, m: [f64; 2]) -> Option<()> {
+    move_use_by(surface, u, m, false)
+}
+
+/// [`move_use`]; where `proved`, only by a move that has a certified bound: a use of a surface whose
+/// partials have no enclosure is declined, whatever it records and however little it moves.
+fn move_use_by(surface: &Surface, u: &mut EdgeUse, m: [f64; 2], proved: bool) -> Option<()> {
     let domain = surface.domain();
     let periods = [domain.u.period(), domain.v.period()];
     let to = moved(&u.geom, m, periods)?;
     let shift = Shift::of(&u.geom, &to, m, periods)?;
     let bound = match (u.bound.as_deref(), shift.rounds()) {
-        (None, true) => None,
+        (None, true)
+            if shift.step(surface) == Some(0.0) && (!proved || shift.lifted(surface).is_some()) =>
+        {
+            None
+        }
         (had, rounds) => match (shift.lifted(surface), had) {
             (Some(by), _) => Some(widened(had, by)?),
-            (None, Some(had)) if rounds => Some(Arc::new(unproven(*had))),
+            (None, Some(had)) if rounds && !proved => Some(Arc::new(unproven(*had))),
             (None, _) => return None,
         },
     };
@@ -5536,18 +5733,58 @@ impl Shift {
     /// A certified bound (mm) on how far the point of `surface` at the new pcurve stands from the one
     /// at the old, at any one parameter, both as read: over the strip between the new image and
     /// the old one's exact move, or the same strip where the old one lies. `None` where the images
-    /// have no enclosure, or the partials none on either.
+    /// have no enclosure, or the partials or the step at a cut none on either.
     fn lifted(&self, surface: &Surface) -> Option<f64> {
+        let by = self.0.map(|a| a.by());
+        let cut = cut_net(surface);
+        let over = |strip| match &cut {
+            None => speeds(surface, strip, by),
+            Some(net) => {
+                let (along, step) = (speeds(net, strip, by)?, net.step_over(strip)?);
+                Some(Ivl::from(along).add_ulp(Ivl::from(step)).hi)
+            }
+        };
+        let [was, now] = self.strips()?;
+        over(now).or_else(|| over(was))
+    }
+
+    /// How far the surface may step at a cut between the two points at one parameter
+    /// ([`Surface::step_over`]): both are read in the strip about the new image, whole periods
+    /// apart. `None` where that has no bound.
+    fn step(&self, surface: &Surface) -> Option<f64> {
+        let Some(net) = cut_net(surface) else {
+            return Some(0.0);
+        };
+        let [_, now] = self.strips()?;
+        net.step_over(now)
+    }
+
+    /// The boxes of the old image and of the new, each out by how far the new one is from the old one's
+    /// exact move and by what both are read to.
+    fn strips(&self) -> Option<[Extent2d; 2]> {
         let [u, v] = self.0;
-        let by = [u.by(), v.by()];
-        let over = |x: Ivl, y: Ivl| {
-            let wide = |x: Ivl, by: f64| x.add_ulp(Ivl::new(-by, by));
-            let (x, y) = (wide(x, by[0]), wide(y, by[1]));
-            speeds(surface, Extent2d::from_bounds(x.lo, y.lo, x.hi, y.hi)?, by)
+        let wide = |x: Ivl, a: Along| x.add_ulp(Ivl::new(-a.by(), a.by()));
+        let of = |x: Ivl, y: Ivl| {
+            let (x, y) = (wide(x, u), wide(y, v));
+            Extent2d::from_bounds(x.lo, y.lo, x.hi, y.hi)
         };
         let ([u0, u1], [v0, v1]) = u.images.zip(v.images)?;
-        over(u1, v1).or_else(|| over(u0, v0))
+        Some([of(u0, v0)?, of(u1, v1)?])
     }
+}
+
+/// The net `surface` is, a blend's its own, where that may step at the cut of a period: its two ends
+/// are not the same to the bit. `None` for any other. A revolution or an extrusion has a period only
+/// where a circle's or an ellipse's turn has; of an offset, a sweep or a drafted wall nothing is told,
+/// and no move on them is certified, as their partials have no enclosure.
+fn cut_net(surface: &Surface) -> Option<Surface> {
+    let net = match surface {
+        Surface::Nurbs(n) => n,
+        Surface::Procedural(p) => p.exact_shared_net()?,
+        _ => return None,
+    };
+    let steps = net.steps_at_cut(ParamAxis::U) || net.steps_at_cut(ParamAxis::V);
+    steps.then(|| Surface::Nurbs(Arc::clone(net)))
 }
 
 /// A box of `c` over `over`: read whole, or in [`IMAGE_PIECES`] where that has no enclosure, as a
@@ -5620,10 +5857,7 @@ fn on_arcs(arcs: Arcs, (off, from): (f64, f64), apart: f64) -> (f64, f64) {
 
 /// `geom` moved by `m` whole `periods` along u and v.
 fn moved(geom: &UseGeom, m: [f64; 2], periods: [Option<f64>; 2]) -> Option<UseGeom> {
-    let d = Vec2::new(
-        m[0] * periods[0].unwrap_or(0.0),
-        m[1] * periods[1].unwrap_or(0.0),
-    );
+    let d = turned_by(m, periods);
     Some(match geom {
         UseGeom::Point(p) => UseGeom::Point(*p + d),
         UseGeom::Pcurve { curve, interval } => UseGeom::Pcurve {
@@ -5685,6 +5919,9 @@ struct Fitter<'a> {
     from: Option<PcurveStart>,
     /// The face's own tolerance, where its caller states one ([`Draft::fitted_loops_in_face`]).
     face: Option<Length>,
+    /// An edge its caller proved to stand within a distance of the surface, past its own record
+    /// ([`Draft::write_pcurves_fitting_within`]).
+    stands: Option<(EdgeId, Length)>,
     /// As [`Mode::Exact`]'s, for the uses with an exact form.
     near: &'a [OnSurface],
     /// The first fit made of each edge on this surface, which its other uses take.
@@ -5701,6 +5938,16 @@ struct Fit {
     proof: Option<Length>,
 }
 
+/// What the fitting writer's caller knows of a face's uses: the pcurves given, the places uses
+/// run at, the face's own tolerance, and an edge proved to stand within a distance of the
+/// surface ([`Fitter`]).
+type Known<'a> = (
+    &'a [Given],
+    &'a [Start],
+    Option<Length>,
+    Option<(EdgeId, Length)>,
+);
+
 /// A projection's pcurve writer ([`pcurve_of_projection`], [`flat_projection`]).
 type Project = fn(&Curve, &Surface, Extent1d, Resolution, Length) -> Result<Curve2, PcurveError>;
 
@@ -5711,6 +5958,8 @@ struct Target {
     zone: f64,
     re: f64,
     rec: Option<f64>,
+    /// Whether `re` is what the caller proved ([`Fitter::stands`]), not what the edge records.
+    stands: bool,
 }
 
 impl Fitter<'_> {
@@ -5789,15 +6038,21 @@ impl Fitter<'_> {
 
     /// The pcurve of a ball's circle or spline that ends beside a pole, up to a zone off it: the fit
     /// of the ball's curve beside it that ends at the pole itself ([`circle_to_pole`],
-    /// [`spline_to_poles`]), its gap certified within D10's sum. The curve followed to the letter
+    /// [`spline_to_poles`]), its gap stated within D10's sum. The curve followed to the letter
     /// goes round the pole there in no length at all, and a pcurve so fitted turns sharply next to
     /// its end (the check's `TrimShape` `Sharp`, rows PF7666 and PF10296). `None` for any other
-    /// curve, and where the gap is not so certified; the caller fits the curve.
+    /// curve, and where the gap is not so stated; the caller fits the curve.
+    ///
+    /// A spline's gap is the fit's own bound with the most the spline was moved by
+    /// ([`spline_to_poles`]), so it is proved where the fit is and deferred where that is
+    /// ([`Proofs::Sample`]). A circle's is searched for, and a spline's whose move is not bounded.
     ///
     /// # Errors
     ///
     /// [`FitCause::Exhausted`] and [`FitCause::Stopped`], which are no answer about the curve.
-    // perf: a curve on a ball that ends within a zone of a pole: one gap search past the fit's.
+    // perf: a curve on a ball that ends within a zone of a pole: for a circle, and for a spline
+    // whose move is not bounded or whose summed bound is past D10's sum, one gap search past the
+    // fit's.
     fn ended_at_pole(
         &mut self,
         edge: EdgeId,
@@ -5812,11 +6067,12 @@ impl Fitter<'_> {
         let beside = match (curve, surface) {
             (Curve::Nurbs(c), Surface::Sphere(ball)) => {
                 spline_to_poles(c, ball, interval, t.zone, held, self.budget, self.stop)?
-                    .map(|c| Curve::Nurbs(Arc::new(c)))
+                    .map(|(c, moved)| (Curve::Nurbs(Arc::new(c)), moved))
             }
-            _ => circle_to_pole(curve, surface, interval, t.zone, held).map(Curve::Circle),
+            _ => circle_to_pole(curve, surface, interval, t.zone, held)
+                .map(|c| (Curve::Circle(c), None)),
         };
-        let Some(beside) = beside else {
+        let Some((beside, moved)) = beside else {
             return Ok(None);
         };
         let aim = PcurveAim::within(t.zone / 4.0).with_proofs(self.proofs);
@@ -5828,6 +6084,18 @@ impl Fitter<'_> {
             // A fit that missed its aim because its search was ended says so by the budget and flag.
             Err(_) => return self.ended().map(|()| None),
         };
+        let sum = t.re + t.zone;
+        let bound = moved.map(|by| (fit.bound + by).next_up());
+        if let Some(bound) = bound.filter(|b| *b <= sum) {
+            let pc = fit.curve();
+            // As [`Self::certified`] refuses it.
+            if ends_at_pole(surface, curve, interval, sum)
+                && dog_legs(surface, &pc, interval, (sum, t.zone))
+            {
+                return Ok(None);
+            }
+            return Ok(self.stated(edge, pc, bound, fit.deferred));
+        }
         let found = self.certified(edge, curve, surface, interval, fit.curve(), t);
         if found.is_none() {
             self.ended()?;
@@ -5877,23 +6145,35 @@ impl Fitter<'_> {
         if bound.is_nan() || bound > sum {
             return None;
         }
+        self.stated(edge, pc, bound, false)
+    }
+
+    /// `pc` recorded as `edge`'s pcurve at the gap `bound`, within D10's sum: proved, or, where it
+    /// is `deferred`, read from samples and owed ([`Owed::PcurveEdgeGap`]).
+    fn stated(&mut self, edge: EdgeId, pc: Curve2, bound: f64, deferred: bool) -> Option<Fit> {
         let acc = Accuracy::new(Length::from_mm(bound))?;
         // The curve is off the surface (`pcurve_of` refused it), so the use says by how much,
         // inside the zone too (01 §2.1).
-        let basis = Basis::Certified(crate::use_proof::certificate(Length::from_mm(bound)));
+        let basis = if deferred {
+            Basis::Deferred {
+                owed: Owed::PcurveEdgeGap,
+            }
+        } else {
+            Basis::Certified(crate::use_proof::certificate(Length::from_mm(bound)))
+        };
         let recorded = Some(Arc::new(Recorded { acc, basis }));
         self.out.push(FittedUse {
             edge,
             bound,
             proved: true,
-            deferred: false,
+            deferred,
             fits: 0,
             raise: None,
         });
         let fit = Fit {
             pc,
             recorded,
-            proof: Some(Length::from_mm(bound)),
+            proof: (!deferred).then(|| Length::from_mm(bound)),
         };
         self.done.entry(edge).or_insert_with(|| fit.clone());
         Some(fit)
@@ -5905,6 +6185,9 @@ impl Fitter<'_> {
     /// asked against `sum` itself. The bracket's upper end where it is within `sum`;
     /// [`FitCause::OffSurface`] with the bracket reached where the curve is off past `sum`,
     /// [`FitCause::AtAim`] where the search leaves that undecided, `sum` in its bracket.
+    /// Where the caller proved the reach ([`Fitter::stands`]) `sum` may be many times the
+    /// distance, and a bracket within it is no measure of it: the distance is then searched to
+    /// a share of the zone, since the fit's aim and the bound recorded follow from it.
     // perf: a second gap search, from the start rather than carried on from the fit's
     // (`curve_surface_gap_then`): it runs only where the fit refused the curve off its
     // surface with a bracket straddling `sum`, a refusal before (PF2028).
@@ -5914,14 +6197,22 @@ impl Fitter<'_> {
         surface: &Surface,
         interval: Extent1d,
         bracket: Bracket,
-        sum: f64,
+        t: Target,
     ) -> Result<f64, FitCause> {
+        let sum = t.re + t.zone;
         match bracket.exceeds(sum) {
-            Some(false) => return Ok(bracket.upper()),
+            Some(false) if !t.stands => return Ok(bracket.upper()),
             Some(true) => return Err(FitCause::OffSurface { bracket }),
-            None => {}
+            _ => {}
         }
-        let aim = Aim::near(sum);
+        let aim = if t.stands {
+            Aim::Bound {
+                allowance: sum,
+                width: t.zone * PROJECTED_GAP_WIDTH,
+            }
+        } else {
+            Aim::near(sum)
+        };
         match curve_surface_gap(curve, &interval, surface, aim, self.budget, self.stop) {
             Ok(b)
             | Err(GapError::Undecided {
@@ -5984,7 +6275,7 @@ impl Fitter<'_> {
                 {
                     first = false;
                     g = self
-                        .off_by(curve, surface, interval, bracket, t.re + t.zone)
+                        .off_by(curve, surface, interval, bracket, t)
                         .map_err(fail)?;
                 }
                 Err(PcurveFitError::CrossesPole { at }) => {
@@ -6369,7 +6660,7 @@ impl Draft {
         let (alone, fitted) = self.fitted_loops_near(
             surface,
             loops,
-            (given, &[], Some(face)),
+            (given, &[], Some(face), None),
             &[],
             *doc,
             proofs,
@@ -6400,7 +6691,7 @@ impl Draft {
         let (alone, fitted) = self.fitted_loops_near(
             surface,
             loops,
-            (given, &[], None),
+            (given, &[], None, None),
             near,
             *doc,
             proofs,
@@ -6502,7 +6793,7 @@ impl Draft {
         self.fitted_loops_near(
             surface,
             loops,
-            (given, &[], None),
+            (given, &[], None, None),
             &[],
             *doc,
             proofs,
@@ -6517,7 +6808,7 @@ impl Draft {
         &self,
         surface: &Surface,
         loops: &[Vec<(EdgeId, Sense)>],
-        (given, starts, face): (&[Given], &[Start], Option<Length>),
+        (given, starts, face, stands): Known<'_>,
         near: &[OnSurface],
         doc: Document,
         proofs: Proofs,
@@ -6540,6 +6831,7 @@ impl Draft {
                 .collect(),
             from: None,
             face,
+            stands,
             near,
             done: BTreeMap::new(),
             out: Vec::new(),
@@ -6590,6 +6882,29 @@ impl Draft {
         self.write_pcurves_fitting_from(face, (given, &[]), doc, proofs, budget, stop)
     }
 
+    /// [`Draft::write_pcurves_fitting`], where the caller proved the curve of `edge` to stand
+    /// within a distance of the face's surface: that edge is fitted, and its gap certified, as
+    /// one whose record reaches that far, so a curve farther off than its own record allows gets
+    /// a pcurve that says by how much. Every other edge is held to its own record. No edge's
+    /// accuracy is changed: whether a gap past the edge's reach is a raise is the caller's to say,
+    /// as for [`Draft::write_pcurves_projecting`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Draft::write_pcurves_fitting`].
+    pub fn write_pcurves_fitting_within(
+        &mut self,
+        face: FaceId,
+        (edge, within): (EdgeId, Length),
+        doc: &Document,
+        proofs: Proofs,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Vec<FittedUse>, PcurveWriteError> {
+        let known = (&[][..], &[][..], None, Some((edge, within)));
+        self.write_pcurves_fitting_known(face, known, *doc, proofs, budget, stop)
+    }
+
     /// [`Draft::write_pcurves_fitting_given`], where some uses are known to run on the face's
     /// surface at `starts`: a net continued past the face may pass an edge twice, and the
     /// surface's nearest point is then either place. Each such use is followed from its own
@@ -6608,6 +6923,20 @@ impl Draft {
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<Vec<FittedUse>, PcurveWriteError> {
+        let known = (given, starts, None, None);
+        self.write_pcurves_fitting_known(face, known, *doc, proofs, budget, stop)
+    }
+
+    /// The fitting writer over a whole face, with what its caller knows of the uses.
+    fn write_pcurves_fitting_known(
+        &mut self,
+        face: FaceId,
+        known: Known<'_>,
+        doc: Document,
+        proofs: Proofs,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Vec<FittedUse>, PcurveWriteError> {
         let view = self.face(face).ok_or_else(|| Absent {
             entity: face.into(),
         })?;
@@ -6618,16 +6947,8 @@ impl Draft {
             .iter()
             .map(|l| l.uses.iter().map(|u| (u.edge, u.sense)).collect())
             .collect();
-        let (alone, fitted) = self.fitted_loops_near(
-            &surface,
-            &loops,
-            (given, starts, None),
-            &[],
-            *doc,
-            proofs,
-            budget,
-            stop,
-        )?;
+        let (alone, fitted) =
+            self.fitted_loops_near(&surface, &loops, known, &[], doc, proofs, budget, stop)?;
         let written = placed(&surface, alone)?;
         self.edit_face(face, |rec| {
             for (l, w) in rec.loops.iter_mut().zip(written) {
@@ -7379,7 +7700,7 @@ mod pole_spline_tests {
     use scx_nurbs::{Approach, KnotVector, NurbsCurve};
     use scx_surface::{Sphere, Surface};
 
-    use super::{FitCause, Fitter, Mode, PcurveWriteError, Target, spline_to_poles};
+    use super::{FitCause, Fitter, Mode, PcurveWriteError, Target, most_moved, spline_to_poles};
     use crate::{Draft, EdgeGeom, EdgeShape, VertexRecord};
 
     const ZONE: f64 = 1e-5;
@@ -7410,9 +7731,14 @@ mod pole_spline_tests {
 
     /// The arc from [`FROM`] to a radian on, exactly, as a rational spline.
     fn arc() -> NurbsCurve<3> {
+        arc_from(FROM)
+    }
+
+    /// The arc from the angle `from` to a radian on, as [`arc`].
+    fn arc_from(from: f64) -> NurbsCurve<3> {
         let half = 0.5_f64;
         let w = fmath::cos(half);
-        let points = vec![at(FROM), at(FROM + half).map(|x| x / w), at(FROM + 1.0)];
+        let points = vec![at(from), at(from + half).map(|x| x / w), at(from + 1.0)];
         let knots = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
         NurbsCurve::new(knots, points, Some(vec![1.0, w, 1.0])).unwrap()
     }
@@ -7428,7 +7754,8 @@ mod pole_spline_tests {
             spline_to_poles(&curve, &ball, over, ZONE, [None; 2], budget, stop)
         };
         let mut all = Budget::unlimited();
-        let moved = run(two(0), &mut all, &Stop::new()).unwrap().unwrap();
+        let (moved, by) = run(two(0), &mut all, &Stop::new()).unwrap().unwrap();
+        let by = by.unwrap();
         let first = Point3::from(moved.point(0.0, Approach::Above).unwrap());
         assert!(
             first.distance(Point3::new(0.0, 0.0, 10.0)) < 1e-12,
@@ -7436,7 +7763,15 @@ mod pole_spline_tests {
         );
         let last = Point3::from(moved.point(1e-4, Approach::Below).unwrap());
         assert!(last.distance(Point3::from(curve.point(1e-4, Approach::Below).unwrap())) < 1e-12);
-        assert_eq!(all.used(), 2 + 7 * (n as u64 + 1));
+        assert_eq!(all.used(), 2 + 8 * (n as u64 + 1));
+        for i in 0..=100 {
+            let t = 1e-4 * f64::from(i) / 100.0;
+            let [p, q] = [&moved, &curve].map(|c| c.point(t, Approach::Below).unwrap());
+            let off = Point3::from(p).distance(Point3::from(q));
+            assert!(off <= by + 1e-14, "{t}: {off:e} past {by:e}");
+        }
+        // The end is half a zone from the pole, and no point is moved by more.
+        assert!((by - 10.0 * FROM).abs() < 1e-9 * ZONE + 1e-14, "{by:e}");
 
         for grant in [0, 1, 2, 100, all.used() - 1] {
             let got = run(two(0), &mut Budget::new(grant), &Stop::new());
@@ -7461,6 +7796,7 @@ mod pole_spline_tests {
             starts: BTreeMap::new(),
             from: None,
             face: None,
+            stands: None,
             near: &[],
             done: BTreeMap::new(),
             out: Vec::new(),
@@ -7477,6 +7813,7 @@ mod pole_spline_tests {
             zone: ZONE,
             re: 0.5 * ZONE,
             rec: None,
+            stands: false,
         };
         let c = (&curve, &surface, Extent1d::new(0.0, 1.0).unwrap());
         let res = Resolution::new(Length::from_mm(ZONE)).unwrap();
@@ -7504,6 +7841,139 @@ mod pole_spline_tests {
             run(&mut Budget::unlimited(), &stop),
             Err(FitCause::Stopped)
         ));
+    }
+
+    /// The gap stated is at least the image's distance from the spline and no more than the fit's aim
+    /// past what the end was moved by; with sampled proofs it is owed, not proved.
+    #[test]
+    fn a_form_ended_at_a_pole_states_its_gap() {
+        let (curve, surface) = (Curve::Nurbs(Arc::new(arc())), Surface::Sphere(ball()));
+        let edge = crate::EdgeId::from_raw(0);
+        let t = Target {
+            zone: ZONE,
+            re: ZONE,
+            rec: None,
+            stands: false,
+        };
+        let over = Extent1d::new(0.0, 1.0).unwrap();
+        let res = Resolution::new(Length::from_mm(ZONE)).unwrap();
+        for proofs in [Proofs::Prove, Proofs::Sample] {
+            let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+            let mut fitter = Fitter {
+                proofs,
+                ..fitter(&mut budget, &stop)
+            };
+            let fit = fitter
+                .ended_at_pole(edge, (&curve, &surface, over), res, t, [None; 2])
+                .unwrap()
+                .unwrap();
+            let used = fitter.out.first().unwrap();
+            assert_eq!(used.deferred, proofs == Proofs::Sample);
+            assert_eq!(fit.proof.is_some(), proofs == Proofs::Prove);
+            let bound = used.bound;
+            let least = 10.0 * FROM;
+            assert!((least..=least + 0.25 * ZONE + 1e-12).contains(&bound));
+            for i in 0..=2000 {
+                let s = f64::from(i) / 2000.0;
+                let uv = fit.pc.point(s);
+                let off = surface.point(uv).distance(curve.point(s));
+                assert!(
+                    off <= bound + 1e-13,
+                    "{proofs:?} {s}: {off:e} past {bound:e}"
+                );
+            }
+        }
+    }
+
+    /// The ball of 10 about `(x, 0, 0)`, and a straight piece on it from one double beside its pole
+    /// to `y` from it, both weights `w`.
+    fn beside_pole_at(x: f64, y: f64, w: f64) -> (Sphere, NurbsCurve<3>) {
+        let at = Frame::new(Point3::new(x, 0.0, 0.0), Vec3::Z, Vec3::X).unwrap();
+        let ball = Sphere::new(at, Length::from_mm(10.0), Sense::Forward).unwrap();
+        let knots = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let points = vec![[x.next_up(), 0.0, 10.0], [x, y, 10.0]];
+        let curve = NurbsCurve::new(knots, points, Some(vec![w; 2])).unwrap();
+        (ball, curve)
+    }
+
+    /// The most a stored control point of `a`, its numerator over its weight, is off `b`'s along an
+    /// axis. The numerators are within a factor of two or equal, so their difference is exact.
+    fn stored_move(a: &NurbsCurve<3>, b: &NurbsCurve<3>) -> f64 {
+        let [p, q] = [a, b].map(|c| c.weighted_points().unwrap());
+        let of = p.iter().zip(q).zip(a.weights().unwrap());
+        of.flat_map(|((p, q), w)| [0, 1, 2].map(|k| (p[k] - q[k]).abs() / w))
+            .fold(0.0, f64::max)
+    }
+
+    /// A weighted spline's points are its stored numerators over the weights. The move stated for it
+    /// covers how far those are apart, which the points it was made from do not show.
+    #[test]
+    fn a_weighted_spline_moved_to_a_pole_states_the_move_of_what_it_stores() {
+        let over = Extent1d::new(0.0, 1.0).unwrap();
+        for x in [1.0, 1e6, 1e8, 1e9] {
+            for w in [1.0, 3.0] {
+                let (ball, curve) = beside_pole_at(x, 1e-3, w);
+                let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+                let got = spline_to_poles(&curve, &ball, over, ZONE, [None; 2], &mut budget, &stop);
+                let (moved, by) = got.unwrap().unwrap();
+                let (by, off) = (by.unwrap(), stored_move(&curve, &moved));
+                assert!(off > 0.0 && by >= off, "{x} {w}: {by:e} under {off:e}");
+                assert!(by <= 1.001 * off, "{x} {w}: {by:e} for {off:e}");
+                let made = (curve.points()[0][0] - moved.points()[0][0]).abs();
+                assert_eq!(made < off, w > 1.0, "{x} {w}: {made:e}, {off:e}");
+            }
+        }
+    }
+
+    /// Curves of other weights have no such bound, whatever their points.
+    #[test]
+    fn a_move_between_other_weights_is_not_bounded() {
+        let over = Extent1d::new(0.0, 1.0).unwrap();
+        let [a, b] = [1.0, 3.0].map(|w| beside_pole_at(1.0, 1e-3, w).1);
+        assert_eq!(most_moved(&a, &b, over, &Stop::new()).unwrap(), None);
+        assert_eq!(most_moved(&b, &b, over, &Stop::new()).unwrap(), Some(0.0));
+    }
+
+    /// Where the fit's bound and the move are together past D10's sum the gap is searched for: what is
+    /// then stated is proved, with sampled proofs too, and within the sum. The ends stand from three
+    /// quarters of a zone to a whole one off the pole, no reach beside it.
+    #[test]
+    fn a_form_past_the_sum_by_its_parts_has_its_gap_searched_for() {
+        let surface = Surface::Sphere(ball());
+        let over = Extent1d::new(0.0, 1.0).unwrap();
+        let res = Resolution::new(Length::from_mm(ZONE)).unwrap();
+        let t = Target {
+            zone: ZONE,
+            re: 0.0,
+            rec: None,
+            stands: false,
+        };
+        let edge = crate::EdgeId::from_raw(0);
+        let (mut owed, mut searched) = (0, 0);
+        for i in 0..50 {
+            let from = (0.75 + 0.005 * f64::from(i)) * ZONE / 10.0;
+            let curve = Curve::Nurbs(Arc::new(arc_from(from)));
+            let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+            let mut fitter = Fitter {
+                proofs: Proofs::Sample,
+                ..fitter(&mut budget, &stop)
+            };
+            let fit = fitter.ended_at_pole(edge, (&curve, &surface, over), res, t, [None; 2]);
+            let Some(fit) = fit.unwrap() else { continue };
+            let used = fitter.out.first().unwrap();
+            assert!(
+                (10.0 * from - 1e-12..=ZONE).contains(&used.bound),
+                "{i}: {:e}",
+                used.bound
+            );
+            assert_eq!(used.deferred, fit.proof.is_none());
+            *if used.deferred {
+                &mut owed
+            } else {
+                &mut searched
+            } += 1;
+        }
+        assert!(owed > 0 && searched > 0, "{owed} owed, {searched} searched");
     }
 
     /// Each use of a spline in a loop of two thousand is written without a look at the others: a

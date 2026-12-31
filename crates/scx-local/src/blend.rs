@@ -635,6 +635,15 @@ pub fn smooth_between(
     let mut sides = nurbs::Sides::default();
     let mut smooth = Ok(false);
     for e in face.uses().map(scx_brep::Use::edge) {
+        // a step for each edge looked at, not for those shared alone
+        if cx.stop.check().is_err() {
+            smooth = Err(LocalError::Stopped);
+            break;
+        }
+        if budget.charge(1).is_err() {
+            smooth = Err(LocalError::SeamProofExhausted(e.id()));
+            break;
+        }
         if a != b && e.fins().any(|x| x.face == b) {
             smooth = nurbs::tangent(body, e.id(), &mut sides, &mut budget, cx.stop);
             if !matches!(smooth, Ok(false)) {
@@ -1383,7 +1392,7 @@ pub fn stored_supports(body: &Brep, f: FaceId) -> Option<BTreeSet<FaceId>> {
 
 /// Whether an edge on a face of `surface` runs along its spine: a line on a cylinder or a
 /// cone (a ruling), a circle coaxial with a torus (a parallel).
-fn is_rail(surface: &Surface, curve: &Curve, zone: f64) -> bool {
+pub(crate) fn is_rail(surface: &Surface, curve: &Curve, zone: f64) -> bool {
     match (surface, curve) {
         (Surface::Cylinder(_) | Surface::Cone(_), Curve::Line(_)) => true,
         (Surface::Torus(t), Curve::Circle(c)) => {

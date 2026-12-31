@@ -70,6 +70,7 @@ use crate::pmi::{
 };
 use crate::report::ImportWarning;
 use crate::tessellated;
+pub(crate) use kinds::PLY_RULES;
 use kinds::{ABOUT, GROUPS, HELPERS, KNOWN, POINTERS};
 
 /// The most groups an import names; past it, [`ImportWarning::UnusedInAll`] gives the totals.
@@ -77,7 +78,7 @@ pub const MAX_UNUSED: usize = 100;
 
 /// The curves of [`KNOWN`] (ISO 10303-42 `curve` and its subtypes) and the edges they are the
 /// shape of, which a shape representation may list by themselves.
-pub(crate) const CURVES: [&str; 38] = [
+pub(crate) const CURVES: [&str; 40] = [
     "BEZIER_CURVE",
     "BOUNDARY_CURVE",
     "BOUNDED_CURVE",
@@ -98,6 +99,7 @@ pub(crate) const CURVES: [&str; 38] = [
     "HYPERBOLA",
     "INTERSECTION_CURVE",
     "LINE",
+    "LOCALLY_REFINED_SPLINE_CURVE",
     "OFFSET_CURVE_2D",
     "OFFSET_CURVE_3D",
     "OPEN_PATH",
@@ -110,6 +112,7 @@ pub(crate) const CURVES: [&str; 38] = [
     "POLYLINE",
     "QUASI_UNIFORM_CURVE",
     "RATIONAL_B_SPLINE_CURVE",
+    "RATIONAL_LOCALLY_REFINED_SPLINE_CURVE",
     "SEAM_CURVE",
     "SEAM_EDGE",
     "SUBEDGE",

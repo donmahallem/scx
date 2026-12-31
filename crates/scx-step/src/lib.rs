@@ -53,18 +53,28 @@
 //!   torus within the body's allowance is built as that quadric, and the proved deviation is
 //!   recorded ([`Recognition`], [`Note::Recognized`]); one that is not stays pending.
 //!
-//! - **Local spline surfaces** on faces (AP242 editions 2–4) are read for open,
-//!   continuous patches of degree one in both axes or two in both axes.
-//!   For quadratics, exact knot insertion retains double interior knots.
-//!   The build expands explicit `LR_B_SPLINE` or `HIERARCHICAL_B_SPLINE`
-//!   terms on the same parameters,
-//!   with positive weights and exact unity of the scaled basis. It reports
-//!   [loss of the local basis](Note::LocalRefinementLost) before recognition.
-//!   The grid is limited to 4096 nodes and 65,536 node-term pairs per face.
-//!   Conversion requires a simple instance used directly by a face. Complex
-//!   instances still count in the unused surface report and the AP242
-//!   edition 1 warning. [Refusals](BuildError::LocalSpline) name the form
-//!   and face. Locally refined curves and volumes remain unread.
+//! - **Local splines**, surfaces and curves (AP242 editions 2–4), are read for every degree of an
+//!   ordinary spline, which may be another one in u than in v: under a face or an edge, as a free curve
+//!   and round a swept area, by themselves or trimmed, offset, copied or swept.
+//!   The build expands the terms by exact knot insertion on the same parameters, with positive
+//!   weights and exact unity of the scaled basis. All five kinds that the schema names (locally
+//!   refined, hierarchical, and the three of T-splines) have the same terms and are read by this
+//!   rule; what else a kind promises is not checked. The domain may be inside the knots. One that is
+//!   marked closed is read as it is written: the schema has no functions that run over the seam. It
+//!   reports loss of the local basis ([surfaces](Note::LocalRefinementLost),
+//!   [curves](Note::CurveRefinementLost)) before recognition, with a bound on what rounding the
+//!   points and weights moves the patch or curve itself, or a copy of it, but not what is offset
+//!   from it.
+//!   The grid is limited to 4096 nodes, with 65,536 node-term pairs for a surface and 1,048,576 for a
+//!   curve. What long numbers and high degrees cost beyond that is limited too, so that a valid
+//!   spline within the grid's limit can still be refused for its size
+//!   ([`LocalSplineFault::Size`]): one of 850 functions of degree 31 that each skip every other
+//!   knot is. An instance may be simple or complex; in a complex one every component is checked. A
+//!   free surface counts in the unused surface report.
+//!   Refusals ([surfaces](BuildError::LocalSpline), [curves](BuildError::LocalCurve)) name the form
+//!   and what is on it. Functions of more than one degree along an axis are refused. Curves in the
+//!   parameters of a surface or in a drawing's plane, those a disc is swept along, and volumes remain
+//!   unread.
 //!
 //! - **The finishing step** ([`assemble`]) is the build's second half with nothing of the file
 //!   in it: shared topology over made geometry, gaps, pcurves, orientation. The build feeds it
@@ -123,6 +133,7 @@ pub mod ids;
 mod import;
 pub mod material;
 pub mod nets;
+mod places;
 pub mod pmi;
 pub mod presentation;
 mod products;
@@ -140,15 +151,23 @@ pub mod validation;
 pub mod views;
 pub mod write;
 
-pub use build::{MAX_BOUNDS, build, build_as_surfaces, build_body, build_closing_gaps, import};
+pub use build::{
+    MAX_BOUNDS, build, build_as_surfaces, build_bodies, build_body, build_closing_gaps, import,
+    import_with_executor,
+};
 pub use construction::{ConstructionItem, ConstructionKind, MAX_CONSTRUCTION};
 pub use curves::{
     CurvePiece, CurveSet, CurveSetKind, FreeCurve, FreePoint, ImportedCurves, PlacedCurves,
 };
 pub use error::StepError;
 pub use import::{
-    Apart, AreaFault, AsSurfaces, Blocked, BuildError, Built, Curveless, DirectrixFault, GeomCause,
-    Import, LocalSplineFault, Note, Recognition, SourceSolid, TreeFault, Unbuilt, Waits,
+    Apart, AreaFault, AsSurfaces, Blocked, BuildError, Built, BuiltBodies, Curveless,
+    DirectrixFault, GeomCause, HollowDoubt, Import, LocalSplineFault, Note, Recognition,
+    SourceSolid, TreeFault, Unbuilt, Waits,
+};
+pub use places::{
+    Became, BodyPlacement, BodySource, FaceOrigin, FoundFace, Made, Numbering, Occurrence,
+    SavedFace, SourceFace,
 };
 pub use products::{
     BodiesCut, DanglingItem, Instance, LackingShape, LackingUses, LeftOutUse, MAX_PLACED,
@@ -159,9 +178,11 @@ pub use repair::{EdgeReference, EdgeRepair, RepairStage, edge_deviation};
 pub use report::{
     AssumedUnits, GapKind, ImportReport, ImportWarning, MappedFault, Raise, SkipReason, Skipped,
 };
+pub use scx_algo::executor::Executor;
 pub use shapes::PartShape;
 pub use skeleton::{FacePlan, ShellPlan, ShellRole};
 pub use solids::{MAX_TREE_DEPTH, MAX_TREE_NODES, MAX_TREE_WORK};
 pub use tessellated::{ImportedMesh, ListedMesh, PlacedMesh};
+pub use turned::{Through, Written};
 pub use units::{MissingUnits, Resolved, Uncertainty};
 pub use unused::MAX_UNUSED;

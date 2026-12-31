@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, FaceId};
 use scx_local::{DeleteRefusal, LocalError, LocalRefusal, NoClosure, delete_faces};
-use scx_make::loft::{Loft, Section as LoftSection, loft};
+use scx_make::loft::{Loft, LoftRules, Section as LoftSection, loft};
 use scx_num::budget::Stop;
 use scx_num::cert::Proofs;
 use scx_num::fmath;
@@ -28,7 +28,17 @@ use crate::sc_b11::{
 /// The faces of `b` drafted by `deg` about z = 0, pulled up.
 fn drafted(b: &Brep, faces: &[FaceId], deg: f64) -> Result<Brep, OffsetError> {
     let neutral = Plane::new(at([0.0; 3]));
-    with_cx(|cx| draft_faces(b, faces, &neutral, UnitVec3::Z, deg.to_radians(), cx).map(|d| d.body))
+    with_cx(|cx| {
+        draft_faces(
+            b,
+            faces,
+            &neutral,
+            UnitVec3::Z,
+            scx_local::DraftAngle::FromFace(deg.to_radians()),
+            cx,
+        )
+        .map(|d| d.body)
+    })
 }
 
 /// A drum r 35, 50 high, with holes r 5 from z = 30 at `holes` (degrees) round r 32, each
@@ -244,7 +254,7 @@ fn pocketed(second: f64, lips: bool) -> Brep {
         with_cx(|cx| {
             loft(
                 &[at_height(from, by[0]), at_height(to, by[1])],
-                &Loft::new(),
+                &Loft::new(LoftRules::as_saved()),
                 cx,
             )
             .unwrap()

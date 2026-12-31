@@ -58,12 +58,13 @@
 //!   junction circles). Each edge is read at its ends and seven parameters between, and all
 //!   nine readings must pass; a crossing between two readings is not seen, so the case must
 //!   keep its edges separated by the plane;
-//! - `edges_at([[x, y, z], ...])`: the edges of the blended body at the points, and
+//! - `edges_at([[x, y, z], ...])`: the edges of the blended body at the points,
+//!   `outline_at([[x, y, z], ...])`: those of the outer boundary of the faces at the points, and
 //!   `shell(body, [[x, y, z], ...], wall)`, `body` hollowed with the faces at the points open,
 //!   and `draft(body, [[x, y, z], ...], frame, deg)`, the faces at the points drafted about the
 //!   frame's `x, y` plane ([`crate::hollow`], PF7686);
 //! - `loft(frame_a, profile_a, frame_b, profile_b[, #{ leave: [a0, a1], strength: [s0, s1],
-//!   limit_swell: true, hold: "points" }])`,
+//!   limit_swell: true, hold: "points", through: [[frame, profile], ...], rules: "saved" }])`,
 //!   the solid loft between two profiles leaving each end at an angle (degrees, `()` for none),
 //!   and `loft_seams(shape)`, the edges a loft of `shape`'s made at its first section's corners
 //!   ([`crate::loft`], PF6126);
@@ -87,7 +88,9 @@
 //!   round ends where the curved face its edge ends on stops at the wall: scx's option, `tangent`
 //!   when not given; the pin always follows); a chamfer's may give
 //!   `one_plane: true` (both edges of a flat chamfered wider than it: one plane in the flat's place,
-//!   scx's option, where both kernels leave a ridge when not given); a round's options may also
+//!   scx's option, where both kernels leave a ridge when not given) and `size: "distance" |
+//!   "radius"` (what its size is: how far back it reaches, or the radius of the round whose edges
+//!   it has, scx's option, PF11637; `distance` when not given); a round's options may also
 //!   give it a radius law, `#{ law: [[t, r], ..], smooth: bool, start: [x, y, z], along: bool,
 //!   each: bool | [#{ radius, law, start }, ..] }`, `radius` then its
 //!   radius at the start, `along` one law round edges that meet at sharp corners, `each` the
@@ -241,18 +244,23 @@ fn bezier_loop(control: &Array, cuts: &Array) -> Fallible<BezierLoop> {
 }
 
 /// A loft's ends and swell from its options map (`#{ leave: [a0, a1], strength: [s0, s1],
-/// limit_swell: true, hold: "points" }`, any key left out for its default: no angle, strength 1,
-/// `false`, `"all"`; `()` for
+/// limit_swell: true, hold: "points", through: [[frame, profile]], rules: "saved" }`, any key left out for its default: no angle, strength 1,
+/// `false`, `"all"`, no section between, `"new"`; `()` for
 /// an end's angle 0), any other key refused.
 fn loft_of(
     at: [Place; 2],
     profiles: [crate::taper::Profile; 2],
     how: &Map,
 ) -> Fallible<crate::loft::Loft> {
-    if let Some(k) = how
-        .keys()
-        .find(|k| !["leave", "strength", "limit_swell", "hold"].contains(&k.as_str()))
-    {
+    let known = [
+        "leave",
+        "strength",
+        "limit_swell",
+        "hold",
+        "through",
+        "rules",
+    ];
+    if let Some(k) = how.keys().find(|k| !known.contains(&k.as_str())) {
         return fail(format!("loft: unknown option {k}"));
     }
     let pair = |key: &str, default: f64| -> Fallible<[f64; 2]> {
@@ -287,9 +295,36 @@ fn loft_of(
         Some(Ok(hold)) if hold == "points" => true,
         Some(_) => return fail("loft hold: not \"all\" or \"points\"".to_string()),
     };
+    let saved = match how.get("rules").map(|d| d.clone().into_string()) {
+        None => false,
+        Some(Ok(rules)) if rules == "new" => false,
+        Some(Ok(rules)) if rules == "saved" => true,
+        Some(_) => return fail("loft rules: not \"new\" or \"saved\"".to_string()),
+    };
+    let through = match how.get("through") {
+        None => Vec::new(),
+        Some(d) => {
+            let bad =
+                || -> Box<EvalAltResult> { "loft through: not [[frame, profile], ...]".into() };
+            let all = d.read_lock::<Array>().ok_or_else(bad)?;
+            all.iter()
+                .map(|s| {
+                    let s = s.read_lock::<Array>().ok_or_else(bad)?;
+                    let [f, p] = s.as_slice() else {
+                        return Err(bad());
+                    };
+                    let f = f.clone().try_cast::<Place>().ok_or_else(bad)?;
+                    let p = p.clone().try_cast::<crate::taper::Profile>();
+                    Ok((f, p.ok_or_else(bad)?))
+                })
+                .collect::<Fallible<Vec<_>>>()?
+        }
+    };
     Ok(crate::loft::Loft {
         at,
         profiles,
+        through,
+        saved,
         leave: pair("leave", 0.0)?,
         strength: pair("strength", 1.0)?,
         limited,
@@ -737,6 +772,7 @@ struct Options {
     wall_foot: Option<Foot>,
     extension: Option<Extension>,
     one_plane: bool,
+    by_radius: bool,
     law: Option<Law>,
     setback: Option<f64>,
     turns_set_back: bool,
@@ -773,7 +809,7 @@ fn own_law(name: &str, own: &Dynamic, size: f64, law: &Law) -> Fallible<Law> {
 fn options_of(name: &str, kind: BlendKind, m: &Map, size: f64) -> Fallible<Options> {
     let (mut overflow, mut wall_foot, mut extension, mut setback) = (None, None, None, None);
     let mut turns_set_back = false;
-    let mut one_plane = false;
+    let (mut one_plane, mut by_radius) = (false, false);
     let (mut stations, mut smooth, mut start) = (None, None, None);
     let (mut along, mut each, mut laws) = (None, None, None);
     for (k, v) in m {
@@ -803,6 +839,21 @@ fn options_of(name: &str, kind: BlendKind, m: &Map, size: f64) -> Fallible<Optio
                 if one_plane && kind != BlendKind::Chamfer {
                     return fail(format!("{name}: one_plane is a chamfer's"));
                 }
+            }
+            "size" => {
+                if kind != BlendKind::Chamfer {
+                    return fail(format!("{name}: size is a chamfer's"));
+                }
+                let how = v.to_string();
+                by_radius = match how.as_str() {
+                    "distance" => false,
+                    "radius" => true,
+                    _ => {
+                        return fail(format!(
+                            "{name} size: {how} is not \"distance\" or \"radius\""
+                        ));
+                    }
+                };
             }
             "law" => stations = Some(stations_of(name, v)?),
             "setback" => {
@@ -887,6 +938,7 @@ fn options_of(name: &str, kind: BlendKind, m: &Map, size: f64) -> Fallible<Optio
         wall_foot,
         extension,
         one_plane,
+        by_radius,
         law,
         setback,
         turns_set_back,
@@ -943,6 +995,7 @@ fn blend(
         wall_foot,
         extension,
         one_plane,
+        by_radius,
         law,
         setback,
         turns_set_back,
@@ -960,6 +1013,11 @@ fn blend(
             joints.len()
         ));
     }
+    let kind = if by_radius {
+        BlendKind::ChamferByRadius
+    } else {
+        kind
+    };
     let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
     let body = st.known(body)?;
     for j in &joints {
@@ -1448,6 +1506,35 @@ fn engine(state: &Rc<Mutex<State>>) -> Engine {
         },
     );
     let s = Rc::clone(state);
+    e.register_fn("stitch", move |all: Array| -> Fallible<Shape> {
+        let mut st = s.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut parts = Vec::with_capacity(all.len());
+        for shape in all {
+            let Some(shape) = shape.try_cast::<Shape>() else {
+                return fail("stitch: a list of sheets".to_string());
+            };
+            parts.push(st.known(shape)?);
+        }
+        if parts.len() < 2 {
+            return fail("stitch: two sheets or more".to_string());
+        }
+        Ok(st.push(Node::Stitched(parts)))
+    });
+    let s = Rc::clone(state);
+    e.register_fn(
+        "thicken",
+        move |body: Shape, out: Dynamic, inside: Dynamic| -> Fallible<Shape> {
+            let out = finite(num(&out, "thicken out")?, "thicken out")?;
+            let inside = finite(num(&inside, "thicken inside")?, "thicken inside")?;
+            if out < 0.0 || inside < 0.0 || out + inside <= 0.0 {
+                return fail("thicken: two walls, neither below 0 nor both 0".to_string());
+            }
+            let mut st = s.lock().unwrap_or_else(PoisonError::into_inner);
+            let body = st.known(body)?;
+            Ok(st.push(Node::Thickened(crate::sheet::Thick { body, out, inside })))
+        },
+    );
+    let s = Rc::clone(state);
     e.register_fn(
         "trim",
         move |body: Shape, tool: Shape, keep: Array| -> Fallible<Shape> {
@@ -1677,6 +1764,13 @@ fn engine(state: &Rc<Mutex<State>>) -> Engine {
             return fail("edges_at: no point".to_string());
         }
         Ok(Joint(Edges::At { points }))
+    });
+    e.register_fn("outline_at", |points: Array| -> Fallible<Joint> {
+        let points = crate::hollow::points_of(&points, "outline_at point")?;
+        if points.is_empty() {
+            return fail("outline_at: no point".to_string());
+        }
+        Ok(Joint(Edges::Outline { points }))
     });
     let s = Rc::clone(state);
     e.register_fn(

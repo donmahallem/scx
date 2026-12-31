@@ -14,7 +14,10 @@
 //!   else a certified fit ([`image`], row `PF718`), its use's pcurve again the source's.
 //! - **The wall** is the surface the normals sweep along the rim: a plane where the rim and
 //!   the normals lie in one ([`plane`]), else ruled between the rim's two images, which are
-//!   at one parameter ([`ruled`]; the pin's `create_edge_edge_blend`).
+//!   at one parameter ([`ruled`]; the pin's `create_edge_edge_blend`). A circle or an ellipse
+//!   on a face whose offset is a net (a patch trimmed round, row `PF12208`) has its angle as
+//!   that parameter: its image runs on it, and its own side is fitted on it
+//!   ([`on_own_parameter`]), as a rational form runs on another.
 
 use std::sync::Arc;
 
@@ -32,11 +35,12 @@ use scx_nurbs::{Approach, CompatibleCurves, KnotVector, NurbsCurve};
 use scx_nurbs_surface::{Net, NurbsSurface, ParamAxis};
 use scx_surface::{Definition, Plane, Surface};
 
-use crate::net::certified_offset_net;
+use crate::error::{OffsetError, halt_of_definition};
+use crate::net::{OffsetNetError, certified_offset_net};
 
 mod image;
 
-pub(crate) use image::{Fitted, also_holds, image};
+pub(crate) use image::{Fitted, Why, also_holds, image};
 
 /// Whether a face on `s` is offset onto a net (module docs): a NURBS surface, or a
 /// procedural one that is not a blend (its offset is a blend).
@@ -49,11 +53,21 @@ pub(crate) fn is_spline(s: &Surface) -> bool {
 }
 
 /// The certified net of the offset `s`, within `aim` as it stands; `None` where it has none.
-pub(crate) fn net_of(s: &Surface, aim: f64, budget: &mut Budget, stop: &Stop) -> Option<Surface> {
-    certified_offset_net(s, aim, budget, stop)
-        .ok()
-        .flatten()
-        .map(|n| n.net)
+///
+/// # Errors
+///
+/// [`OffsetError::Stopped`] and [`OffsetError::Exhausted`], the refit's.
+pub(crate) fn net_of(
+    s: &Surface,
+    aim: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Surface>, OffsetError> {
+    match certified_offset_net(s, aim, budget, stop) {
+        Ok(net) => Ok(net.map(|n| n.net)),
+        Err(OffsetNetError::Refit(e)) => halt_of_definition(&e).map_or(Ok(None), Err),
+        Err(_) => Ok(None),
+    }
 }
 
 /// An edge's place on its face: the iso line at `at` of `axis`, the other parameter being
@@ -171,6 +185,10 @@ impl Place {
     /// The edge's image on `net` over `interval`: the net's iso curve, exact, or `N(p(t))`
     /// ([`image`]), within `aim` of the net and its gap recorded where it is fitted; `None`
     /// where it has none.
+    ///
+    /// # Errors
+    ///
+    /// [`OffsetError::Stopped`] and [`OffsetError::Exhausted`], the fit's.
     pub(crate) fn image(
         &self,
         net: &Arc<NurbsSurface<3>>,
@@ -178,12 +196,18 @@ impl Place {
         aim: f64,
         budget: &mut Budget,
         stop: &Stop,
-    ) -> Option<Fitted> {
-        match self {
-            Self::Iso(iso) => iso
-                .image(net, interval)
-                .map(|curve| Fitted { curve, bound: None }),
-            Self::Pcurve(p) => image(net, p, interval, aim, budget, stop).ok(),
+    ) -> Result<Option<Fitted>, OffsetError> {
+        let pcurve = match self {
+            Self::Iso(iso) => {
+                let exact = iso.image(net, interval);
+                return Ok(exact.map(|curve| Fitted { curve, bound: None }));
+            }
+            Self::Pcurve(p) => p,
+        };
+        match image(net, pcurve, interval, aim, budget, stop) {
+            Ok(fit) => Ok(Some(fit)),
+            Err(Why::Spent(e)) => Err(e),
+            Err(_) => Ok(None),
         }
     }
 
@@ -336,23 +360,25 @@ pub(crate) fn plane(
 
 /// Whether a ruled wall can stand on a rim `curve`: a line, a NURBS curve whose weights at
 /// the ends of `interval` are one, so that the wall's ends are run at even speed, or an
-/// ellipse, whose form is exact on its own angle with end weights one ([`Curve::nurbs_form`]:
-/// a plane's tilted section of a cylinder, row `PF5880`).
+/// ellipse or a circle, by its exact form ([`Curve::nurbs_form`]: a plane's tilted section of a
+/// cylinder, row `PF5880`) or a fit on its angle ([`on_own_parameter`]: a net's round rim, row
+/// `PF12208`).
 pub(crate) fn rules(curve: &Curve, interval: Extent1d) -> bool {
     match curve {
-        Curve::Line(_) => true,
+        Curve::Line(_) | Curve::Ellipse(_) | Curve::Circle(_) => true,
         Curve::Nurbs(c) => !c.is_rational() || side(curve, interval).is_some(),
-        Curve::Ellipse(_) => side(curve, interval).is_some(),
         _ => false,
     }
 }
 
 /// A side of a ruled wall: `curve` over an interval as a NURBS curve, its end weights 1, and
-/// the map from the curve's parameter to the form's (the same parameter but for an ellipse,
-/// whose form runs on its angle's quarter-arc parameter).
+/// the map from the curve's parameter to the form's (the same parameter but for an ellipse or a
+/// circle, whose form runs on its angle's quarter-arc parameter), and how far the form is from
+/// the curve where it is a fit ([`on_own_parameter`]).
 struct Side {
     nurbs: NurbsCurve<3>,
     map: FormMap,
+    bound: Option<Arc<Recorded>>,
 }
 
 /// `curve` over `interval` as a ruled wall's side ([`Side`]).
@@ -362,6 +388,7 @@ fn side(curve: &Curve, interval: Extent1d) -> Option<Side> {
         Some(Side {
             nurbs,
             map: FormMap::Same,
+            bound: None,
         })
     };
     match curve {
@@ -374,15 +401,34 @@ fn side(curve: &Curve, interval: Extent1d) -> Option<Side> {
             .ok()?,
         ),
         Curve::Nurbs(c) => same(even_ends(c.trimmed(interval).ok()?.clamped().ok()?)?),
-        Curve::Ellipse(_) => {
+        Curve::Ellipse(_) | Curve::Circle(_) => {
             let form = curve.nurbs_form(interval).ok()?;
             Some(Side {
                 nurbs: even_ends(Arc::unwrap_or_clone(form.curve))?,
                 map: form.map,
+                bound: None,
             })
         }
         _ => None,
     }
+}
+
+/// `curve` over `interval` as a ruled wall's side on its own parameter, a fit `within` of it at
+/// every parameter, its distance recorded; `None` where the fit is not proved so. Errors:
+/// [`image::own`]'s.
+fn on_own_parameter(
+    curve: &Curve,
+    interval: Extent1d,
+    within: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Side>, OffsetError> {
+    let fitted = image::own(curve, interval, within, budget, stop)?;
+    Ok(fitted.map(|(nurbs, bound)| Side {
+        nurbs,
+        map: FormMap::Same,
+        bound: Some(bound),
+    }))
 }
 
 /// `c` with its weights scaled to make its end weights 1; `None` where they differ.
@@ -425,39 +471,70 @@ pub(crate) enum Ruled<'a> {
 /// there, along the pole from where the loop arrives to where it leaves. Its front is away
 /// from the material.
 ///
-/// The surface's `u` is the rim's form's parameter (the rim's own but for an ellipse's, the
-/// quarter-arc parameter of its angle, where the rim's pcurve is an [`AngleLine2`]) and its
+/// The surface's `u` is the rim's form's parameter (the rim's own but for an ellipse's or a
+/// circle's, the quarter-arc parameter of its angle, where the rim's pcurve is an
+/// [`AngleLine2`]; and the rim's own again where the other side's image runs on the angle
+/// itself or the form's end weights differ, the conic's side fitted on it `within`,
+/// [`on_own_parameter`]) and its
 /// `v` runs over `[0, 1]`: up where `travel` is forward and down where it is reversed, which
 /// keeps the front out. Each row's ends weigh one, so the wall is linear in `v` along its up
-/// edges, and all along where one side is an apex: `(1 - v) rim(u) + v apex`.
+/// edges, and all along where one side is an apex: `(1 - v) rim(u) + v apex`. `None` where a side
+/// has no form.
+///
+/// # Errors
+///
+/// [`OffsetError::Stopped`] and [`OffsetError::Exhausted`], from a conic's fit.
 pub(crate) fn ruled(
     [low, high]: [Ruled<'_>; 2],
     interval: Extent1d,
     travel: Sense,
     edges: &WallEdges,
-) -> Option<(Surface, LoopRecord)> {
-    let rail = |r: Ruled<'_>| match r {
+    within: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<(Surface, LoopRecord)>, OffsetError> {
+    // on the rim's own parameter, a conic's side fitted on it
+    let mut own = |r: Ruled<'_>| match r {
+        Ruled::Rim(c @ (Curve::Ellipse(_) | Curve::Circle(_))) => {
+            on_own_parameter(c, interval, within, budget, stop)
+        }
+        Ruled::Rim(c) => Ok(side(c, interval)),
+        Ruled::Apex(_) => Ok(None),
+    };
+    let exact = |r: Ruled<'_>| match r {
         Ruled::Rim(c) => side(c, interval),
         Ruled::Apex(_) => None,
     };
-    let (l, h) = match (rail(low), rail(high)) {
-        (Some(l), Some(h)) if l.map == h.map => (l, h),
-        (Some(l), None) => {
-            let Ruled::Apex(p) = high else {
-                return None;
-            };
-            let h = collapsed(&l, p)?;
+    let (l, h) = match (low, high, exact(low), exact(high)) {
+        (_, _, Some(l), Some(h)) if l.map == h.map => (Some(l), Some(h)),
+        // a conic beside an image that runs on its angle, or whose form has uneven end weights
+        (Ruled::Rim(_), Ruled::Rim(_), ..) => (own(low)?, own(high)?),
+        (_, Ruled::Apex(p), l, _) => {
+            let l = if l.is_some() { l } else { own(low)? };
+            let h = l.as_ref().and_then(|l| collapsed(l, p));
             (l, h)
         }
-        (None, Some(h)) => {
-            let Ruled::Apex(p) = low else {
-                return None;
-            };
-            (collapsed(&h, p)?, h)
+        (Ruled::Apex(p), _, _, h) => {
+            let h = if h.is_some() { h } else { own(high)? };
+            (h.as_ref().and_then(|h| collapsed(h, p)), h)
         }
-        _ => return None,
     };
+    let (Some(l), Some(h)) = (l, h) else {
+        return Ok(None);
+    };
+    Ok(ruled_between((low, l), (high, h), interval, travel, edges))
+}
+
+/// The wall and its loop between two sides whose forms run on one parameter ([`ruled`]).
+fn ruled_between(
+    (low, l): (Ruled<'_>, Side),
+    (high, h): (Ruled<'_>, Side),
+    interval: Extent1d,
+    travel: Sense,
+    edges: &WallEdges,
+) -> Option<(Surface, LoopRecord)> {
     let map = l.map;
+    let (low_bound, high_bound) = (l.bound.clone(), h.bound.clone());
     let forward = travel == Sense::Forward;
     let (rows, v_low, v_high) = if forward {
         ([l.nurbs, h.nurbs], 0.0, 1.0)
@@ -500,7 +577,7 @@ pub(crate) fn ruled(
             interval,
         })
     };
-    let rim = |edge, sense, side: Ruled<'_>, v, [arrive, leave]: [f64; 2]| {
+    let rim = |edge, sense, (side, bound): (Ruled<'_>, _), v, [arrive, leave]: [f64; 2]| {
         let geom = match (side, map) {
             // the pole's segment from where the loop arrives to where it leaves
             (Ruled::Apex(_), _) => {
@@ -526,7 +603,9 @@ pub(crate) fn ruled(
             }
             (Ruled::Rim(_), _) => return None,
         };
-        Some(EdgeUse::new(edge, sense, geom))
+        let mut used = EdgeUse::new(edge, sense, geom);
+        used.bound = bound;
+        Some(used)
     };
     let up = |edge, sense, u| {
         let along = Vec2::new(0.0, v_high - v_low);
@@ -537,12 +616,12 @@ pub(crate) fn ruled(
         ))
     };
     let uses = vec![
-        rim(edges.low, travel, low, v_low, [u_start, u_end])?,
+        rim(edges.low, travel, (low, low_bound), v_low, [u_start, u_end])?,
         up(edges.end, Sense::Forward, u_end)?,
         rim(
             edges.high,
             travel.reversed(),
-            high,
+            (high, high_bound),
             v_high,
             [u_end, u_start],
         )?,
@@ -559,5 +638,69 @@ fn collapsed(rail: &Side, apex: Point3) -> Option<Side> {
     Some(Side {
         nurbs: NurbsCurve::new(c.knot_vector().clone(), points, weights).ok()?,
         map: rail.map,
+        bound: None,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The image of a bent pcurve on a twisted net, and the proof that it holds for another use's pcurve: a stop and a
+    /// spent budget are told by both, and only a pcurve that runs elsewhere has no record.
+    #[test]
+    fn a_stopped_or_spent_fit_is_not_a_missing_image() {
+        let unit = || KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 5.0],
+        ];
+        let net = Net::new(2, 2, points).unwrap();
+        let net = Arc::new(NurbsSurface::new(unit(), unit(), net, None).unwrap());
+        let bent = |y: f64| {
+            let knots = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            let points = vec![[0.0, 0.0], [0.5, y], [1.0, 1.0]];
+            Curve2::Nurbs(Arc::new(NurbsCurve::new(knots, points, None).unwrap()))
+        };
+        let (own, over, aim) = (bent(0.8), Extent1d::new(0.0, 1.0).unwrap(), 1e-6);
+        let straight = Line2::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 1.0)).unwrap();
+        let straight = Curve2::Line(straight);
+        let image = |p: &Curve2, budget: u64, stop: &Stop| {
+            let place = Place::Pcurve(p.clone());
+            place.image(&net, over, aim, &mut Budget::new(budget), stop)
+        };
+        let made = |budget: u64, stop: &Stop| image(&own, budget, stop);
+        let clear = Stop::new();
+        let fitted = made(u64::MAX, &clear).unwrap().unwrap();
+        let surface = Surface::Nurbs(Arc::clone(&net));
+        let holds = |other: &Curve2, budget: u64, stop: &Stop| {
+            let held = fitted.bound.as_ref();
+            let of = (&surface, other, &fitted.curve);
+            also_holds(held, of, over, 2.0 * aim, &mut Budget::new(budget), stop)
+        };
+        assert!(holds(&own, u64::MAX, &clear).unwrap().is_some());
+        assert!(holds(&bent(0.2), u64::MAX, &clear).unwrap().is_none());
+
+        // the net restricted to a line, exactly
+        let exact = image(&straight, u64::MAX, &clear).unwrap().unwrap();
+        assert!(exact.bound.is_none());
+        let short = image(&straight, 0, &clear);
+        assert!(matches!(short, Err(OffsetError::Exhausted)));
+
+        assert!(matches!(made(0, &clear), Err(OffsetError::Exhausted)));
+        assert!(matches!(
+            holds(&own, 0, &clear),
+            Err(OffsetError::Exhausted)
+        ));
+        let stop = Stop::new();
+        stop.set();
+        assert!(matches!(made(u64::MAX, &stop), Err(OffsetError::Stopped)));
+        assert!(matches!(
+            holds(&own, u64::MAX, &stop),
+            Err(OffsetError::Stopped)
+        ));
+    }
 }

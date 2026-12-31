@@ -21,11 +21,15 @@
 //!   the rail's the trace's own on its support;
 //! - the two caps on those planes, each between the edge's end point, the rib and the rails'
 //!   ends, bounded by the planes' sections of the supports (a line, a conic). An end face that
-//!   is no plane (a net) leaves the cap square to the edge past it ([`past_end`], row
+//!   is no plane leaves the cap square to the edge past it ([`past_end`], row
 //!   `PF6026`), and the Boolean cuts the round at the face: only where the body is proved to
 //!   have nothing in `W` past the end ([`nothing_past`]). Where it has (an end bowed out, or
 //!   another part of the body there), `W` is first cut back by the end face's own surface,
 //!   continued and proved to cross it as one sheet ([`crate::carried_end`], row `PF7157`).
+//!
+//! **A plate over the end's mouth** (row `PF11822`): a blend wider than the mouth leaves its supports
+//! at the plate's underside, below where the end face carried on meets it. `W` is cut at that plane as
+//! well ([`under`], [`ceiling`]), so the plate stays whole.
 //!
 //! `W` then lies between the end faces' planes as written, and is taken from the body (row
 //! SD8: the caps once stood square to the edge past its ends and `W` was cut by the slab
@@ -47,6 +51,13 @@
 //! their supports are proved mirrored as far as either region reaches ([`back_to_back`]). Two
 //! that are no mirror images are not built here.
 //!
+//! **Two chamfers that turn at a vertex** (the rim of a pocket beside a thin wall, its faces nets)
+//! are capped on that plane too, whatever their three faces are: nothing is read off the faces
+//! ([`Alike::Taken`]). Both regions are written up to the plane, proved to have nothing in common
+//! ([`back_to_back`]) and taken away, and then nothing may be left of either's cap
+//! ([`caps_left`]): the two sheets then meet along the plane all the way, without a step. Where a
+//! part of a cap is left (walls that lean unlike each other), the corner is not built here.
+//!
 //! **A round that ends where its edge runs on smoothly** (row `PF9703`: one of those uprights
 //! alone) is capped through its edge's end there as a round that stays on its faces is ([`smooth_end`]).
 //!
@@ -57,7 +68,7 @@
 
 use scx_bodyq::{PointClass, classify_point};
 use scx_brep::op::Cx;
-use scx_brep::{Brep, Changes, EdgeId, EdgeShape, FaceId, Operand, Origin, VertexId};
+use scx_brep::{Brep, Changes, EdgeId, EdgeShape, Entity, FaceId, Operand, Origin, VertexId};
 use scx_curve::{Curve, Curve2, Line};
 use scx_num::budget::{Budget, Stop, Stopped};
 use scx_num::cert::{Basis, Proofs};
@@ -76,6 +87,8 @@ use scx_surface::blend::{Blend, Section};
 use scx_surface::{Closed, Cone, Plane, Surface};
 
 use crate::carry_on::{stopped, stops};
+use crate::crease::ceiling;
+use crate::crease::over_ends::{self, Reach, Star};
 use crate::crease_trim::{Creased, Cut, end_plane};
 use crate::geom::Off;
 use crate::on_edge::EndCut;
@@ -103,8 +116,15 @@ struct Tool {
     blend: Blend,
     /// The box about `body`.
     held: Extent3d,
+    /// From the edge's one end to the other, both on the caps.
+    run: Vec3,
     /// The ends at which it is capped on the mitre with the round it turns into there.
     turns: Vec<Mitred>,
+    /// The faces of `body` on the mitres nothing may be left of ([`Alike::Taken`]).
+    met: Vec<FaceId>,
+    /// The ends it runs on past, their faces more than one, each with the first of them and where `W`
+    /// may stand there.
+    over: Vec<(FaceId, Reach)>,
     /// What a held chamfer's sampled rails owe, and how far they are off (row `PF1992`).
     sampled: Option<(Basis, f64)>,
 }
@@ -155,29 +175,35 @@ pub(crate) fn cone_wall(
         let Some(made) = tool(body, (plan, planned), asks, fold, held, budget, cx)? else {
             return Ok(None);
         };
-        let apart = |t: &Tool| back_to_back(t, &made, tol) || apart(t, &made, zone);
-        if !tools.iter().all(apart) {
-            return Ok(None);
+        for t in &tools {
+            if !apart(t, &made, zone) && !back_to_back(t, &made, tol, cx)? {
+                return Ok(None);
+            }
         }
         tools.push(made);
     }
-    take(body, plan, &tools, budget, cx)
+    take(body, plan, asks, &tools, budget, cx)
 }
 
 /// Whether the regions of two edges are proved more than `zone` apart: by their boxes, or by the
-/// ranges of their faces along the line between the boxes' middles. Boxes on the world's axes
-/// alone answer by how the body is turned (row `PF9155`): two upright regions 11 apart and 19
-/// long are apart as they stand, and their boxes meet once the block is tilted.
-// perf: one range of each face of the two regions, only where their boxes meet
+/// ranges of their faces along the line between the boxes' middles, or along that line square to
+/// either's edge. Boxes on the world's axes alone answer by how the body is turned (row `PF9155`):
+/// two upright regions 11 apart and 19 long are apart as they stand, and their boxes meet once the
+/// block is tilted. The line between the middles alone answers so too where the regions are long
+/// beside their distance (a narrow pocket's two long rims, 58 long and 3 apart): it leans along
+/// them once the pocket is tilted.
+// perf: one range of each face of the two regions along up to three lines, only where their boxes
+// meet
 fn apart(a: &Tool, b: &Tool, zone: f64) -> bool {
     if scx_num::certified::above(a.held.min_distance_squared(&b.held), zone * zone) {
         return true;
     }
-    let Some(way) = (b.held.mid() - a.held.mid()).normalized() else {
-        return false;
+    let between = b.held.mid() - a.held.mid();
+    let square = |t: &Tool| {
+        let run = t.run.normalized()?.as_vec();
+        Some(between - run * between.dot(run))
     };
-    let way = way.as_vec();
-    let over = |t: &Tool| {
+    let over = |t: &Tool, way: Vec3| {
         t.body
             .faces()
             .map(|f| f.surface().range_along(way, f.uv_cover()?))
@@ -186,9 +212,14 @@ fn apart(a: &Tool, b: &Tool, zone: f64) -> bool {
     };
     // (the way is a unit vector to rounding)
     let zone = zone * (1.0 + 1e-12);
-    over(a)
-        .zip(over(b))
-        .is_some_and(|(a, b)| scx_num::certified::above((b - a).lo, zone))
+    [Some(between), square(a), square(b)]
+        .into_iter()
+        .filter_map(|way| Some(way?.normalized()?.as_vec()))
+        .any(|way| {
+            over(a, way)
+                .zip(over(b, way))
+                .is_some_and(|(a, b)| scx_num::certified::above((b - a).lo, zone))
+        })
 }
 
 /// The face of `run` whose surface run on holds a foot although the face goes on over a smooth edge
@@ -250,13 +281,14 @@ fn foot_past_smooth(
 fn take(
     body: &Brep,
     plan: &Plan,
+    asks: &[BlendAsk],
     tools: &[Tool],
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<Option<Creased>, InsertError> {
     let mut at = body.clone();
     let mut changes: Option<Changes> = None;
-    for (step, (t, planned)) in tools.iter().zip(plan.chains()).enumerate() {
+    for (chain, (t, planned)) in tools.iter().zip(plan.chains()).enumerate() {
         budget.charge(1)?;
         cx.stop.check()?;
         // perf: the op is 1.7-2.7x the pin's on the cone-wall rounds and chamfers (5.2x at turn
@@ -285,6 +317,22 @@ fn take(
         ) {
             return Err(refused);
         }
+        // nor may a region run on past its end change a face farther off, or a piece of the edge
+        // there that nobody picked
+        if !t.over.is_empty()
+            && crate::crease::strays_past(
+                body,
+                (&at, changes.as_ref()),
+                (plan, chain, asks),
+                (t.edge, &t.over),
+                &done,
+                cx.doc.resolution().approx().mm(),
+                budget,
+                cx.stop,
+            )?
+        {
+            return Ok(None);
+        }
         // what the Boolean states of the edges it made is of the surfaces it met them on
         let result = match t.carried {
             Some((carried, rests)) => {
@@ -297,7 +345,7 @@ fn take(
             }
             None => done.body,
         };
-        let k = u32::try_from(step + 1).unwrap_or(u32::MAX);
+        let k = u32::try_from(chain + 1).unwrap_or(u32::MAX);
         let renumber = |o: Operand| {
             if o.raw() == 1 {
                 Operand::from_raw(k)
@@ -310,6 +358,9 @@ fn take(
             Some(c) => c.then(done.changes, &result, renumber),
         });
         at = result;
+    }
+    if caps_left(changes.as_ref(), tools) {
+        return Ok(None);
     }
     let table: Vec<(&[FaceId], EdgeId)> = tools
         .iter()
@@ -326,6 +377,7 @@ fn take(
                 .iter()
                 .filter(|(f, os)| rounds.contains(f) && os.contains(Origin::Edge(t.edge)))
                 .map(|(f, _)| MadeFace {
+                    wedge: None,
                     face: *f,
                     edge: t.edge,
                     chain,
@@ -344,6 +396,24 @@ fn take(
         }
     }
     Ok(Some((at, changes, made, Vec::new())))
+}
+
+/// Whether a part of a cap two regions were to meet on is left on the body once every one of
+/// `tools` is taken ([`Alike::Taken`]), `changes` theirs in [`take`]'s numbers.
+fn caps_left(changes: Option<&Changes>, tools: &[Tool]) -> bool {
+    let caps: Vec<Origin> = (1..)
+        .zip(tools)
+        .flat_map(|(k, t)| {
+            let of = move |f: &FaceId| Origin::Operand(Operand::from_raw(k), Entity::Face(*f));
+            t.met.iter().map(of)
+        })
+        .collect();
+    let left = |os: &scx_brep::Origins| caps.iter().any(|c| os.contains(*c));
+    changes.is_some_and(|c| {
+        c.faces.created.iter().any(|(_, os)| left(os))
+            // (a piece of a cap taken into a face beside it is left too)
+            || (c.faces.merged.iter()).any(|m| m.taken.iter().any(|o| caps.contains(o)))
+    })
 }
 
 /// The region `W` of `planned`'s one edge (the module docs), its centres folding back at the
@@ -480,6 +550,8 @@ fn tool(
     let mut turns = Vec::new();
     // the ends capped where the edge runs on smoothly
     let mut smooth_at = Vec::new();
+    // the ends `W` runs on past, their faces more than one
+    let mut over: Vec<Over> = Vec::new();
     for (v, t, way) in [(v0, ts, -1.0), (v1, te, 1.0)] {
         if plan.corner(v).map(crate::Corner::kind) == Some(CornerKind::Turn) {
             let Some(m) = mitred(body, plan, planned, whole, (v, tol), budget, cx.stop)? else {
@@ -538,7 +610,7 @@ fn tool(
                     .iter()
                     .flat_map(|t| feet(*t).map(|q| spine.point(*t).distance(q)))
                     .fold(0.0, f64::max);
-                let sheet = net_end(
+                let sheet = end_sheet(
                     body,
                     v,
                     &chain_faces,
@@ -556,6 +628,32 @@ fn tool(
                 };
                 run_on.push((t, way, sheet.map(|s| s.cut)));
                 cap
+            }
+            // an end on several faces, every edge there convex or smooth (row PF13001): the part
+            // lies behind all of them, so `W` runs on past the part, and the Boolean cuts the
+            // round at each face
+            None if planned.bend() == Bend::Convex => {
+                let size = ask.size.scale().mm();
+                match over_ends::star(body, edge, v, budget, cx.stop)? {
+                    Some(star)
+                        if star.ends.len() > 1
+                            && over_ends::convex_end(body, v, &star.edges, size, budget, cx)? =>
+                    {
+                        let within = if way < 0.0 { lo } else { hi };
+                        let cap = past_body(body, &spine, (t, way, within), size);
+                        if let Some((to, _)) = cap {
+                            over.push(Over {
+                                vertex: v,
+                                star,
+                                way,
+                                from: t,
+                                to,
+                            });
+                        }
+                        cap
+                    }
+                    _ => None,
+                }
             }
             None => None,
         };
@@ -677,6 +775,7 @@ fn tool(
         along: &along,
         tips,
         frames: [f0, f1],
+        mitres: [v0, v1].map(|v| turns.iter().any(|m| m.vertex == v)),
         supports: &supports,
         round: face.surface(),
         rails: face.rails(),
@@ -730,6 +829,42 @@ fn tool(
         };
         end_cuts.push((cut, (spine.point(cap), out.as_vec())));
     }
+    // where `W` runs on past several faces its cap is proved past the body, and those faces to stand
+    // clear of its section on the way there
+    let mut passed = Vec::with_capacity(over.len());
+    for o in over {
+        let (Some(out), Some(held)) = (spine.tangent_dir(o.to, Approach::Above), w.bounding_box())
+        else {
+            return Ok(None);
+        };
+        let at = |back: f64| {
+            let size = ask.size.scale().mm();
+            let [run] = spine.jet::<1>(o.to, Approach::Above).d;
+            o.to - o.way * back * CAP_ROOM * size / run.length()
+        };
+        let end = (spine.point(at(0.5)), out.as_vec() * o.way);
+        let m = at(0.25);
+        let e = spine.point(m);
+        let chord = r0.curve().point(m) + (r1.curve().point(m) - r0.curve().point(m)) * 0.5;
+        let inside = e + (chord - e) * 0.2;
+        let near = if o.way < 0.0 { capped[0] } else { capped[1] };
+        if !(cap_past(&w, near, end, budget, cx)?
+            && nothing_past(body, &held, end, inside, budget, cx)?)
+        {
+            return Ok(None);
+        }
+        let rails = [r0.curve(), r1.curve()];
+        let middle = spine.point(0.5 * (ts + te));
+        let Some(reach) = o.reach(body, &spine, rails, middle, tol, budget, cx.stop)? else {
+            return Ok(None);
+        };
+        // the crease trim's own refusal of such an end names the face
+        let faces = o.star.ends.iter().copied();
+        if (reach.leaning(body, faces, budget, cx.stop)?).is_some() {
+            return Ok(None);
+        }
+        passed.push((o.star.first, reach));
+    }
     // the rails' distances from the supports the body has: each continuation's and each rail's
     // own share the tolerance with the ends', the rails' as they are read. The edges state all that
     // the trace states of the rails, as their uses in `W` do: more than they are off
@@ -758,6 +893,34 @@ fn tool(
             .reduce(Basis::join);
         (cut.0, cut.1, Some((carried + cut.2, rests)))
     };
+    // a plate over the end's mouth stays whole: `W` ends where the rails leave their supports too
+    let [s0, s1] = run.faces();
+    let mut cut = (w, rounds);
+    for (v, t) in [(v0, ts), (v1, te)] {
+        let on = [(s0, r0.curve().point(t)), (s1, r1.curve().point(t))];
+        let grows = match run.blend().size() {
+            scx_surface::blend::Size::Law(law) if law.varies() => {
+                let long = body
+                    .edge(edge)
+                    .map_or(0.0, |e| (e.end().point() - e.start().point()).length());
+                // the law's parameter runs evenly along a straight edge, the only kind asked
+                let step = (te - ts) / long * if v == v0 { -1.0 } else { 1.0 };
+                ceiling::Grows::With(law, t, step)
+            }
+            _ => ceiling::Grows::No,
+        };
+        match ceiling::past_support(body, edge, v, (on, grows), &cut.0, tol, budget, cx)? {
+            Ok(Some(past)) => {
+                let Some(c) = under(cut, past, (face.surface(), beside), budget, cx)? else {
+                    return Ok(None);
+                };
+                cut = c;
+            }
+            Ok(None) => {}
+            Err(()) => return Ok(None),
+        }
+    }
+    let (w, rounds) = cut;
     let Some(held) = w.bounding_box() else {
         return Ok(None);
     };
@@ -768,6 +931,24 @@ fn tool(
             .fold(0.0, f64::max);
         (basis, far)
     });
+    // (found by their planes: a cut at the other end numbers the faces anew)
+    let mut met = Vec::new();
+    for m in turns.iter().filter(|m| matches!(m.alike, Alike::Taken)) {
+        let on = |f: &scx_brep::Face<'_>| match f.surface() {
+            Surface::Plane(p) => {
+                let f = p.frame();
+                [f0, f1]
+                    .iter()
+                    .any(|g| g.origin() == m.cut.at && f.origin() == g.origin() && f.z() == g.z())
+            }
+            _ => false,
+        };
+        let caps: Vec<FaceId> = w.faces().filter(on).map(scx_brep::Face::id).collect();
+        if caps.is_empty() {
+            return Ok(None);
+        }
+        met.extend(caps);
+    }
     Ok(Some(Tool {
         body: w,
         rounds,
@@ -775,9 +956,54 @@ fn tool(
         edge,
         blend: run.blend().clone(),
         held,
+        run: tips[1] - tips[0],
         turns,
+        met,
+        over: passed,
         sampled,
     }))
+}
+
+/// `W` and the round's faces in it, kept on the side of the plane at `at` that its normal `back`
+/// points to (row `PF11822`, [`ceiling`]): as they are where all of `W` lies there. `on` is the
+/// round's surface and `inside` the point of `W` beside the edge. `None` where the plane does not
+/// part `W` there.
+///
+/// # Errors
+///
+/// A spent budget or a stop.
+fn under(
+    (w, rounds): (Brep, Vec<FaceId>),
+    (at, back): (Point3, Vec3),
+    (on, inside): (&Surface, Point3),
+    budget: &mut Budget,
+    cx: &mut Cx<'_>,
+) -> Result<Option<(Brep, Vec<FaceId>)>, InsertError> {
+    let tol = cx.doc.resolution().approx().mm();
+    ceiling::pay_box(&w, budget, cx.stop)?;
+    let reaches = |b: Extent3d| b.corners().iter().any(|q| (*q - at).dot(back) < -tol);
+    if !w.bounding_box().is_some_and(reaches) {
+        return Ok(Some((w, rounds)));
+    }
+    let Some(by) = crate::own_plane::surface(at, back) else {
+        return Ok(None);
+    };
+    let cut = EndCut {
+        by,
+        read: 0.0,
+        front: true,
+        reach: crate::on_edge::Reach::Plane(back),
+    };
+    let share = crate::balance::Share::Apart;
+    let one = core::iter::once(&cut);
+    let Some(kept) = crate::on_edge::cut_ends(w, one, inside, &[], share, budget, cx)? else {
+        return Ok(None);
+    };
+    ceiling::pay_box(&kept, budget, cx.stop)?;
+    let rounds: Vec<FaceId> = (kept.faces().filter(|f| f.surface() == on))
+        .map(scx_brep::Face::id)
+        .collect();
+    Ok((!rounds.is_empty()).then_some((kept, rounds)))
 }
 
 /// What `W` states of each rail's distance from its support, and the most one is read off it.
@@ -826,7 +1052,9 @@ fn rails_off(
 
 /// The plane two regions are capped on where the edge of `planned` turns at `v` into another
 /// asked edge, its normal toward the edge of `planned`: through the vertex, halving the turn.
-/// `None` unless the crease between the two cones is convex, as the edges are, and the two
+/// Between two chamfers the regions are proved to meet on it once they are made
+/// ([`Alike::Taken`]), whichever way the crease between them bends. Else `None` unless the
+/// crease between the two cones is convex, as the edges are, and the two
 /// regions are mirror images in the plane (the module docs): both edges
 /// straight, on one plane and each on a cone, the two cones proved mirrored within `tol` as far
 /// from the vertex as the edges reach ([`mirror_gap`]), and both sections circles of one radius.
@@ -846,6 +1074,9 @@ fn mitred(
     let Some(cut) = mirrored(body, plan, planned, asks, v, tol) else {
         return Ok(None);
     };
+    if matches!(cut.alike, Alike::Taken) {
+        return Ok(Some(cut));
+    }
     // a crease that bends the other way from the rounds may be turned about instead (a swept
     // turn), which is not decided here
     let size = asks.get(planned.ask()).map_or(0.0, |a| a.size.scale().mm());
@@ -854,7 +1085,7 @@ fn mitred(
     Ok(convex.then_some(cut))
 }
 
-/// Whether `corner` turns between two rounds that [`mitred`] caps on one plane, one of them off
+/// Whether `corner` turns between two blends that [`mitred`] caps on one plane, one of them off
 /// its face with no trace: a turn the routes of a traced corner cannot read ([`crate::corner`]).
 pub(crate) fn turns(body: &Brep, plan: &Plan, asks: &[BlendAsk], corner: &crate::Corner) -> bool {
     let tol = body.resolution().approx().mm();
@@ -913,9 +1144,19 @@ struct Mitred {
     vertex: VertexId,
     /// The plane, through the vertex itself, its normal toward the region's own edge.
     cut: Cut,
-    /// The two cones, the region's own first, and the normal of the plane both edges lie on.
-    cones: [Cone; 2],
-    square: Vec3,
+    alike: Alike,
+}
+
+/// How the two regions capped on one mitre are proved to meet all over it.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::large_enum_variant)] // two a region at most: a box would save nothing
+enum Alike {
+    /// By their supports, one plane and two cones, which are mirror images in the mitre: the two
+    /// cones, the region's own first, and the normal of the plane both edges lie on.
+    Mirrored { cones: [Cone; 2], square: Vec3 },
+    /// By what they take: the two have nothing in common, and nothing of either's cap is left
+    /// once both are taken ([`caps_left`]). For two chamfers, whatever their faces.
+    Taken,
 }
 
 impl Mitred {
@@ -941,12 +1182,19 @@ impl Mitred {
     }
 
     /// Whether everything of the supports within `reach` of the vertex is proved within `tol`
-    /// of the mirror image of the other region's.
+    /// of the mirror image of the other region's. Never between two chamfers, whose faces are
+    /// not read ([`Alike::Taken`]).
     fn holds(&self, reach: f64, tol: f64) -> bool {
         let Cut { at, normal } = self.cut;
-        let [one, two] = &self.cones;
+        let Alike::Mirrored {
+            cones: [one, two],
+            square,
+        } = &self.alike
+        else {
+            return false;
+        };
         // a point of the flat at most `reach` from the vertex leaves it by twice its share
-        let lean = self.square.map(Ivl::from).dot(normal.map(Ivl::from)).mag();
+        let lean = square.map(Ivl::from).dot(normal.map(Ivl::from)).mag();
         (Ivl::from(2.0) * Ivl::from(lean) * Ivl::from(reach)).hi <= tol
             && mirror_gap(one, two, (at, normal), reach) <= tol
     }
@@ -954,22 +1202,43 @@ impl Mitred {
 
 /// Whether `a` and `b` are capped back to back on one mitre: on the same plane through the
 /// vertex they share, from either side, and with supports that are mirror images as far from
-/// the vertex as either region reaches (its caps past the edge included).
-fn back_to_back(a: &Tool, b: &Tool, tol: f64) -> bool {
-    a.turns.iter().any(|m| {
-        b.turns.iter().any(|n| {
-            let reach = [&a.held, &b.held]
-                .into_iter()
-                .flat_map(Extent3d::corners)
-                .map(|q| (q - m.cut.at).length())
-                .fold(0.0, f64::max);
-            m.vertex == n.vertex
-                && m.cut.at == n.cut.at
-                && m.cut.normal == -n.cut.normal
-                && m.holds(reach, tol)
-                && n.holds(reach, tol)
-        })
-    })
+/// the vertex as either region reaches (its caps past the edge included), or, between two
+/// chamfers, with nothing in common ([`Alike::Taken`]).
+///
+/// # Errors
+///
+/// A spent budget or a stop.
+// perf: between two chamfers at a turn, one Boolean of two regions of five faces
+fn back_to_back(a: &Tool, b: &Tool, tol: f64, cx: &mut Cx<'_>) -> Result<bool, InsertError> {
+    let pair = |m: &&Mitred| {
+        b.turns
+            .iter()
+            .any(|n| m.vertex == n.vertex && m.cut.at == n.cut.at && m.cut.normal == -n.cut.normal)
+    };
+    let mut taken = false;
+    for m in a.turns.iter().filter(pair) {
+        let reach = [&a.held, &b.held]
+            .into_iter()
+            .flat_map(Extent3d::corners)
+            .map(|q| (q - m.cut.at).length())
+            .fold(0.0, f64::max);
+        let n = b.turns.iter().find(|n| n.vertex == m.vertex);
+        match (m.alike, n) {
+            (Alike::Mirrored { .. }, Some(n)) if m.holds(reach, tol) && n.holds(reach, tol) => {
+                return Ok(true);
+            }
+            (Alike::Taken, Some(n)) => taken |= matches!(n.alike, Alike::Taken),
+            _ => {}
+        }
+    }
+    if !taken {
+        return Ok(false);
+    }
+    match scx_boolean::boolean(&a.body, &b.body, scx_boolean::BooleanOp::Intersect, cx) {
+        Ok(both) => Ok(both.body.faces().next().is_none()),
+        Err(e) if stops(e.kind()) => Err(stopped(e.kind(), cx)),
+        Err(_) => Ok(false),
+    }
 }
 
 /// [`mitred`]'s plane, whichever way the crease bends.
@@ -999,40 +1268,70 @@ fn mirrored(
         return None;
     }
     let at = body.vertex(v)?.point();
+    let (ask, other) = (asks.get(planned.ask())?, asks.get(next.ask())?);
+    // two chamfers held to one size along the face they share: a plane between them whatever
+    // their faces are
+    if ask.size.held_law(ask.section) && other.size.held_law(other.section) {
+        if ask.size != other.size {
+            return None;
+        }
+        let ways = [edge, turned.pieces().single()?].map(|e| Way::read(body, e, v, tol));
+        let [Some(one), Some(two)] = ways else {
+            return None;
+        };
+        let shared = one.faces.iter().filter(|f| two.faces.contains(f)).count();
+        let normal = (shared == 1).then(|| halving(&one, &two, tol)).flatten()?;
+        return Some(Mitred {
+            vertex: v,
+            cut: Cut { at, normal },
+            alike: Alike::Taken,
+        });
+    }
     let one = Leg::read(body, edge, v)?;
     let two = Leg::read(body, turned.pieces().single()?, v)?;
-    let (ask, other) = (asks.get(planned.ask())?, asks.get(next.ask())?);
     // one radius, both sections circles: a chamfer's corner is a facet or a mitre of its own
     let radius = |a: &BlendAsk| a.size.radius().filter(|_| a.section == Section::Circle);
     if one.flat != two.flat || radius(ask)? != radius(other)? {
         return None;
     }
-    let normal = (one.along - two.along).normalized()?.as_vec();
-    // each edge leaves the plane, on its own side, by more than the tolerance: which way the
-    // caps face is decided
-    let leaves = |l: &Leg, n: Vec3| scx_num::certified::above(l.along.dot(n) * l.length, tol);
-    if !leaves(&one, normal) || !leaves(&two, -normal) {
-        return None;
-    }
+    let normal = halving(&one.way, &two.way, tol)?;
     let Surface::Plane(p) = body.face(one.flat)?.surface() else {
         return None;
     };
-    let reach = one.length.max(two.length);
+    let reach = one.way.length.max(two.way.length);
     let found = Mitred {
         vertex: v,
         cut: Cut { at, normal },
-        cones: [one.cone, two.cone],
-        square: p.frame().z().into(),
+        alike: Alike::Mirrored {
+            cones: [one.cone, two.cone],
+            square: p.frame().z().into(),
+        },
     };
     // over the edges here; over all the regions reach once they are made ([`back_to_back`])
     found.holds(reach, tol).then_some(found)
 }
 
-/// A straight edge between a plane and a cone, seen from the vertex it turns at.
-struct Leg {
+/// The normal of the plane that halves the turn between two edges at one vertex, toward the
+/// first: each edge leaves the plane, on its own side, by more than the tolerance, so which way
+/// the caps face is decided. `None` where one does not.
+fn halving(one: &Way, two: &Way, tol: f64) -> Option<Vec3> {
+    let normal = (one.along - two.along).normalized()?.as_vec();
+    let leaves = |l: &Way, n: Vec3| scx_num::certified::above(l.along.dot(n) * l.length, tol);
+    (leaves(one, normal) && leaves(two, -normal)).then_some(normal)
+}
+
+/// A straight edge seen from the vertex it turns at.
+struct Way {
     /// Its direction away from the vertex, and its length.
     along: Vec3,
     length: f64,
+    /// The faces it is between.
+    faces: [FaceId; 2],
+}
+
+/// A straight edge between a plane and a cone, seen from the vertex it turns at.
+struct Leg {
+    way: Way,
     flat: FaceId,
     cone: Cone,
 }
@@ -1094,6 +1393,31 @@ fn mirror_gap(one: &Cone, two: &Cone, (at, normal): (Point3, Vec3), reach: f64) 
     }
 }
 
+impl Way {
+    /// `edge` from `v`, a curve that lies on a line within `tol` read as that line.
+    fn read(body: &Brep, edge: EdgeId, v: VertexId, tol: f64) -> Option<Self> {
+        let e = body.edge(edge)?;
+        let EdgeShape::Curve { curve, interval } = e.shape() else {
+            return None;
+        };
+        let (_, dir) = crate::flat::line_of(curve, *interval, tol)?;
+        let along = match e.ends() {
+            [a, b] if a == b => return None,
+            [a, _] if a == v => dir,
+            [_, b] if b == v => -dir,
+            _ => return None,
+        };
+        let faces: Vec<FaceId> = e.fins().map(|f| f.face).collect();
+        Some(Self {
+            along,
+            length: curve
+                .point(interval.min())
+                .distance(curve.point(interval.max())),
+            faces: faces.try_into().ok()?,
+        })
+    }
+}
+
 impl Leg {
     fn read(body: &Brep, edge: EdgeId, v: VertexId) -> Option<Self> {
         let e = body.edge(edge)?;
@@ -1120,8 +1444,11 @@ impl Leg {
             _ => return None,
         };
         Some(Self {
-            along: way.normalized()?.as_vec(),
-            length: way.length() * interval.length(),
+            way: Way {
+                along: way.normalized()?.as_vec(),
+                length: way.length() * interval.length(),
+                faces: [fa, fb],
+            },
             flat,
             cone,
         })
@@ -1220,6 +1547,89 @@ fn past_end(spine: &Curve, end: &End) -> Option<(f64, Cut)> {
         return None;
     }
     let normal = spine.tangent_dir(t, Approach::Above)?.as_vec() * -end.way;
+    let at = spine.point(t);
+    Some((t, Cut { at, normal }))
+}
+
+/// An end of the edge that `W` runs on past ([`past_body`]).
+struct Over {
+    vertex: VertexId,
+    /// The faces the edge ends on there, and the other edges.
+    star: Star,
+    way: f64,
+    /// The end's station, and the cap's.
+    from: f64,
+    to: f64,
+}
+
+impl Over {
+    /// Where `W` may stand past the end: its section there runs straight on, the spine and both `rails`
+    /// lines within `tol` as far as the cap. `None` where they are not, or run apart by more than that.
+    #[allow(clippy::too_many_arguments)]
+    fn reach(
+        &self,
+        body: &Brep,
+        spine: &Curve,
+        rails: [&Curve; 2],
+        middle: Point3,
+        tol: f64,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<Reach>, InsertError> {
+        let Some(over) = Extent1d::new(self.from.min(self.to), self.from.max(self.to)) else {
+            return Ok(None);
+        };
+        for c in [spine, rails[0], rails[1]] {
+            let line = c.line_within_paid(over, tol, || crate::opposite::pay(budget, stop, 1))?;
+            if line.is_none() {
+                return Ok(None);
+            }
+        }
+        let [at, end] = [self.from, self.to].map(|t| spine.point(t));
+        let Some(out) = (end - at).normalized() else {
+            return Ok(None);
+        };
+        let out = out.as_vec();
+        let feet = |t: f64| rails.map(|c| c.point(t) - spine.point(t));
+        let square = |v: Vec3| v - out * v.dot(out);
+        let straight = (feet(self.from).iter().zip(feet(self.to)))
+            .all(|(a, b)| square(*a - b).length() <= tol);
+        if !straight {
+            return Ok(None);
+        }
+        let place = (self.vertex, at, middle);
+        // the lines, and the rails', are each within `tol`
+        Ok(Reach::new(body, place, out, feet(self.from), 3.0 * tol))
+    }
+}
+
+/// How far past the body [`past_body`] sets its cap, in sizes of the blend: a choice, proved by
+/// [`cap_past`] and [`nothing_past`] at half of it.
+const CAP_ROOM: f64 = 0.25;
+
+/// The cap of `W` past an end at `t` on several faces (row `PF13001`): square to the edge, past
+/// the box of `body`, or as far as the band runs (`within`) where that is less. `None` where the
+/// band ends too short of the end for it.
+fn past_body(
+    body: &Brep,
+    spine: &Curve,
+    (t, way, within): (f64, f64, f64),
+    size: f64,
+) -> Option<(f64, Cut)> {
+    let at = spine.point(t);
+    let out = spine.tangent_dir(t, Approach::Above)?.as_vec() * way;
+    let [run] = spine.jet::<1>(t, Approach::Above).d;
+    let b = body.bounding_box()?;
+    let far = (b.mid() - at).dot(out)
+        + 0.5 * (b.size().x * out.x.abs() + b.size().y * out.y.abs() + b.size().z * out.z.abs());
+    let room = CAP_ROOM * size;
+    let most = (within - t) * way * run.length() - 0.5 * room;
+    let go = (far.max(0.0) + room).min(most);
+    if go.partial_cmp(&room) != Some(core::cmp::Ordering::Greater) {
+        return None;
+    }
+    let t = t + way * go / run.length();
+    let normal = spine.tangent_dir(t, Approach::Above)?.as_vec() * -way;
     let at = spine.point(t);
     Some((t, Cut { at, normal }))
 }
@@ -1367,15 +1777,15 @@ fn nothing_past(
     }
 }
 
-/// The end face of the edge's end at a vertex, as the cut that can end `W` there ([`net_end`]).
+/// The end face of the edge's end at a vertex, as the cut that can end `W` there ([`end_sheet`]).
 struct Sheet {
     /// The end face's surface as the cut ([`crate::on_edge::end_cut`], as the end of a round
     /// rolled on an edge is cut).
     cut: EndCut,
-    /// About how far the end face stands out past the edge's end beside `W` ([`stands_out`]), along
-    /// the edge, in its parameter: a choice of the cap's place.
+    /// A square cap nearer the vertex than this (in edge parameters) is
+    /// moved to `past`. For a net this is the estimate from [`stands_out`].
     reach: f64,
-    /// The station halfway from there to where the rails end.
+    /// The proposed station within the reach of both rails.
     past: f64,
 }
 
@@ -1396,7 +1806,7 @@ impl Sheet {
 /// # Errors
 ///
 /// A spent budget or a stop.
-fn net_end(
+fn end_sheet(
     body: &Brep,
     v: VertexId,
     chain_faces: &[FaceId],
@@ -1417,8 +1827,7 @@ fn net_end(
     };
     let at = curve.point(t);
     let cut = crate::on_edge::end_cut(body, g, at, &line, tol, cx.promotes(), budget, cx.stop)?;
-    // no other surface is proved to end `W` once ([`crate::carried_end`])
-    let Some(cut) = cut.filter(|c| matches!(c.by, Surface::Plane(_) | Surface::Nurbs(_))) else {
+    let Some(cut) = cut else {
         return Ok(None);
     };
     let speed =
@@ -1428,6 +1837,42 @@ fn net_end(
         return Ok(None);
     };
     let out = dir * (to - t).signum();
+    // At the foot of a cone, the wall of a bore can cross the edge's line twice.
+    // The span of the whole face includes the far crossing. Put the square cap
+    // inside the bore, no farther than halfway to the closest approach to its
+    // axis. This only chooses a station: the written region must still meet
+    // just the near sheet, and the split must take the entire cap away.
+    if let Surface::Cylinder(c) = &cut.by {
+        // The section argument needs a straight ruling. On a bore the
+        // material is on the radially outward side of the cylinder.
+        if !matches!(curve, Curve::Line(_))
+            || cut.front != (c.sense() == Sense::Forward)
+            || !chain_faces.iter().any(|&id| {
+                matches!(
+                    body.face(id).map(scx_brep::Face::surface),
+                    Some(Surface::Cone(_))
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let axis = c.frame().z().as_vec();
+        let across = out.cross(axis);
+        let from = (at - c.frame().origin()).cross(axis);
+        let closest = -from.dot(across) / across.length_squared();
+        if !(closest.is_finite() && closest > 0.0) {
+            return Ok(None);
+        }
+        let step = 0.5 * room.min(closest / speed);
+        return Ok(Some(Sheet {
+            cut,
+            reach: step,
+            past: t + step.copysign(to - t),
+        }));
+    }
+    if !matches!(cut.by, Surface::Plane(_) | Surface::Nurbs(_)) {
+        return Ok(None);
+    }
     let Some(reach) = stands_out(f, (at, out), wide, budget, cx)? else {
         return Ok(None);
     };
@@ -1585,7 +2030,7 @@ fn cut_back(
         cx.stop.check()?;
         let Some((by, shift)) =
             crate::carried_end::Swath::along(*foot, out, radius, ahead.abs() / along.length())
-                .and_then(|s| s.of(w, &capped, tol))
+                .and_then(|s| s.of(w, &capped, tol, &c.by))
                 .and_then(|s| crate::carried_end::end_sheet(c, &s, left))
         else {
             return Ok(None);
@@ -1645,6 +2090,8 @@ struct Pieces<'a> {
     tips: [Point3; 2],
     /// The caps' planes: the end faces'.
     frames: [Frame; 2],
+    /// Which of them are mitres.
+    mitres: [bool; 2],
     /// The supports' surfaces, support `j` rail `j`'s.
     supports: &'a [Surface],
     round: &'a Surface,
@@ -1991,8 +2438,9 @@ fn sections(
     let caps_on = p.frames.map(|f| Surface::Plane(Plane::new(f)));
     let mut cuts = Vec::with_capacity(4);
     for (s, ends_j) in [(sa, [e00, e01]), (sb, [e10, e11])] {
-        for (cap, (from, to)) in caps_on.iter().zip([a0, a1].into_iter().zip(ends_j)) {
-            let Some(cut) = section(s, cap, (from, to), p.res, budget, stop)? else {
+        let ends = [a0, a1].into_iter().zip(ends_j);
+        for ((cap, mitre), ends) in caps_on.iter().zip(p.mitres).zip(ends) {
+            let Some(cut) = section(s, cap, ends, mitre, p.res, budget, stop)? else {
                 return Ok(None);
             };
             cuts.push(cut);
@@ -2003,24 +2451,27 @@ fn sections(
 
 /// The section of the support `s` by the cap's plane `cap`, from `from` (the edge's point)
 /// to `to` (the rail's end): a line on a plane, else the closed form's curve whose span holds
-/// both, over the piece between them, and whether the curve runs from `from` to `to`.
+/// both, over the piece between them, and whether the curve runs from `from` to `to`. A mitre
+/// (`mitre`) cuts a net across its lines, where there is no closed form: the line between the two
+/// then, which its pcurve proves to lie on the net or refuses ([`net_pcurves`]).
 fn section(
     s: &Surface,
     cap: &Surface,
     (from, to): (Point3, Point3),
+    mitre: bool,
     res: Resolution,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Option<Placed>, InsertError> {
+    let straight = || {
+        Some((
+            Curve::Line(Line::through(from, to).ok()?),
+            Extent1d::new(0.0, 1.0)?,
+            true,
+        ))
+    };
     if let Surface::Plane(_) = s {
-        let plane = (|| {
-            Some((
-                Curve::Line(Line::through(from, to).ok()?),
-                Extent1d::new(0.0, 1.0)?,
-                true,
-            ))
-        })();
-        return Ok(plane);
+        return Ok(straight());
     }
     let tol = res.approx().mm();
     // The foot's uv; a spent budget or a set stop ends the build, an undecided foot is none
@@ -2061,7 +2512,10 @@ fn section(
     };
     let got = analytic::intersect(s, &se, cap, &ce, [Accuracy::ZERO; 2], res);
     let Closed::Solved(Intersection::Pieces { curves, .. }) = got else {
-        return Ok(None);
+        return Ok(match s {
+            Surface::Nurbs(_) if mitre => straight(),
+            _ => None,
+        });
     };
     // Each end's place on a piece: certified for a NURBS piece (a carried generator), under the
     // caller's budget and stop; a spent budget or a stop ends the build.
@@ -2277,16 +2731,19 @@ mod tests {
             &support,
             &cap,
             ends,
+            false,
             res,
             &mut Budget::unlimited(),
             &Stop::new(),
         );
         assert!(ok.is_ok(), "{ok:?}");
-        let spent = section(&support, &cap, ends, res, &mut Budget::new(0), &Stop::new());
+        let mut none = Budget::new(0);
+        let spent = section(&support, &cap, ends, false, res, &mut none, &Stop::new());
         assert!(matches!(spent, Err(InsertError::Exhausted(_))), "{spent:?}");
         let stop = Stop::new();
         stop.set();
-        let stopped = section(&support, &cap, ends, res, &mut Budget::unlimited(), &stop);
+        let mut budget = Budget::unlimited();
+        let stopped = section(&support, &cap, ends, false, res, &mut budget, &stop);
         assert!(matches!(stopped, Err(InsertError::Stopped)), "{stopped:?}");
     }
 
@@ -2343,8 +2800,10 @@ mod tests {
                     at,
                     normal: Vec3::new(0.0, 0.0, side),
                 },
-                cones: [wall, wall],
-                square: Vec3::new(0.0, 1.0, 0.0),
+                alike: Alike::Mirrored {
+                    cones: [wall, wall],
+                    square: Vec3::new(0.0, 1.0, 0.0),
+                },
             };
             let spine = Curve::Line(Line::new(at, along).unwrap());
             let on = m.station(&spine, 7e-6, 1e-6).unwrap();
@@ -2371,8 +2830,10 @@ mod tests {
                     at,
                     normal: Vec3::new(0.0, 0.0, side),
                 },
-                cones: [wall, wall],
-                square: Vec3::new(0.0, 1.0, 0.0),
+                alike: Alike::Mirrored {
+                    cones: [wall, wall],
+                    square: Vec3::new(0.0, 1.0, 0.0),
+                },
             };
             let from = Point3::new(7.5 - h / 8.0, 0.0, z);
             let spine = Curve::Line(Line::new(from, Vec3::new(0.125, 0.0, side)).unwrap());

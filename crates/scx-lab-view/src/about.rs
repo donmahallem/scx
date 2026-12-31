@@ -416,8 +416,18 @@ pub fn node_label(case: &Case, i: usize) -> String {
                 )
             };
             let swell = if l.limited { ", swell limited" } else { "" };
+            let rules = if l.saved {
+                ", by a saved loft's rules"
+            } else {
+                ""
+            };
+            let mut between = String::new();
+            for (_, p) in &l.through {
+                between += " through ";
+                between += &profile_about(p);
+            }
             format!(
-                "loft {} to {}{ends}{swell}",
+                "loft {}{between} to {}{ends}{swell}{rules}",
                 profile_about(a),
                 profile_about(b)
             )
@@ -459,6 +469,8 @@ pub fn node_label(case: &Case, i: usize) -> String {
             };
             format!("sheet {path}, w {}", num(s.width))
         }
+        Some(Node::Stitched(all)) => format!("{} sheets stitched", all.len()),
+        Some(Node::Thickened(t)) => format!("thicken {} and {}", num(t.out), num(t.inside)),
         Some(Node::Trim { .. }) => "trim".to_string(),
         Some(Node::Split { .. }) => "split".to_string(),
         Some(Node::Shell(s)) => format!("shell {}, {} open", num(s.wall), s.open.len()),

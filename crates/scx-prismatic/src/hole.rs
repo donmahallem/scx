@@ -51,9 +51,11 @@
 //!   narrower hole's opening is a notch across that face's edge or seam rather than an
 //!   opening inside it (a crease through the origin, a bore's seam on the axis): the face
 //!   meets that hole's rim, an edge it shares with a cylinder or cone about a line through
-//!   the origin (PF3800). A seam is not geometry, and a hole drilled first does not change
-//!   the result. A wall beside the hole has no piece of the face the datum sits on, so it
-//!   stays kept;
+//!   the origin (PF3800). So do the faces of a crease through the origin that were cut open there
+//!   by anything else, a square pilot say, where the opening is proved to close round the axis
+//!   (issue #1378).
+//!   A seam is not geometry, and a hole drilled first does not change the result. A wall
+//!   beside the hole has no piece of the face the datum sits on, so it stays kept;
 //! - every other lump is not the hole's (a plate across a gap, a body floating over the
 //!   entry face, a wall beside the hole standing on that face, a piece of the start face's
 //!   surface leaning with the axis, as a bore's far wall). It is kept: material
@@ -121,12 +123,13 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_planar::{Region, Segment};
-use scx_record::{ReadError, Record, Sink, Source, WriteError, tags};
+use scx_record::{ReadError, Record, Sink, Source, Tag as _, WriteError, tags};
 use scx_surface::{Surface, same_surface};
 
 use crate::cut::{CutCause, CutError, Order, Quantity, fail, size, span_along, subtract};
 use crate::error::Stage;
 use crate::exit::Featured;
+use crate::opening::faces_round;
 use crate::params::{Feature, Params};
 
 tags! {
@@ -237,24 +240,28 @@ impl Record for Hole {
     fn take<R: Source>(r: &mut R) -> Result<Self, ReadError> {
         let at = Frame::take(r)?;
         let kind = r.tag::<ShapeKind>()?;
-        let (a, b, c) = (r.f64()?, r.f64()?, r.f64()?);
+        let diameter = r.f64()?;
         let shape = match kind {
-            ShapeKind::Simple => Shape::Simple { diameter: a },
+            ShapeKind::Simple => {
+                r.unused_f64(ShapeKind::RECORD)?;
+                r.unused_f64(ShapeKind::RECORD)?;
+                Shape::Simple { diameter }
+            }
             ShapeKind::Counterbore => Shape::Counterbore {
-                diameter: a,
-                bore_diameter: b,
-                bore_depth: c,
+                diameter,
+                bore_diameter: r.f64()?,
+                bore_depth: r.f64()?,
             },
             ShapeKind::Countersink => Shape::Countersink {
-                diameter: a,
-                sink_diameter: b,
-                angle: c,
+                diameter,
+                sink_diameter: r.f64()?,
+                angle: r.f64()?,
             },
         };
         let depth = match r.tag::<DepthKind>()? {
             DepthKind::Blind => Depth::Blind(r.f64()?),
             DepthKind::Through => {
-                r.f64()?;
+                r.unused_f64(DepthKind::RECORD)?;
                 Depth::Through
             }
         };
@@ -1051,7 +1058,9 @@ struct SitsOn<'b> {
 /// - on the body (PF3801): the faces at the origin (a face, an edge's or a vertex's);
 /// - in its air (PF3234), the faces it would sit on but for a narrower hole: faces whose
 ///   surface holds the origin in one of their openings, or on the rim of a notch the narrower
-///   hole cuts across their edge or seam ([`on_rim`], PF3800).
+///   hole cuts across their edge or seam ([`on_rim`], PF3800); and the start faces whose opening
+///   closes round the axis where they are taken as one over the creases between them, whatever
+///   the shape of what was cut there ([`faces_round`], issue #1378).
 ///
 /// Empty for any other class.
 fn sits_on<'b>(
@@ -1068,6 +1077,8 @@ fn sits_on<'b>(
     let n = at.z().as_vec();
     let flat = zone / radius;
     let tol = Length::from_mm(zone);
+    // The faces of an opening in none of them: beside `near`, where they close round the axis.
+    let mut beside: Vec<Face<'b>> = Vec::new();
     let near: Vec<Face<'b>> = match class {
         PointClass::On(e) => faces_at(body, e)
             .into_iter()
@@ -1088,26 +1099,45 @@ fn sits_on<'b>(
                         .is_some()
                 {
                     near.push(face);
+                } else {
+                    beside.push(face);
                 }
             }
             near
         }
         _ => return Ok(Vec::new()),
     };
+    // How the face leans at the origin; `None` where its surface does not hold it.
+    let mut lean = |face: Face<'_>| {
+        let m = face_normal_at(body, face.id(), o, &mut budget, cx.stop).map_err(query)?;
+        Ok::<_, CutError>(m.map(|m| m.dot(n)))
+    };
     let mut on = Vec::new();
     for face in near {
-        // `None` where the face's surface does not hold the origin.
-        let Some(m) = face_normal_at(body, face.id(), o, &mut budget, cx.stop).map_err(query)?
-        else {
-            continue;
-        };
-        let lean = m.dot(n);
-        if lean < flat {
+        if let Some(lean) = lean(face)?.filter(|&l| l < flat) {
             on.push(SitsOn {
                 face,
                 across: lean >= -flat,
             });
         }
+    }
+    // perf: a normal read per body face, only on the enclosing path, and the walk only where a
+    // start face is cut open at the origin.
+    let mut opened = Vec::new();
+    for face in beside {
+        if lean(face)?.is_some_and(|l| l < -flat) {
+            opened.push(face);
+        }
+    }
+    if !opened.is_empty() {
+        let start = on.iter().filter(|s| !s.across).map(|s| s.face.id());
+        let start = start.chain(opened.iter().map(|f| f.id())).collect();
+        let round = faces_round(body, &start, at, &mut budget, cx.stop).map_err(query)?;
+        opened.retain(|f| round.contains(&f.id()));
+        on.extend(opened.into_iter().map(|face| SitsOn {
+            face,
+            across: false,
+        }));
     }
     Ok(on)
 }

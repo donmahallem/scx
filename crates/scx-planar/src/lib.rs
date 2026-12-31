@@ -50,7 +50,8 @@
 //!   (PF5069);
 //! - [`loop_corner`]: where a loop's moved arcs and lines meet again at a corner, and what closes
 //!   one that opens; [`rolling_circle`]: where a circle rolled along a closed path cuts into the
-//!   curve it traces; [`circle_points`]: which points place a circle or a line best (PF5074).
+//!   curve it traces; [`circle_points`]: which points place a circle or a line best (PF5074);
+//! - [`stretches_left`]: what is left of a straight side when segments on its line are taken out.
 //!
 //! Every decision is exact or certified: lines by the exact orientation sign, arcs by
 //! intervals rounded outward over the band of radii an arc's two ends allow. There is no
@@ -73,6 +74,8 @@ pub mod control_spline;
 mod cross;
 mod curve_regions;
 mod drawn;
+mod drawn_lines;
+mod drawn_touches;
 mod ellipse_arc;
 mod erode;
 pub mod error;
@@ -110,7 +113,9 @@ mod slab_fill;
 mod sources;
 pub mod spline;
 mod stack;
+mod stretches;
 pub mod tidy;
+mod touch_gap;
 mod touch_split;
 mod transform;
 mod winding;
@@ -139,8 +144,10 @@ pub use cross::{
 };
 pub use curve_regions::{
     CurveRegion, CurveRegions, CurveRegionsError, region_of_curves, regions_in_frame,
+    regions_in_frame_paid,
 };
 pub use drawn::{Drawn, LobeJoint, LobeRay};
+pub use drawn_lines::{LineEnd, LinedStep, LinedWalks, LinesFault, MAX_LINE_PAIRS, outline_region};
 pub use ellipse_arc::{EllipseArc2, EllipseArcError};
 pub use erode::{ErodeError, Eroded, eroded, eroding_copies};
 pub use error::{Degenerate, LoopId, PlanarError, SegmentRef};
@@ -154,7 +161,7 @@ pub use general::{
 pub use join::{
     Chain, EndRef, Join, JoinError, Joined, Member, PieceEnd, Simplified, join, simplify,
 };
-pub use loop_crossing::{LoopCrossing, loop_crossing};
+pub use loop_crossing::{LoopCrossing, loop_crossing, loop_crossing_wider};
 pub use loop_offset::{LoopOffsetError, offset_loop};
 pub use loose::LooseFault;
 pub use nurbs_segments::{NurbsSegmentsError, nurbs_segments};
@@ -175,7 +182,9 @@ pub use reach::{ReachError, reach_lower, reach_lower_along};
 pub use recognition::{
     DirectedEllipseArc, LoopCircle, LoopEllipse, conic_ellipse, loop_circle, loop_ellipse,
 };
-pub use region::{InnerLine, Loop, Place, Polycurve, Region, touching_pairs};
+pub use region::{
+    InnerLine, Loop, Place, Polycurve, Region, loops_hold, separation_error, touching_pairs,
+};
 pub use scx_num::frame::Sense;
 pub use scx_profile::{
     Bezier, H2, Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, MAX_EXTENT_PIECES, ProfileError,
@@ -199,10 +208,12 @@ pub use sketch_projection::{
 pub use slab_fill::{MAX_SLAB_EDGES, SlabFillError};
 pub use sources::{GivenPiece, SourceMap};
 pub use stack::{Directed, Stack, StackCorner, StackSource};
+pub use stretches::stretches_left;
 pub use transform::{
     chord_coordinates, scale_point, scale_value, scaled_axis, scaled_positive, transform_anchor,
     transformed_point,
 };
 pub use winding::{
     orientation as loop_orientation, signed_area as loop_signed_area, winding as loop_winding,
+    winding_paid as loop_winding_paid,
 };

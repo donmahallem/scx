@@ -9,7 +9,9 @@
 //! - [`read::model`]: the bodies, checked by `scx-step`'s build, their identifiers and the part's
 //!   PMI from a document of any system.
 //! - [`read::results`]: measured characteristics, each with its value in mm or radians, its
-//!   verdict and the requirement it answers.
+//!   verdict and the requirement it answers. The devices permitted by the item, those
+//!   used by the reading and its manufacturing process are separate local links.
+//!   A simple study keeps its reported status apart from the availability of its inputs.
 //! - [`read::item_document`]: supply documents to [`read::Results::resolve_external_items`]
 //!   to check each external characteristic item's kind against its measurement.
 //! - [`read::plan_document`]: supply documents to [`read::PlanReference::resolve`] to check

@@ -56,6 +56,7 @@ impl Written {
         name: &str,
         stop: &Stop,
     ) -> Result<(File, File, Provenance), WriteError> {
+        let has_scans = !self.scans.is_empty();
         let (File { exchange: ex, text }, provenance) = self.into_parts();
         // The two files have texts of their own.
         drop(text);
@@ -102,11 +103,11 @@ impl Written {
         name.clone_into(&mut model.name);
         let mut part = member(&model, points, "4;1");
         part.anchor = Some(anchor);
-        let emit = |exchange| -> Result<File, WriteError> {
-            let text = scx_p21::write(&exchange)?;
-            Ok(File { exchange, text })
-        };
-        Ok((emit(root)?, emit(part)?, provenance))
+        // A scan stays in the model. Only individual Cartesian points move.
+        let stopped = || stop.is_set();
+        let model = File::from_exchange(root, has_scans, &stopped)?;
+        let points = File::from_exchange(part, false, &stopped)?;
+        Ok((model, points, provenance))
     }
 }
 
@@ -450,6 +451,10 @@ struct Split<'a, 'b> {
     opts: WriteOptions,
     /// The primitives of all files: a part's go in its own, the others in the structure file.
     primitives: &'b BTreeMap<(usize, usize), super::Solid>,
+    /// Sweeps follow the same part as primitives. Each shares its original exchange.
+    sweeps: &'b BTreeMap<(usize, usize), super::Sweep>,
+    /// Trees too.
+    trees: &'b BTreeMap<(usize, usize), super::Tree>,
     /// Only the structure file has paths. Borrow them until writing that file.
     occurrence_styles: &'b [super::OccurrenceStyle],
     /// The meshes of all files.
@@ -558,6 +563,8 @@ impl<'a, 'b> Split<'a, 'b> {
                 item_validation: opts.item_validation,
                 face_names: opts.face_names.clone(),
                 primitives: BTreeMap::new(),
+                sweeps: BTreeMap::new(),
+                trees: BTreeMap::new(),
                 occurrence_styles: Vec::new(),
                 meshes: Vec::new(),
                 scans: Vec::new(),
@@ -567,6 +574,8 @@ impl<'a, 'b> Split<'a, 'b> {
                 nets: Vec::new(),
             },
             primitives: &opts.primitives,
+            sweeps: &opts.sweeps,
+            trees: &opts.trees,
             occurrence_styles: &opts.occurrence_styles,
             meshes: &opts.meshes,
             scans: &opts.scans,
@@ -634,6 +643,14 @@ impl<'a, 'b> Split<'a, 'b> {
         own.primitives = gather(asked, stopped, |(&(_, body), &solid)| {
             Some(((0, body), solid))
         })?;
+        let asked = self.sweeps.range((pi, 0)..=(pi, usize::MAX));
+        own.sweeps = gather(asked, stopped, |(&(_, body), sweep)| {
+            Some(((0, body), sweep.clone()))
+        })?;
+        let asked = self.trees.range((pi, 0)..=(pi, usize::MAX));
+        own.trees = gather(asked, stopped, |(&(_, body), tree)| {
+            Some(((0, body), tree.clone()))
+        })?;
         own.face_names.retain(|n| n.part == pi);
         for n in &mut own.face_names {
             n.part = 0;
@@ -689,6 +706,12 @@ impl<'a, 'b> Split<'a, 'b> {
         own.primitives = gather(self.primitives, stopped, |(&at, &solid)| {
             (!self.external.contains_key(&at.0)).then_some((at, solid))
         })?;
+        own.sweeps = gather(self.sweeps, stopped, |(&at, sweep)| {
+            (!self.external.contains_key(&at.0)).then(|| (at, sweep.clone()))
+        })?;
+        own.trees = gather(self.trees, stopped, |(&at, tree)| {
+            (!self.external.contains_key(&at.0)).then(|| (at, tree.clone()))
+        })?;
         own.face_names.clear();
         // An assembly's is in the structure file, as the views of the whole are.
         own.drawn.retain(|d| !self.external.contains_key(&d.part));
@@ -743,6 +766,7 @@ impl Held<'_> {
                 Omitted::Scan { scan, .. } => *scan = self.scan(*scan),
                 Omitted::Mesh { mesh, .. }
                 | Omitted::MeshLink { mesh }
+                | Omitted::UnresolvedMeshLink { mesh, .. }
                 | Omitted::MeshValue {
                     mesh: Some(mesh), ..
                 } => *mesh = self.mesh(*mesh),
@@ -760,6 +784,11 @@ impl Held<'_> {
             },
             WriteError::Scan { scan, cause } => WriteError::Scan {
                 scan: self.scan(scan),
+                cause,
+            },
+            WriteError::ScanCloud { scan, cloud, cause } => WriteError::ScanCloud {
+                scan: self.scan(scan),
+                cloud,
                 cause,
             },
             WriteError::Mesh { mesh, cause } => WriteError::Mesh {

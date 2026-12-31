@@ -117,13 +117,16 @@ use scx_num::units::{Accuracy, Length, coincident};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_ssi::general::March;
-use scx_surface::Surface;
-use scx_surface::blend::{Section, Size};
+use scx_surface::blend::{RailError, Section, Size};
+use scx_surface::{Flaw, Surface};
 
-use crate::{InsertError, MadeBlend, MadeCorner, MadeFace};
+use crate::{InsertError, MadeBlend, MadeCorner, MadeFace, PlanError, TraceError};
 
 mod rings;
-use rings::{Meter, Passed, inside_out};
+mod wall;
+pub(crate) use rings::Meter;
+use rings::{Passed, inside_out};
+use wall::Wall;
 
 /// The new face that breaks through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,16 +603,18 @@ fn swallowed(
     };
     let by_blend = bounded(blended.iter().map(|l| l.record().clone()).collect());
     let rec = face.record();
-    let uses_of = |e: EdgeId| {
-        let uses = rec.loops.iter().flat_map(|l| &l.uses);
-        uses.filter(|u| u.edge == e).count()
-    };
+    // Count once, including all uses of slit and seam edges. Reading every
+    // loop again for each probe makes a partially selected plate quadratic.
+    let mut counts = BTreeMap::<EdgeId, usize>::new();
+    for u in rec.loops.iter().flat_map(|l| &l.uses) {
+        *counts.entry(u.edge).or_default() += 1;
+    }
+    let uses_of = |e: EdgeId| counts.get(&e).copied().unwrap_or_default();
     let seam = |e: EdgeId| uses_of(e) == 2 && !scx_brep::seam::is_slit(&rec.surface, &rec.loops, e);
     for l in &rest {
         // loops that bound a region only with another (two rings of a tube with no seam) are
         // asked with every loop but this one
-        let others = face.loops().filter(|o| o.index() != l.index());
-        let with_others = bounded(others.map(|o| o.record().clone()).collect());
+        let mut with_others = None;
         for (i, u) in l.uses().filter(|u| !seam(u.edge().id())).enumerate() {
             let once = uses_of(u.edge().id()) == 1;
             let told = once && matches!(u.edge().shape(), EdgeShape::Curve { .. });
@@ -623,9 +628,15 @@ fn swallowed(
             let ats = (i == 0).then_some(start).into_iter().chain(middle);
             for at in ats {
                 let at = held(face.surface(), at, zone);
-                let side = by_blend
-                    .contains_uv(at)
-                    .or_else(|| with_others.contains_uv(at));
+                let side = by_blend.contains_uv(at).or_else(|| {
+                    // Only an undecided place needs the remaining loops.
+                    // Keep the original loop order for the winding test.
+                    let all = with_others.get_or_insert_with(|| {
+                        let others = face.loops().filter(|o| o.index() != l.index());
+                        bounded(others.map(|o| o.record().clone()).collect())
+                    });
+                    all.contains_uv(at)
+                });
                 if side == Some(UvSide::Outside)
                     && !beside(face.surface().point(at), &blended, new, zone, budget, stop)?
                 {
@@ -734,6 +745,35 @@ pub(crate) fn room(
             }
         }
     }
+    let mut flats = wall::Flats::default();
+    for m in made.iter().filter(|m| chord(m).is_some()) {
+        crate::insert::spend(budget, cx.stop)?;
+        let Some(face) = out.face(m.face()) else {
+            continue;
+        };
+        if let Some(t) = creased(m, face, budget)? {
+            let cause = TraceError::Rail {
+                edge: m.edge(),
+                cause: RailError::KnotLine { t: [t, t] },
+            };
+            let ask = m.ask();
+            return Err(InsertError::Plan(PlanError::Trace { ask, cause }));
+        }
+        match wall::wall(
+            out,
+            face,
+            zone,
+            &mut flats,
+            &mut Meter::new(budget, cx.stop),
+        )? {
+            Wall::Stands => {}
+            Wall::Gone => return Err(InsertError::too_large(m.edge(), 0.0)),
+            Wall::Doubt => {
+                cx.scratch
+                    .rest_on_at(Owed::ChamferWall, Some(Entity::Face(face.id())));
+            }
+        }
+    }
     breaks(out, changes, made, corners, budget, cx)
 }
 
@@ -809,6 +849,34 @@ pub(crate) fn cross_beside(
 const fn spent(budget: &Budget) -> InsertError {
     InsertError::Exhausted(Exhausted {
         limit: budget.limit(),
+    })
+}
+
+/// The size of the chamfer `m` is the face of; `None` for any other section.
+fn chord(m: &MadeFace) -> Option<&Size> {
+    match m.blend() {
+        MadeBlend::Rolled(b) if b.section() == Section::Chord => Some(b.size()),
+        _ => None,
+    }
+}
+
+/// The knot at which the face of a chamfer by a radius creases (row `PF11724`): the ball's foot
+/// turns where a wall's curvature jumps, and the chord with it, inside one face. An arc, tangent to
+/// the wall at its foot, does not.
+// perf: PF11724: for a chamfer by a radius alone, a read of its net's knots; iso lines only at a
+// knot repeated its degree
+fn creased(m: &MadeFace, face: Face<'_>, budget: &mut Budget) -> Result<Option<f64>, InsertError> {
+    if !matches!(chord(m), Some(Size::Constant(_))) {
+        return Ok(None);
+    }
+    let Some(net) = face.surface().net() else {
+        return Ok(None);
+    };
+    // its knots are no more than its poles and its degrees
+    budget.charge(1 + net.points().points().len() as u64)?;
+    Ok(match scx_surface::crease(net) {
+        Some(Flaw::Crease { knot, .. }) => Some(knot),
+        _ => None,
     })
 }
 
@@ -1156,7 +1224,7 @@ type Crossings = (Vec<Finding>, Vec<((FaceId, FaceId), bool)>);
 
 /// The pair `u` leaves undecided, and whether for the budget it was asked with
 /// ([`Why::Exhausted`]: a larger one grants it more).
-fn left_open(u: &Undecided) -> Option<((FaceId, FaceId), bool)> {
+pub(crate) fn left_open(u: &Undecided) -> Option<((FaceId, FaceId), bool)> {
     match *u {
         Undecided::FacesCross { a, b, why, .. } | Undecided::ShellsTouch { a, b, why, .. } => {
             Some(((a, b), why == Why::Exhausted))
@@ -1642,6 +1710,34 @@ mod tests {
                 "turn {turn}: {said:?}"
             );
             assert_eq!(owing, walls, "turn {turn}");
+            // review 1384V: whatever the grant, a pair left open for want of it says so, among the far
+            // pairs and the partners alike, and is never one the test could not decide
+            let all: Vec<_> = pairs.keys().copied().collect();
+            for (far, partners) in [(&all[..], &[][..]), (&[][..], &all[..])] {
+                let ask = |grant: u64| {
+                    let (mut budget, go) = (Budget::new(grant), Stop::new());
+                    let got = far_crossings(out, far, partners, March::PROVED, &mut budget, &go);
+                    (got.unwrap(), budget.used())
+                };
+                let (got, whole) = ask(u64::MAX);
+                assert!(got.0.is_empty() && got.1.is_empty(), "turn {turn}: {got:?}");
+                let step = usize::try_from(whole / 24 + 1).unwrap();
+                let mut lost = 0;
+                for grant in (0..whole).step_by(step).chain([whole - 1]) {
+                    let ((found, open), _) = ask(grant);
+                    assert!(found.is_empty(), "turn {turn}, {grant}: {found:?}");
+                    assert!(open.iter().all(|o| o.1), "turn {turn}, {grant}: {open:?}");
+                    lost += open.len();
+                }
+                assert!(lost >= all.len(), "turn {turn}: {lost}");
+                // and the check of the whole blend: the budget's end, or its answer at any grant
+                for grant in (0..4 * whole).step_by(4 * step) {
+                    let (said, owing) = owed(Budget::new(grant));
+                    let known = matches!(said, Ok(()) | Err(InsertError::Exhausted(_)));
+                    assert!(known, "turn {turn}, {grant}: {said:?}");
+                    assert!(owing.is_subset(&walls), "turn {turn}, {grant}: {owing:?}");
+                }
+            }
         }
     }
 

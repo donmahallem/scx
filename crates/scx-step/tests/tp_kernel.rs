@@ -1061,14 +1061,16 @@ fn hollow_can_with_its_lid_at(lid_z: f64) -> Exchange {
 /// the option it comes in as its bottom and wall, the lid left out and named, their area
 /// exact; the existing patch closes the can again at the rim, a solid of the can's volume.
 /// Row PF2029: the size limit on an edge's gap (`GapPastBody`, PF1659) holds a raise, not
-/// the file's own accuracy. The can's lid 0.05 mm above its rim is past what a can 17 mm
-/// across carries as a raise (0.05 x 1000 > 17.3), and is refused where the file states
-/// 1e-7 mm; where the file states 0.1 mm, every entity is asserted only to that, the gap is
-/// within it, no raise is made, and the can is built (as the pin builds it): the rim records
-/// the gap as its accuracy, and the volume lies between the two readings of the lid.
+/// the file's own accuracy. The can's lid 0.4 mm above its rim is past what a can 17.32 mm
+/// across carries as a raise (a fiftieth of it, 0.346 mm: #3236), and is refused where the file
+/// states 1e-7 mm; where the file states 0.5 mm, every entity is asserted only to that, the gap
+/// is within it, no raise is made, and the can is built (as the pin builds it): the rim records
+/// the gap as its accuracy, and the volume lies between the two readings of the lid. A lid
+/// 0.05 mm above it is within the raise too: a solid with the raise and its warning where the
+/// file states 1e-7 mm, and with neither where it states 0.1 mm.
 #[test]
 fn a_gap_within_the_files_uncertainty_is_not_held_to_the_bodys_size() {
-    let fine = imported(&can_within(10.05, 1e-7));
+    let fine = imported(&can_within(10.4, 1e-7));
     assert!(
         matches!(
             fine.unbuilt.first().map(|u| &u.why),
@@ -1077,16 +1079,32 @@ fn a_gap_within_the_files_uncertainty_is_not_held_to_the_bodys_size() {
         "{:?}",
         fine.unbuilt
     );
-    let coarse = imported(&can_within(10.05, 0.1));
-    assert!(coarse.unbuilt.is_empty(), "{:?}", coarse.unbuilt);
-    let b = &coarse.built[0];
-    assert!(b.raised.is_empty(), "{:?}", b.raised);
-    let v = vol(b);
-    // 25 pi x 10 at the rim, 25 pi x 10.05 at the lid's plane.
-    assert!(
-        (250.0 * PI - 1e-6..=251.25 * PI + 1e-6).contains(&v),
-        "volume {v}"
-    );
+    // 25 pi x 10 at the rim, 25 pi x `lid` at the lid's plane.
+    let between = |b: &Built, lid: f64| {
+        let v = vol(b);
+        let (rim, top) = (250.0 * PI - 1e-6, 25.0 * PI * lid + 1e-6);
+        assert!((rim..=top).contains(&v), "volume {v}");
+    };
+    for (lid, stated) in [(10.4, 0.5), (10.05, 0.1)] {
+        let coarse = imported(&can_within(lid, stated));
+        assert!(coarse.unbuilt.is_empty(), "{:?}", coarse.unbuilt);
+        let b = &coarse.built[0];
+        assert!(b.raised.is_empty(), "{:?}", b.raised);
+        assert!(!warned(b), "{:?}", b.notes);
+        between(b, lid);
+    }
+    let near = imported(&can_within(10.05, 1e-7));
+    assert!(near.unbuilt.is_empty(), "{:?}", near.unbuilt);
+    let b = &near.built[0];
+    assert!(b.raised.iter().any(|r| r.entity == 35), "{:?}", b.raised);
+    assert!(warned(b), "{:?}", b.notes);
+    between(b, 10.05);
+}
+
+/// Whether `b`'s notes name the rim at the can's lid as an edge with a wide gap (#3236).
+fn warned(b: &Built) -> bool {
+    let rim = |n: &scx_step::Note| matches!(n, scx_step::Note::WideGap { edge: 35, .. });
+    b.notes.iter().any(rim)
 }
 
 /// Row PF2870: a face built alone for a refused body's sheet is held to the body's size,
@@ -1251,43 +1269,48 @@ fn a_vertex_off_its_curves_does_not_widen_the_body() {
 }
 
 /// SolidCraft `faces_with_too_many_bounds_are_refused` (row PF5012): a face listing its one
-/// loop 100000 times is refused before any bound is read (the pin's `MAX_BOUNDS`), and left out
-/// of the solid read as surfaces; the can's faces come in.
+/// loop 100001 times is refused before any bound is read (the pin's `MAX_BOUNDS`), and left out
+/// of the solid read as surfaces; the can's faces come in. So is one that lists it 100000 times: a
+/// face may have that many bounds, but the file lists far fewer edges than they would take.
 #[test]
 fn a_face_with_too_many_bounds_is_left_out() {
-    let bounds = vec!["#900001"; 100_000].join(",");
-    let extra = format!(
-        "#900000=ADVANCED_FACE('',({bounds}),#900010,.T.);\n#900001=FACE_OUTER_BOUND('',#900002,.T.);\n\
+    for times in [scx_step::MAX_BOUNDS, scx_step::MAX_BOUNDS + 1] {
+        let bounds = vec!["#900001"; times].join(",");
+        let extra = format!(
+            "#900000=ADVANCED_FACE('',({bounds}),#900010,.T.);\n#900001=FACE_OUTER_BOUND('',#900002,.T.);\n\
          #900002=EDGE_LOOP('',(#900003));\n#900003=ORIENTED_EDGE('',*,*,#900004,.T.);\n\
          #900004=EDGE_CURVE('',#900005,#900005,#900007,.T.);\n#900005=VERTEX_POINT('',#900006);\n\
          #900006=CARTESIAN_POINT('',(0.,0.,0.));\n#900007=LINE('',#900006,#900008);\n\
          #900008=VECTOR('',#900009,1.);\n#900009=DIRECTION('',(1.,0.,0.));\n\
          #900010=PLANE('',#900011);\n#900011=AXIS2_PLACEMENT_3D('',#900006,#900012,#900009);\n\
          #900012=DIRECTION('',(0.,0.,1.));\n"
-    );
-    let shell = "#21=CLOSED_SHELL('',(#15,#20,#45));";
-    let text = can_data(10.0, 1e-7);
-    assert_eq!(text.matches(shell).count(), 1);
-    let text = text.replace(shell, "#21=CLOSED_SHELL('',(#900000,#15,#20,#45));") + &extra;
-    let imp = imported_as_surfaces(&exchange(&text));
-    assert!(imp.unbuilt.is_empty(), "{:?}", imp.unbuilt);
-    let s = imp.built[0].surfaces.as_ref().unwrap();
-    assert_eq!(s.left_out.len(), 1, "{:?}", s.left_out);
-    assert_eq!(s.left_out[0].entity, 900_000);
-    let why = &s.left_out[0].why;
-    assert_eq!(
-        why,
-        &BuildError::Malformed(Box::new(scx_p21::P21Error::Exhausted(
-            scx_p21::Limit::TooManyItems {
-                id: 900_000,
-                what: scx_p21::error::Counted::Bounds,
-                count: 100_000,
-                limit: scx_step::MAX_BOUNDS,
-            }
-        )))
-    );
-    assert!(why.to_string().contains("100000 bounds"), "{why}");
-    assert_eq!(imp.built[0].faces.len(), 3);
+        );
+        let shell = "#21=CLOSED_SHELL('',(#15,#20,#45));";
+        let text = can_data(10.0, 1e-7);
+        assert_eq!(text.matches(shell).count(), 1);
+        let text = text.replace(shell, "#21=CLOSED_SHELL('',(#900000,#15,#20,#45));") + &extra;
+        let imp = imported_as_surfaces(&exchange(&text));
+        assert!(imp.unbuilt.is_empty(), "{:?}", imp.unbuilt);
+        let s = imp.built[0].surfaces.as_ref().unwrap();
+        assert_eq!(s.left_out.len(), 1, "{:?}", s.left_out);
+        assert_eq!(s.left_out[0].entity, 900_000);
+        let scx_p21::P21Error::Exhausted(scx_p21::Limit::TooManyItems {
+            id, what, count, ..
+        }) = (match &s.left_out[0].why {
+            BuildError::Malformed(why) => &**why,
+            why => panic!("{why}"),
+        })
+        else {
+            panic!("{}", s.left_out[0].why);
+        };
+        assert_eq!(*count, times);
+        if times > scx_step::MAX_BOUNDS {
+            assert_eq!((*id, *what), (900_000, scx_p21::error::Counted::Bounds));
+        } else {
+            assert_eq!(*what, scx_p21::error::Counted::Uses);
+        }
+        assert_eq!(imp.built[0].faces.len(), 3);
+    }
 }
 
 /// A block 0.08 by 0.06 by 0.005 mm in a file that states 0.01 mm, each face's plane

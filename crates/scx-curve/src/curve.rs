@@ -296,6 +296,20 @@ impl Chord {
 }
 
 impl Curve {
+    /// How many numbers and points this curve is stored in, 1 for a kind of a few: what a caller
+    /// that compares it, or goes through all of it, pays for.
+    #[must_use]
+    pub fn stored_len(&self) -> usize {
+        match self {
+            Self::Nurbs(n) => n.knots().len() + n.points().len(),
+            Self::Line(_)
+            | Self::Circle(_)
+            | Self::Ellipse(_)
+            | Self::Parabola(_)
+            | Self::Hyperbola(_) => 1,
+        }
+    }
+
     /// The parameter's domain: [`ParamDomain::Unbounded`] for a line, a parabola and a
     /// hyperbola, [`ParamDomain::TURN`] for a circle and an ellipse, [`ParamDomain::Bounded`] by its knots for a NURBS
     /// curve.
@@ -505,6 +519,19 @@ impl Curve {
         self.jet_over::<Ivl, 1>(Ivl::new(a, b), Approach::Above)
     }
 
+    /// How many spans of a NURBS curve [`Curve::enclose_over`] and [`Curve::enclose_jet_over`] read at most
+    /// over `[a, b]`, `a <= b`, repeated knots counted each; 1 for any other curve. A search of the knots, so
+    /// a caller can pay for the reading before it.
+    #[must_use]
+    pub fn spans_over(&self, a: f64, b: f64) -> usize {
+        let Self::Nurbs(n) = self else {
+            return 1;
+        };
+        let knots = n.knots();
+        let past = knots.partition_point(|&k| k <= a);
+        1 + knots.partition_point(|&k| k < b).saturating_sub(past)
+    }
+
     /// [`Curve::jet_over`] from above over `t`, met, where `t` is wider than a point and the
     /// curve is a NURBS curve, with the control hulls: the point and first derivative with
     /// [`Curve::enclose_jet_over`]'s, and each higher derivative with the hull of that
@@ -688,6 +715,24 @@ fn held_by(n: &NurbsCurve<2>, at: core::ops::Range<usize>) -> [Option<f64>; 2] {
 }
 
 impl Curve2 {
+    /// How many numbers and points this curve is stored in, as [`Curve::stored_len`]: of one
+    /// through a chart ([`OnChart`]), the 3-D curve's.
+    #[must_use]
+    pub fn stored_len(&self) -> usize {
+        match self {
+            Self::Nurbs(n) => n.knots().len() + n.points().len(),
+            Self::OnChart(on) => 1 + on.curve().stored_len(),
+            Self::Line(_)
+            | Self::Circle(_)
+            | Self::Ellipse(_)
+            | Self::Parabola(_)
+            | Self::Hyperbola(_)
+            | Self::AngleLine(_)
+            | Self::AngleWave(_)
+            | Self::BoostLine(_) => 1,
+        }
+    }
+
     /// The line this curve is, by the same parameter, as [`Curve::as_line`]: a
     /// [`Curve2::Line`] as it is, or a NURBS curve of degree 1 with two control points of one
     /// weight (a recorded pcurve's straight piece). `None` for every other curve, and for two

@@ -71,6 +71,7 @@ owed_kinds! {
     ShapeSamples = 115, "shape_samples", "solidcore::nurbs::crv_nurb::Curve::get_type", pending;
     ChordArrangement = 125, "chord_arrangement", "solidcore::prism::profile::flat_pieces", pending;
     SurfaceShapeSamples = 116, "surface_shape_samples", "solidcore::nurbs::srf_nurb::Surface::surface_type", pending;
+    BendRolled = 131, "bend_rolled", "none", decision;
     SizeSamples = 132, "size_samples", "solidcore::nurbs::nurbs_srf::compute_surf_constants", pending;
     MeetingOverlapSampled = 133, "meeting_overlap_sampled", "solidcore::curve::curve::p6::Curve::global_coincidence_checker", pending;
     NetSpanFloor = 134, "net_span_floor", "solidcore::blend::fillet_section::certificate::gn_certify_span_reusing", pending;
@@ -194,6 +195,7 @@ owed_kinds! {
     OwnEdgeCross = 66, "own_edge_cross", "none", decision;
     ChamferAlong = 67, "chamfer_along", "none", pending;
     KeptSpan = 240, "kept_span", "none", pending;
+    RailWayRound = 140, "rail_way_round", "none", pending;
     StationAxis = 72, "station_axis", "crates/kernel-solidcore/src/loft_rails.rs::unfolded", pending;
     TraceAlongKnot = 19, "trace_along_knot", "solidcore::blend::fillet_section::station::feet_on_knots", pending;
     WallReading = 207, "wall_reading", "solidcore::query::offset_wall::read_wall", pending;
@@ -251,4 +253,12 @@ owed_kinds! {
     WallBeside = 127, "wall_beside", "none", pending;
     RuledStripClear = 120, "ruled_strip_clear", "crates/kernel/src/surface_ruled.rs::crossed_face_loops", pending;
     RimsApart = 128, "rims_apart", "none", pending;
+    ChamferWall = 138, "chamfer_wall", "none", pending;
+    FeetOnRim = 149, "feet_on_rim", "none", decision;
+    RingRodSide = 148, "ring_rod_side", "none", pending;
+    RingRodNet = 229, "ring_rod_net", "none", pending;
+    SetsTouch = 235, "sets_touch", "none", pending;
+    RoundWidth = 126, "round_width", "none", pending;
+    PassedCorner = 239, "passed_corner", "none", pending;
+    InnerMeetings = 182, "inner_meetings", "none", pending;
 }

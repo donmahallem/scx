@@ -14,7 +14,7 @@ use core::f64::consts::PI;
 
 use scx_blend::{BlendAsk, Chamfer, Size, blend};
 use scx_brep::{Brep, FaceId};
-use scx_make::loft::{Leave, LeaveRule, Loft, LoftEnd, loft};
+use scx_make::loft::{Leave, LeaveRule, Loft, LoftEnd, LoftRules, loft};
 use scx_num::budget::{Budget, Stop};
 use scx_num::fmath::{acos, atan, cos, sin, tan};
 use scx_num::frame::Frame;
@@ -153,7 +153,7 @@ fn lofted_post(leave: [f64; 2]) -> Brep {
             strength: 1.0,
         })
     };
-    let how = Loft::new()
+    let how = Loft::new(LoftRules::as_saved())
         .with_ends(end(leave[0]), end(leave[1]))
         .with_leave_rule(LeaveRule::ControlPoints);
     let sections = [
@@ -272,9 +272,25 @@ fn a_hollowed_cylinders_rim_is_rounded_by_one_torus() {
 
 /// The four edges of two crossed cylinders' common part, which meet at two points in fours
 /// (#32). An edge of an angle between 90 and 180 degrees loses at most (1 - pi/4) r^2 a unit
-/// of length.
+/// of length. The volumes are solidcore's too, to 1e-3.
 #[test]
-fn the_common_part_of_two_crossed_cylinders_is_rounded_along_all_its_edges() {
+fn the_common_part_of_two_crossed_cylinders_is_rounded_by_6() {
+    crossed_cylinders_rounded_by(6.0, 41_874.303_7);
+}
+
+/// As [`the_common_part_of_two_crossed_cylinders_is_rounded_by_6`].
+#[test]
+fn the_common_part_of_two_crossed_cylinders_is_rounded_by_7() {
+    crossed_cylinders_rounded_by(7.0, 41_585.089_9);
+}
+
+/// As [`the_common_part_of_two_crossed_cylinders_is_rounded_by_6`].
+#[test]
+fn the_common_part_of_two_crossed_cylinders_is_rounded_by_8() {
+    crossed_cylinders_rounded_by(8.0, 41_249.968_5);
+}
+
+fn crossed_cylinders_rounded_by(r: f64, want: f64) {
     let b = common(
         &post([0.0; 3], 20.0, 40.0),
         &rod(&frame([-20.0, 0.0, 20.0], X, Y), 20.0, 40.0),
@@ -289,10 +305,10 @@ fn the_common_part_of_two_crossed_cylinders_is_rounded_along_all_its_edges() {
         })
         .map(scx_brep::Edge::id)
         .collect();
-    let r = 8.0;
     let o = quick::round(&b, &all, r).unwrap();
     let (got, least) = (vol(&o), start - (1.0 - 0.25 * PI) * r * r * 305.62);
     assert!(got < start && got > least, "{got}, at least {least}");
+    assert!((got - want).abs() < 1e-3, "{got}, not {want}");
     assert_eq!(o.faces().count(), 8);
     quick::sound("rounded", &o);
 }

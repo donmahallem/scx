@@ -10,10 +10,14 @@
 //! empty), so a count larger than the input left is [`Truncated`](ReadCause::Truncated)
 //! before anything is allocated.
 
+use scx_num::budget::{Budget, Stop};
 use scx_num::units::Resolution;
 
 use crate::error::{ReadCause, ReadError, WriteCause, WriteError};
 use crate::tag::{SlotKind, Tag};
+
+/// The most items a read makes room for on a count's word alone.
+pub(crate) const ROOM: usize = 1024;
 
 /// The format version this crate writes, and the newest it reads (63 §7.2). Adding a record
 /// kind or a field is a new version (01 §7.4). Decoding that depends on the version is a
@@ -165,7 +169,17 @@ use crate::tag::{SlotKind, Tag};
 /// - 37: adds the blend size tag 11, `angled` (row PF9077: a chamfer's distance and angle held at
 ///   every station, `Size::Angled`): the distance, the angle and which support they are held at.
 ///   Earlier versions wrote none, so their layout is the same.
-pub const FORMAT_VERSION: u16 = 37;
+/// - 38: adds the runs of crossings noted at a body's vertices (`Vertex::crossing_runs`, #652):
+///   last, a list of each such vertex's index and its runs, each the point, the two cylinder walls
+///   and how far their crossing runs beside the point where they are also tangent. The sixth
+///   version whose body layout differs: an earlier body has no list and reads with none.
+/// - 39: adds the fullness tag 2, `lead_in` (`Fullness::LeadIn`), then the lead-in's length. Earlier
+///   versions wrote none, so their layout is the same.
+/// - 40: adds the fullness tags 3 and 4, `equal_area_held` and `unimodal_held` (`Fullness::EqualArea`
+///   and `Fullness::Unimodal`, held in between their supports, #3382). Tags 0 and 1 are the sections
+///   scx up to 0.6.0 defined, in every version, this one too (`Fullness::Saved`): a body saved then
+///   keeps them when it is saved again. The layout is the same.
+pub const FORMAT_VERSION: u16 = 40;
 
 /// Versions below [`FORMAT_VERSION`] this reader does not know, none of them ever written: 29 (set
 /// aside for row PF1992, whose format is 34) and 32 (row PF7730) stay unused, and 30 is reserved for
@@ -401,6 +415,8 @@ pub trait Source {
     fn line(&mut self);
     /// The record is over: refuse anything after it ([`ReadCause::Trailing`]).
     fn finish(self) -> Result<(), ReadError>;
+    /// The budget and the stop flag a value proved or fitted again on reading works within.
+    fn work(&mut self) -> (&mut Budget, &Stop);
 
     /// Read a top-level record's header: `magic`, then the version, refused when it is 0
     /// or newer than [`FORMAT_VERSION`], or one of [`UNKNOWN_VERSIONS`]. Returns the version, for the record's `match`.
@@ -421,6 +437,19 @@ pub trait Source {
         self.tag()
     }
 
+    /// Read an `f64` that says nothing: a field the value has no number for (one left out, or
+    /// one its kind does not have), which the writer writes as `+0.0`. Anything else there is
+    /// not the writer's ([`ReadCause::NonCanonical`] of `record`), so that the value has one
+    /// spelling.
+    fn unused_f64(&mut self, record: &'static str) -> Result<(), ReadError> {
+        let at = self.at();
+        if self.f64()?.to_bits() == 0 {
+            Ok(())
+        } else {
+            Err(ReadError::new(at, ReadCause::NonCanonical { record }))
+        }
+    }
+
     /// Read a count of entries that each take at least one byte: refused as
     /// [`ReadCause::Truncated`] when the input has fewer bytes left.
     fn count(&mut self) -> Result<usize, ReadError> {
@@ -438,7 +467,8 @@ pub trait Source {
         mut take: impl FnMut(&mut Self) -> Result<T, ReadError>,
     ) -> Result<Vec<T>, ReadError> {
         let n = self.count()?;
-        let mut out = Vec::with_capacity(n);
+        // an item is larger in memory than on the wire: room grows as items are read
+        let mut out = Vec::with_capacity(n.min(ROOM));
         for _ in 0..n {
             out.push(take(self)?);
         }
@@ -461,7 +491,7 @@ pub trait Source {
             return Err(ReadError::new(at, ReadCause::TooMany { count, limit }));
         }
         let total = count as usize;
-        let mut out = Vec::with_capacity(total.min(self.remaining()));
+        let mut out = Vec::with_capacity(total.min(ROOM));
         let mut after_gap = false;
         while out.len() < total {
             self.line();

@@ -1170,9 +1170,16 @@ fn drafted_block_sides() {
     let pull = unit(0.0, 0.0, 1.0);
     let ang = 0.05f64;
     let r = with_cx(|cx| {
-        scx_local::draft_faces(&body, &sides, &neutral, pull, ang, cx)
-            .map(|d| d.body)
-            .map_err(|e| format!("{e:?}"))
+        scx_local::draft_faces(
+            &body,
+            &sides,
+            &neutral,
+            pull,
+            scx_local::DraftAngle::FromPull(ang),
+            cx,
+        )
+        .map(|d| d.body)
+        .map_err(|e| format!("{e:?}"))
     });
     let k = ang.tan();
     let (a, b, h) = (10.0, 8.0, 6.0);
@@ -1217,7 +1224,7 @@ fn shell_of_a_dome_on_a_chamfered_block() {
 
 #[test]
 fn shell_of_a_lofted_neck_on_a_cylinder() {
-    use scx_make::loft::{Loft, Section as LSection, loft};
+    use scx_make::loft::{Loft, LoftRules, Section as LSection, loft};
     let mut c = Cells::default();
     let secs: Vec<LSection> = [(10.0, 2.0), (13.0, 1.5)]
         .iter()
@@ -1228,9 +1235,13 @@ fn shell_of_a_lofted_neck_on_a_cylinder() {
             )
         })
         .collect();
-    let neck = loft(&secs, &Loft::new(), &mut PlainCx::new().cx(&doc()))
-        .unwrap()
-        .body;
+    let neck = loft(
+        &secs,
+        &Loft::new(LoftRules::as_saved()),
+        &mut PlainCx::new().cx(&doc()),
+    )
+    .unwrap()
+    .body;
     let base = cyl([0.0; 3], 6.0, 10.0);
     let body = run(&base, &neck, BooleanOp::Union);
     let frustum = |h: f64, r1: f64, r2: f64| PI * h / 3.0 * (r1 * r1 + r1 * r2 + r2 * r2);

@@ -73,14 +73,18 @@ use scx_num::cert::Owed;
 use scx_num::certified::gamma;
 use scx_num::eft::{two_prod, two_sum};
 use scx_num::extent2d::Extent2d;
+use scx_num::frame::{Frame, Sense};
 use scx_num::interval::{Ivl, norm3_upper, round_up};
+use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::CompatibleCurves;
 use scx_nurbs::fit::End as Held;
 use scx_nurbs::fit::averaging_repeated;
 use scx_nurbs_surface::fit::Edge;
 use scx_nurbs_surface::fit::SurfaceFitError;
-use scx_nurbs_surface::skin::{Skin, SkinError, Skinned, skin, skin_cornered, skin_open_on};
+use scx_nurbs_surface::skin::{
+    Across, Joint, Skin, SkinError, Skinned, skin, skin_cornered, skin_joined, skin_open_on,
+};
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 use scx_surface::certificate::{Node, SpanBound};
 use scx_surface::{creased_at, net_turns_back};
@@ -97,12 +101,15 @@ use super::held::HeldSections;
 use super::leave::{self, Drift, Leave, LeaveRule, Leaves, Left, LimitedSwell, Swell};
 use super::lies_back::lies_back;
 use super::nurbs;
+use super::rail_turns::Rows;
 use super::rails::Crossing;
 use super::rolled::Rolled;
+use super::rules::LoftRules;
 use super::section::{Holds, Matched, Placed, Section, Way, matched};
 use super::sheet::returns;
-use super::slab::{At, ChordEnds, SectionPlane, skinned};
+use super::slab::{At, FreeEnds, SectionPlane, even, skinned};
 use super::slices::stored;
+use super::stack::Doubt;
 use super::touches::touches;
 use super::warp::{points_of, with_points};
 use crate::Made;
@@ -122,6 +129,11 @@ pub const SQUARE_MOST_ORDER: usize = 3;
 pub const DRAFT_MOST_ANGLE: f64 = 85.0 * core::f64::consts::PI / 180.0;
 
 /// How a loft leaves an end section.
+///
+/// Along one rail that turns a corner, or that runs straight and then round a bend, an end that is not free is
+/// taken only where the rail runs straight and square from the section to the turn, and the section is to be
+/// left square: the loft does that by itself, to any order. Else it is refused
+/// ([`LoftRefusal::EndAtTurn`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum LoftEnd {
     /// As the skin through the sections takes it.
@@ -199,7 +211,7 @@ impl LoftEnd {
 }
 
 /// How a loft is made.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Loft {
     /// How it leaves the first section and the last.
@@ -216,12 +228,113 @@ pub struct Loft {
     /// For each section, the later ones its walls may meet it at, folding
     /// ([`Loft::with_folds`]); empty, or no entry, for none.
     pub folds: Vec<Range<usize>>,
+    /// How each section moves on through the loft ([`Loft::with_motions`]); empty for a loft
+    /// that finds its own way.
+    pub motions: Vec<Motion>,
+    /// The rules it is made by ([`Loft::with_rules`]).
+    pub rules: LoftRules,
+}
+
+/// How a section carried along a path moves there: at the loft's parameter `at`, its point `p`
+/// at the rate `way + turn x (p - about)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Motion {
+    /// The parameter, increasing from section to section.
+    pub at: f64,
+    /// The point the rates are given about.
+    pub about: Point3,
+    /// `(way, turn)` as the loft comes into the section and as it leaves it, per unit of `at`.
+    pub sides: [(Vec3, Vec3); 2],
+}
+
+impl Motion {
+    /// The rate of the point `p` on the side `side` (0 coming in, 1 leaving).
+    fn rate(&self, side: usize, p: Point3) -> Option<Vec3> {
+        let &(way, turn) = self.sides.get(side)?;
+        Some(way + turn.cross(p - self.about))
+    }
+
+    /// The rates of the wire `row` of `wires` on the side `side`, in homogeneous space: the
+    /// sections are one rigid shape, so its weights do not change along the loft.
+    fn across(&self, wires: &CompatibleCurves<3>, row: usize, side: usize) -> Option<Across<3>> {
+        let n = wires.knot_vector().point_count();
+        let on = row.checked_mul(n)?..row.checked_add(1)?.checked_mul(n)?;
+        if let (Some(points), Some(weights)) = (wires.weighted_points(), wires.weights()) {
+            let (points, weights) = (points.get(on.clone())?, weights.get(on)?);
+            let ways = points
+                .iter()
+                .zip(weights)
+                .map(|(&[x, y, z], &w)| {
+                    let v = self.rate(side, Point3::new(x / w, y / w, z / w))? * w;
+                    Some([v.x, v.y, v.z])
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((ways, Some(vec![0.0; weights.len()])))
+        } else {
+            let ways = wires
+                .points()
+                .get(on)?
+                .iter()
+                .map(|&p| {
+                    let v = self.rate(side, Point3::from_array(p))?;
+                    Some([v.x, v.y, v.z])
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((ways, None))
+        }
+    }
+}
+
+/// The skin through `wires` held to its `motions` at three kinds of place and nowhere else: it starts
+/// at the rates the first section leaves by, ends at those the last comes in by, and at an inner
+/// section whose two sides differ, or that is one of `corners`, the piece before comes in and the
+/// piece after leaves by its own side's. There a jump of the rate on one side of a section does not
+/// bend the skin on the other. At every other section the skin only passes through the points and
+/// finds its own rate.
+///
+/// Each section is paid for by its points, the stop looked at, before its rates are read.
+fn skin_moving(
+    wires: &CompatibleCurves<3>,
+    motions: &[Motion],
+    corners: &[usize],
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<At, LoftError> {
+    let bad = LoftError::Defect(LoftDefect::Matching);
+    let last = wires.count().checked_sub(1).filter(|&k| k > 0).ok_or(bad)?;
+    if motions.len() != last + 1 {
+        return Err(bad);
+    }
+    let width = 1 + wires.knot_vector().point_count() as u64;
+    let mut v: Vec<f64> = Vec::with_capacity(motions.len());
+    let mut joints = Vec::new();
+    let mut ends = [None, None];
+    for (k, m) in motions.iter().enumerate() {
+        stop.check().map_err(LoftError::Stopped)?;
+        budget.charge(width).map_err(LoftError::Exhausted)?;
+        if !m.at.is_finite() || v.last().is_some_and(|&before| before >= m.at) {
+            return Err(bad);
+        }
+        v.push(m.at);
+        let side = |side: usize| m.across(wires, k, side);
+        let [into, on] = &m.sides;
+        if k == 0 {
+            ends[0] = side(1);
+        } else if k == last {
+            ends[1] = side(0);
+        } else if into != on || corners.binary_search(&k).is_ok() {
+            joints.push((k, Joint::Corner([side(0), side(1)])));
+        }
+    }
+    let made = skin_joined(wires, &v, MAX_DEGREE, &joints, &ends)?;
+    Ok((v, made, None))
 }
 
 impl Loft {
-    /// Free at both ends.
+    /// Free at both ends, made by `rules`: [`LoftRules::for_new_loft`] for a loft that is made for the
+    /// first time, those stored with it for one that is made again.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(rules: LoftRules) -> Self {
         Self {
             ends: [LoftEnd::Free, LoftEnd::Free],
             swell: Swell::AsAsked,
@@ -229,7 +342,24 @@ impl Loft {
             connectors: Vec::new(),
             corners: Vec::new(),
             folds: Vec::new(),
+            motions: Vec::new(),
+            rules,
         }
+    }
+
+    /// Whether it asks for nothing but the walls: then one between two circles is written as a cone.
+    /// No rule says anything of two free circles, but the lofts made before the last two were there
+    /// kept their skin where another was asked for, and are to come out so again ([`LoftRules`] says so).
+    fn is_plain(&self) -> bool {
+        let rules = self.rules;
+        (rules == LoftRules::as_saved() || rules.curve_spacing || rules.cubic_ends)
+            && *self == Self::new(rules)
+    }
+
+    /// Made by `rules`.
+    #[must_use]
+    pub fn with_rules(self, rules: LoftRules) -> Self {
+        Self { rules, ..self }
     }
 
     /// Leaving the first section by `start` and the last by `end`.
@@ -310,6 +440,18 @@ impl Loft {
     pub fn with_folds(self, folds: Vec<Range<usize>>) -> Self {
         Self { folds, ..self }
     }
+
+    /// With sections that are one rigid shape carried along a path, each moving as `motions`
+    /// says, one for each section. The skin has the motions' parameters for its own. Their rates hold
+    /// it at its start, at its end, on each side of a section whose two sides differ (the path's
+    /// curvature jumps there), and at a corner ([`Self::with_corners`]); at any other section it
+    /// passes through the points at a rate of its own. Over a section whose sides differ it still runs
+    /// on smoothly, every point moving the same way on both, and is not cut into faces. For a plain
+    /// loft with free ends ([`loft`]); any other refuses it as a defect.
+    #[must_use]
+    pub fn with_motions(self, motions: Vec<Motion>) -> Self {
+        Self { motions, ..self }
+    }
 }
 
 /// Refuses corners on a loft that is not a plain loft through sections
@@ -317,6 +459,7 @@ impl Loft {
 pub(super) fn no_corners(how: &Loft) -> Result<(), LoftError> {
     match how.corners.first() {
         Some(&section) => Err(LoftError::Refused(LoftRefusal::Corner { section })),
+        None if !how.motions.is_empty() => Err(LoftError::Defect(LoftDefect::Matching)),
         None => Ok(()),
     }
 }
@@ -372,7 +515,9 @@ pub struct LoftFaces {
     /// [`SectionMayStraddleCorner`](scx_brep::op::WarningKind::SectionMayStraddleCorner)), and those two of
     /// whose segments may cross (
     /// [`SectionMayCross`](scx_brep::op::WarningKind::SectionMayCross)) or were not told apart
-    /// ([`SectionNotChecked`](scx_brep::op::WarningKind::SectionNotChecked)), one a section.
+    /// ([`SectionNotChecked`](scx_brep::op::WarningKind::SectionNotChecked)), one a section; and a
+    /// wall between free ends on parallel planes whose samples show it running back or through itself (
+    /// [`LoftWallMayCross`](scx_brep::op::WarningKind::LoftWallMayCross)).
     pub warnings: Vec<Warning>,
 }
 
@@ -390,7 +535,8 @@ pub struct LoftCertificate {
     /// [`Skinned::through`]), and for a loft through curves in space also of how far taking
     /// knots out moved its sections from the curves drawn, when they were brought to one knot
     /// vector. For a loft in lobes that share a vertex, also of how far drawing the skin together
-    /// there moved it.
+    /// there moved it. For a wall written as a cone this includes the move to the
+    /// cone and its two circular trims.
     pub through: f64,
     /// The wires skinned: the sections and the stations added between them.
     pub wires: usize,
@@ -404,6 +550,23 @@ pub struct LoftCertificate {
     /// The limit its walls' swell was held to; only for a loft that asked for one and has an
     /// active leave ([`Loft::with_limited_swell`]).
     pub limited: Option<LimitedSwell>,
+}
+
+impl LoftCertificate {
+    /// A skin without rails, including any movement from writing the wall and its rims.
+    pub(super) fn plain(wires: usize, through: f64, moved: f64) -> Self {
+        Self {
+            through: if moved > 0.0 {
+                round_up(through + moved)
+            } else {
+                through
+            },
+            wires,
+            spans: Vec::new(),
+            held: Vec::new(),
+            limited: None,
+        }
+    }
 }
 
 /// A rail held through a section's point: where it met the section farther than the
@@ -458,6 +621,7 @@ pub fn loft(
     how: &Loft,
     cx: &mut Cx<'_>,
 ) -> Result<Made<LoftFaces>, MakeError> {
+    how.rules.check()?;
     let mark = cx.scratch.owed_mark();
     let mut budget = cx.budget();
     let made = loft_within(sections, how, false, cx, &mut budget);
@@ -479,7 +643,7 @@ pub fn loft(
 /// ([`Section::with_joins`]); on sections whose every joint is a corner both give one body.
 ///
 /// Admissible input: closed planar sections ([`Section::new`]) with free ends and nothing else
-/// asked of the skin. It takes no [`Loft`]: no connectors, shaped ends or corners (those are
+/// asked of the skin but the `rules` it is made by. It takes no [`Loft`]: no connectors, shaped ends or corners (those are
 /// [`loft`]'s). A section that says which of its segments are one curve is refused, not
 /// ignored ([`LoftRefusal::JoinsOnPiecewise`]). Nothing reaches it from [`loft`], not even on a
 /// refusal; it is for callers that ask for this correspondence by name (region lofts that
@@ -488,13 +652,18 @@ pub fn loft(
 /// # Errors
 ///
 /// [`LoftRefusal::JoinsOnPiecewise`] for a section with joins; otherwise as [`loft`].
-pub fn loft_piecewise(sections: &[Section], cx: &mut Cx<'_>) -> Result<Made<LoftFaces>, MakeError> {
+pub fn loft_piecewise(
+    sections: &[Section],
+    rules: LoftRules,
+    cx: &mut Cx<'_>,
+) -> Result<Made<LoftFaces>, MakeError> {
+    rules.check()?;
     if let Some(section) = sections.iter().position(|s| s.joins.is_some()) {
         return Err(LoftError::Refused(LoftRefusal::JoinsOnPiecewise { section }).into());
     }
     let mark = cx.scratch.owed_mark();
     let mut budget = cx.budget();
-    let made = loft_within(sections, &Loft::new(), true, cx, &mut budget);
+    let made = loft_within(sections, &Loft::new(rules), true, cx, &mut budget);
     cx.scratch.note_charged(budget.used());
     crate::owing(made, cx, mark)
 }
@@ -525,6 +694,7 @@ pub fn loft_uncapped(
     how: &Loft,
     cx: &mut Cx<'_>,
 ) -> Result<Made<LoftFaces>, MakeError> {
+    how.rules.check()?;
     let mark = cx.scratch.owed_mark();
     let mut budget = cx.budget();
     let made = uncapped_within(sections, how, cx, &mut budget);
@@ -542,8 +712,10 @@ fn uncapped_within(
     let to = Holds {
         connectors: &how.connectors,
         corners: &how.corners,
+        motions: &how.motions,
         uncapped: true,
-        ..Holds::default()
+        again: how.folds.iter().all(Range::is_empty),
+        ..Holds::by(how.rules)
     };
     let mut plan = Plan::build(sections, how.ends, to, *cx.doc, budget, cx.stop)?;
     plan.owe(cx);
@@ -558,10 +730,12 @@ fn uncapped_within(
     plan.neck(found, cx);
     let skin = &plan.plain.surface;
     if cx.promotes()
-        && how == &Loft::default()
+        && how.is_plain()
         && plan.necks.is_empty()
         && us.len() == 2
-        && let Some(made) = frustum(&plan, sections, zone, cx)
+        && let ([first, last], [start, finish]) = (sections, plan.placed.as_slice())
+        && let (Some(a), Some(b)) = (Ring::of(first, start), Ring::of(last, finish))
+        && let Some(made) = frustum((&a, &b), skin, None, Sense::Forward, zone, cx)
     {
         let (side, moved) = made?;
         let written = Written {
@@ -620,9 +794,12 @@ fn loft_searched(
     let holds = |way: Way| Holds {
         connectors: &how.connectors,
         corners: &how.corners,
+        motions: &how.motions,
         way,
         piecewise,
-        ..Holds::default()
+        // A loft asked for with its folds may cross itself where they are.
+        again: how.folds.iter().all(Range::is_empty),
+        ..Holds::by(how.rules)
     };
     let planned = |way: Way, cx: &mut Cx<'_>, budget: &mut Budget| -> Result<Plan, MakeError> {
         let mut plan = Plan::build(sections, how.ends, holds(way), *doc, budget, stop)?;
@@ -846,7 +1023,7 @@ fn off_whole(u: Vec3, v: Vec3, whole: f64) -> f64 {
 /// frame's normal. A plane drawn far from its circle rounds two products as long as the way between
 /// them, and what they lose is seen in no number of the sum once they have cancelled. Infinite where
 /// the numbers leave the range.
-fn placing_lost(frame: &scx_num::frame::Frame, [x, y]: [f64; 2], radius: f64) -> f64 {
+fn placing_lost(frame: &Frame, [x, y]: [f64; 2], radius: f64) -> f64 {
     let (a, b, n) = (*frame.x(), *frame.y(), *frame.z());
     let o = frame.origin();
     // The sum's three terms, in the order `Ring::of` takes them.
@@ -878,7 +1055,7 @@ fn placing_lost(frame: &scx_num::frame::Frame, [x, y]: [f64; 2], radius: f64) ->
 /// A circle of a section, placed: its centre, its radius, its plane's normal along the loft, `off`,
 /// what the rounding of its numbers may move the centre by along each axis of space, and `lost`, how
 /// far it stands from the circle drawn ([`placing_lost`]).
-struct Ring {
+pub(super) struct Ring {
     centre: Point3,
     radius: f64,
     normal: Vec3,
@@ -892,19 +1069,45 @@ impl Ring {
         else {
             return None;
         };
-        let o = section.frame.origin();
-        let (x, y) = (*section.frame.x() * centre.x, *section.frame.y() * centre.y);
+        Some(Self::placed(
+            &section.frame,
+            [centre.x, centre.y],
+            *radius,
+            placed.n,
+        ))
+    }
+
+    /// The two full circles of a free sheet. Both normals follow the loft, but the
+    /// direction around the wall is the first circle's, even on a sheet facing in.
+    pub(super) fn circles([first, last]: [&scx_curve::Circle; 2]) -> ([Self; 2], Sense) {
+        let step = last.frame().origin() - first.frame().origin();
+        let along = |c: &scx_curve::Circle| {
+            let n = *c.frame().z();
+            let normal = if n.dot(step) < 0.0 { -n } else { n };
+            Self::placed(c.frame(), [0.0, 0.0], c.radius().mm(), normal)
+        };
+        let sense = if first.frame().z().dot(step) < 0.0 {
+            first.sense().reversed()
+        } else {
+            first.sense()
+        };
+        ([along(first), along(last)], sense)
+    }
+
+    fn placed(frame: &Frame, centre: [f64; 2], radius: f64, normal: Vec3) -> Self {
+        let o = frame.origin();
+        let (x, y) = (*frame.x() * centre[0], *frame.y() * centre[1]);
         // Four roundings of each term: the stored number, the product, the two sums. A number that
         // is zero has none, so a plane's height takes no part in where its centre stands across
         // the axis.
         let off = (sizes(o.to_vec()) + sizes(x) + sizes(y)) * gamma(4);
-        Some(Self {
+        Self {
             centre: o + x + y,
-            radius: *radius,
-            normal: placed.n,
+            radius,
+            normal,
             off,
-            lost: placing_lost(&section.frame, [centre.x, centre.y], *radius),
-        })
+            lost: placing_lost(frame, centre, radius),
+        }
     }
 
     /// How far, at most, the points of this circle as drawn stand from those at the same angles on
@@ -959,44 +1162,39 @@ fn holds_rim_walls(a: &Ring, b: &Ring, h: f64, zone: f64) -> bool {
 ///
 /// The distance is read off the cone as stored and the rims as written. At each end the points at
 /// one angle stand apart by [`Ring::from`] at most, and between the ends no more than at the worse
-/// one, both walls being ruled between them.
-fn frustum(
-    plan: &Plan,
-    sections: &[Section],
+/// one, both walls being ruled between them. The angles are counted from the seam. For circles that
+/// are to keep where they start, `drawn` is the first's start and what a section's end stands off its
+/// start: that is added, and what the seam and the rims' ends stand off the start and the skin's
+/// corner matched to it.
+pub(super) fn frustum(
+    (a, b): (&Ring, &Ring),
+    skin: &NurbsSurface<3>,
+    drawn: Option<(Point3, f64)>,
+    sense: Sense,
     zone: f64,
     cx: &mut Cx<'_>,
 ) -> Option<Result<(Made<FaceId>, f64), MakeError>> {
     use scx_brep::EdgeShape;
     use scx_curve::Curve;
-    use scx_num::frame::{Frame, Sense};
     use scx_num::units::Length;
     use scx_surface::{Cone, Surface};
 
-    let ([first, last], [start, finish]) = (sections, plan.placed.as_slice()) else {
-        return None;
-    };
-    let (a, b) = (Ring::of(first, start)?, Ring::of(last, finish)?);
     let z = a.normal;
     let h = z.dot(b.centre - a.centre);
     // Cylinders and tapers the resolution does not tell from one keep their existing path.
     if a.radius.min(b.radius) <= zone || (a.radius - b.radius).abs() <= zone || h <= zone {
         return None;
     }
-    if !on_one_axis(&a, &b, h) || !holds_rim_walls(&a, &b, h, zone) {
+    if !on_one_axis(a, b, h) || !holds_rim_walls(a, b, h, zone) {
         return None;
     }
-    let seam = Point3::from_array(*plan.plain.surface.points().rows().next()?.first()?);
-    let frame = Frame::new(a.centre, z, seam - a.centre)?;
+    let row = skin.points().rows().next()?;
+    let seam = drawn.map_or(Point3::from_array(*row.first()?), |(start, _)| start);
+    let frame = Frame::new(a.centre, z * sense.sign(), seam - a.centre)?;
     let angle = scx_num::fmath::atan((b.radius - a.radius) / h);
-    let cone = Cone::new(frame, Length::from_mm(a.radius), angle, Sense::Forward).ok()?;
-    let axis = frame.z().as_vec();
-    let wall = |v: f64| {
-        (
-            a.centre + axis * v,
-            a.radius + cone.slope_along_z() * v,
-            axis,
-        )
-    };
+    let cone = Cone::new(frame, Length::from_mm(a.radius), angle, sense).ok()?;
+    let axis = *frame.z() * sense.sign();
+    let wall = |v: f64| (a.centre + axis * v, a.radius + cone.slope() * v, axis);
     let bounds = Extent2d::from_bounds(0.0, 0.0, 1.0, h)?;
     let surface = Surface::Cone(cone);
     // A rim the writer would close on the apex is lost: a ring is no disc.
@@ -1026,6 +1224,22 @@ fn frustum(
         return None;
     };
     let near = |c: Point3| z.dot(c - a.centre) < h / 2.0;
+    // How far the seam and the rims' ends stand from the starts: a turn of the whole wall, which
+    // no centre, radius or normal shows.
+    let mut turned = 0.0_f64;
+    if let Some((_, open)) = drawn {
+        let last = Point3::from_array(*row.last()?);
+        let corners =
+            [(0.0, seam), (h, last)].map(|(v, start)| (cone.point(Point2::new(0.0, v)), start));
+        let ends = side.body.vertices().map(|v| {
+            let p = v.point();
+            (p, if near(p) { seam } else { last })
+        });
+        for (p, start) in corners.into_iter().chain(ends) {
+            turned = turned.max(p.distance(start));
+        }
+        turned += open;
+    }
     let (low, high) = match (near(one.0), near(two.0)) {
         (true, false) => (one, two),
         (false, true) => (two, one),
@@ -1039,7 +1253,7 @@ fn frustum(
     // The points themselves, the skin's and the cone's, are rounded where they stand.
     let far = a.centre.max_dimension().max(b.centre.max_dimension());
     let round = gamma(64) * a.radius.max(b.radius).max(h).max(far);
-    let moved = round_up(gap(&a, 0.0, low).max(gap(&b, h, high)) + round);
+    let moved = round_up(gap(a, 0.0, low).max(gap(b, h, high)) + turned + round);
     (moved <= zone / 4.0).then_some(Ok((side, moved)))
 }
 
@@ -1057,15 +1271,8 @@ fn recorded(plan: &Plan, body: Brep, faces: Written, cx: &mut Cx<'_>) -> Made<Lo
             walls: faces.walls,
             collapsed: faces.collapsed,
             certificate: LoftCertificate {
-                through: if faces.moved > 0.0 {
-                    round_up(plan.plain.through + faces.moved)
-                } else {
-                    plan.plain.through
-                },
-                wires: plan.v.len(),
-                spans: Vec::new(),
-                held: Vec::new(),
                 limited: plan.limited,
+                ..LoftCertificate::plain(plan.v.len(), plan.plain.through, faces.moved)
             },
             warnings: plan
                 .warnings
@@ -1138,13 +1345,20 @@ pub(super) struct Plan {
     /// What the match owes (`Matched::owed`); the caller with the operation's `Cx` owes each
     /// ([`Plan::owe`]).
     pub(super) owed: Vec<Owed>,
-    /// The match's warnings (`Matched::warnings`), for the loft's faces ([`LoftFaces::warnings`]).
+    /// The match's warnings (`Matched::warnings`), and what was seen of a wall kept all the same
+    /// ([`Doubt`]), for the loft's faces ([`LoftFaces::warnings`]).
     pub(super) warnings: Vec<Warning>,
     /// The sections the walls turn a corner at ([`Loft::with_corners`]).
     pub(super) corners: Vec<usize>,
     /// The plain loft along rails across sections some of whose neighbours are equal
     /// ([`held`](super::held)).
     pub(super) held: Option<HeldSections>,
+    /// The sections given and those laid in where the one rail turns between them
+    /// ([`rail_turns`](super::rail_turns)); `None` where none are.
+    pub(super) rows: Option<Rows>,
+    /// The shares of the corners the plain loft turns ([`turned_sections`](super::guide::turned_sections)),
+    /// where `rows` has them.
+    pub(super) turned: Option<Vec<(usize, f64)>>,
     /// Where across the sections the whole wall comes down to one point, in order, once
     /// [`crossing`] has read the skin: the loft is a lobe on either side of each, and the two
     /// share a vertex there and nothing else (PF7206). They stay one lump of one shell, as
@@ -1154,6 +1368,8 @@ pub(super) struct Plan {
     uncapped: bool,
     /// Uncapped, and the last section is the first again: the walls close on themselves.
     across: bool,
+    /// The rules the loft is made by.
+    pub(super) rules: LoftRules,
     res: f64,
 }
 
@@ -1278,7 +1494,8 @@ impl Plan {
         let to = Holds {
             connectors: &how.connectors,
             corners: &how.corners,
-            ..Holds::default()
+            motions: &how.motions,
+            ..Holds::by(how.rules)
         };
         Self::build(sections, how.ends, to, doc, budget, stop)
     }
@@ -1298,7 +1515,7 @@ impl Plan {
             [start, LoftEnd::Free],
             Holds {
                 apex: Some(apex),
-                ..Holds::default()
+                ..Holds::by(LoftRules::as_saved())
             },
             doc,
             budget,
@@ -1315,6 +1532,7 @@ impl Plan {
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<Self, LoftError> {
+        to.rules.check()?;
         squares_checked(ends)?;
         leave::leaves_of(ends)?;
         corners_checked(to.corners, sections.len(), ends)?;
@@ -1335,7 +1553,7 @@ impl Plan {
             joins,
             crossings,
             mut owed,
-            warnings,
+            mut warnings,
             ..
         } = matched(sections, to, res, budget, stop)?;
         if let (Some(a), Some(last)) = (apex, placed.last()) {
@@ -1371,10 +1589,32 @@ impl Plan {
             draft_end(ends[1], placed.len().checked_sub(1)),
         ];
         let sources = super::section::sources(sections, &placed, joins.as_deref())?;
-        let (v, plain, by_height) = plain_loft(
-            &curves, &placed, apex, ends, &drafts, to.corners, across, res, stop,
-        )?;
+        if to.again
+            && to.motions.is_empty()
+            && free_ends(ends, to.corners, apex, across)
+            && let Some(even) = even(
+                &curves,
+                Some(&section_planes(&placed, apex)),
+                true,
+                to.rules,
+            )?
+        {
+            curves = even;
+        }
+        let ((v, plain, by_height), doubt) = if to.motions.is_empty() {
+            let again = to.again.then_some(&mut *budget);
+            plain_loft(
+                &curves, &placed, apex, ends, &drafts, to.corners, across, again, to.rules, res,
+                stop,
+            )?
+        } else if apex.is_none() && !across && ends.iter().all(LoftEnd::is_free) {
+            let made = skin_moving(&curves, to.motions, to.corners, budget, stop)?;
+            (made, None)
+        } else {
+            return Err(LoftError::Defect(LoftDefect::Matching));
+        };
         owed.extend(by_height);
+        warnings.extend(doubt.as_ref().map(Doubt::warning));
         Ok(Self {
             placed,
             runs: joins.is_some(),
@@ -1393,9 +1633,12 @@ impl Plan {
             warnings,
             corners: to.corners.to_vec(),
             held: None,
+            rows: None,
+            turned: None,
             necks: Vec::new(),
             uncapped: to.uncapped,
             across,
+            rules: to.rules,
             res,
         })
     }
@@ -1426,8 +1669,64 @@ impl Plan {
             wires,
             v,
             corners,
+            self.rules,
             self.res,
         )
+    }
+
+    /// Lays the sections of `rows` in between those given: the plain loft is through them all.
+    pub(super) fn lay_in(&mut self, rows: Rows, stop: &Stop) -> Result<(), LoftError> {
+        let bad = LoftError::Defect(LoftDefect::Matching);
+        self.curves = rows.curves(&self.curves)?;
+        for (k, laid) in rows.laid() {
+            let curve = self.curves.curve(*k).ok_or(bad)?;
+            let across = points_of(&curve)
+                .into_iter()
+                .find_map(|p| (p - laid.at).normalized())
+                .ok_or(bad)?
+                .as_vec();
+            let a = (across - laid.normal * across.dot(laid.normal))
+                .normalized()
+                .ok_or(bad)?
+                .as_vec();
+            if *k > self.placed.len() {
+                return Err(bad);
+            }
+            // (no pieces: a row laid in is met on its curve)
+            self.placed.insert(
+                *k,
+                Placed {
+                    origin: laid.at,
+                    a,
+                    s: laid.normal.cross(a),
+                    n: laid.normal,
+                    pieces: Vec::new(),
+                },
+            );
+        }
+        self.rows = Some(rows);
+        self.relaid(stop)
+    }
+
+    /// Makes the plain loft again, through the sections and with the ends there are now.
+    pub(super) fn relaid(&mut self, stop: &Stop) -> Result<(), LoftError> {
+        // a rail loft's: its wall is not made again (`Holds::again`)
+        let ((v, plain, by_height), _) = plain_loft(
+            &self.curves,
+            &self.placed,
+            self.apex,
+            self.ends,
+            &self.drafts,
+            &[],
+            self.across,
+            None,
+            self.rules,
+            self.res,
+            stop,
+        )?;
+        (self.v, self.plain) = (v, plain);
+        self.owed.extend(by_height);
+        Ok(())
     }
 
     /// The plain loft through the sections laid out as `curves` without the turns of `rolled`
@@ -1464,7 +1763,7 @@ impl Plan {
             }
         }
         let apex = self.apex.map(|a| rolled.point_back(placed.len(), a));
-        plain_loft(
+        let (made, _) = plain_loft(
             curves,
             &placed,
             apex,
@@ -1472,9 +1771,12 @@ impl Plan {
             &drafts,
             &[],
             false,
+            None,
+            self.rules,
             self.res,
             stop,
-        )
+        )?;
+        Ok(made)
     }
 
     /// The body bounded by `skin`'s walls and the plane caps of its first and last rows; with
@@ -1946,8 +2248,8 @@ pub(super) fn squares_checked(ends: [LoftEnd; 2]) -> Result<(), LoftError> {
     Ok(())
 }
 
-/// The plain loft through `curves`, the `placed` sections and `apex`: its parameters, its skin, and
-/// what the choice of them owes.
+/// The plain loft through `curves`, the `placed` sections and `apex`: its parameters, its skin,
+/// what the choice of them owes, and what was seen against it. `again` is [`FreeEnds::look`].
 #[allow(clippy::too_many_arguments)] // (the plan's parts, before there is a plan)
 fn plain_loft(
     curves: &CompatibleCurves<3>,
@@ -1957,22 +2259,20 @@ fn plain_loft(
     drafts: &[Option<DraftEnd>; 2],
     corners: &[usize],
     across: bool,
+    again: Option<&mut Budget>,
+    rules: LoftRules,
     res: f64,
     stop: &Stop,
-) -> Result<At, LoftError> {
-    let planes: Vec<SectionPlane> = placed
-        .iter()
-        .map(|p| (p.origin, Some(p.n)))
-        .chain(apex.map(|a| (a, None)))
-        .collect();
-    // Free ends (no condition, corner or apex) may leave toward their neighbours where the
-    // free skin goes behind an end plane (#29644); not where the walls close on themselves.
-    let free = !across && ends.iter().all(LoftEnd::is_free) && corners.is_empty() && apex.is_none();
-    let mut leave = |v: &[f64], ends: [bool; 2]| skin_chord_ends(curves, v, ends, MAX_DEGREE);
+) -> Result<(At, Option<Doubt>), LoftError> {
+    let planes = section_planes(placed, apex);
+    // Free ends may leave toward their neighbours where the free skin goes behind an end plane (#29644).
+    let free = free_ends(ends, corners, apex, across);
+    let mut leave = |v: &[f64], ends: [bool; 2], degree| skin_chord_ends(curves, v, ends, degree);
     skinned(
         curves,
         Some(&planes),
         true,
+        rules,
         res,
         |v| {
             skin_between(
@@ -1982,12 +2282,30 @@ fn plain_loft(
                 curves,
                 v,
                 corners,
+                rules,
                 res,
             )
         },
-        free.then_some(&mut leave as &mut ChordEnds<'_>),
+        free.then_some(FreeEnds {
+            leave: &mut leave,
+            degree: MAX_DEGREE,
+            look: again,
+            cubic: true,
+        }),
         stop,
     )
+}
+
+/// The planes of the `placed` sections, and the `apex`, which has none.
+fn section_planes(placed: &[Placed], apex: Option<Point3>) -> Vec<SectionPlane> {
+    let planes = placed.iter().map(|p| (p.origin, Some(p.n)));
+    planes.chain(apex.map(|a| (a, None))).collect()
+}
+
+/// Whether nothing holds the ends of a loft: no condition, corner or apex, and its walls do not close on
+/// themselves.
+fn free_ends(ends: [LoftEnd; 2], corners: &[usize], apex: Option<Point3>, across: bool) -> bool {
+    !across && ends.iter().all(LoftEnd::is_free) && corners.is_empty() && apex.is_none()
 }
 
 /// The normals of the first and last of the `placed` sections' planes.
@@ -2006,12 +2324,23 @@ pub(super) fn skin_between(
     wires: &CompatibleCurves<3>,
     v: &[f64],
     corners: &[usize],
+    rules: LoftRules,
     res: f64,
 ) -> Result<Skinned<3>, LoftError> {
     let count = wires.count();
     let orders = ends.map(|e| e.conditioned().map_or(0, |(_, order, _)| order));
     let last = count.saturating_sub(1);
-    let start = held(End::Start, normals, ends, drafts, wires, v, [0, 1], res)?;
+    let start = held(
+        End::Start,
+        normals,
+        ends,
+        drafts,
+        wires,
+        v,
+        [0, 1],
+        rules,
+        res,
+    )?;
     let end = held(
         End::End,
         normals,
@@ -2020,6 +2349,7 @@ pub(super) fn skin_between(
         wires,
         v,
         [last, last.saturating_sub(1)],
+        rules,
         res,
     )?;
     // A tangent alone at each end is the skin as it always was; a higher order fixes the
@@ -2173,6 +2503,7 @@ fn held(
     wires: &CompatibleCurves<3>,
     v: &[f64],
     rows: [usize; 2],
+    rules: LoftRules,
     res: f64,
 ) -> Result<Edge<3>, LoftError> {
     let i = match end {
@@ -2200,11 +2531,6 @@ fn held(
     }
     let toward = if step > 0.0 { normal } else { -normal };
     let dir = if end == End::Start { toward } else { -toward };
-    // One length for the whole section, the weight times the rows' mean speed (the pin's
-    // drafted field): each point's own |Q - P| would leave the knot points and the points
-    // between at different speeds, and the skin would crease across the section's knots.
-    let chord = section_chord(p, q);
-    let length = weight * chord / dv;
     // A square end leaves along the normal; a drafted one, each point along its own drafted
     // direction.
     let units = if angle == 0.0 {
@@ -2219,14 +2545,38 @@ fn held(
     // chord over the step), or pull the end so far (`weight` times the chord) that
     // rounding at that length is past the resolution, so no body made from it could
     // hold its own geometry: the caller's weight, refused by name (81 §39).
-    if !(length.is_finite() && weight * chord * f64::EPSILON <= res) {
-        return Err(LoftError::Refused(LoftRefusal::Weight {
-            end,
-            value: weight,
-        }));
-    }
-    let held = (0..p.len())
-        .map(|k| {
+    let speed = |chord: f64| {
+        let length = weight * chord / dv;
+        if length.is_finite() && weight * chord * f64::EPSILON <= res {
+            Ok(length)
+        } else {
+            Err(LoftError::Refused(LoftRefusal::Weight {
+                end,
+                value: weight,
+            }))
+        }
+    };
+    // By [`LoftRules::own_end_speeds`] a square end's points each leave at their own speed, each
+    // tested by itself: the farthest goes past what their mean does.
+    let own = rules.own_end_speeds && units.is_none();
+    // Else one length for the whole section, the weight times the rows' mean speed (the pin's
+    // drafted field): each point's own |Q - P| would leave the knot points and the points
+    // between at different speeds, and the skin would crease across the section's knots.
+    let mean = if own {
+        0.0
+    } else {
+        speed(section_chord(p, q))?
+    };
+    let held = p
+        .iter()
+        .zip(q)
+        .enumerate()
+        .map(|(k, (p, q))| {
+            let length = if own {
+                speed(Vec3::new(q[0] - p[0], q[1] - p[1], q[2] - p[2]).length())?
+            } else {
+                mean
+            };
             let along = match &units {
                 Some(unit) => *unit.get(k).ok_or_else(bad)?,
                 None => dir,
@@ -2247,6 +2597,52 @@ fn held(
         })
         .collect::<Result<_, LoftError>>()?;
     Ok(Edge::Held(held))
+}
+
+/// A square end's speed is tested where it is used.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod end_speeds {
+    use scx_nurbs::{KnotVector, NurbsCurve};
+
+    use super::*;
+
+    /// Two points, 1 and 9 from the next section. At the weight 8e9 their mean is still held to
+    /// 8.88e-6, within the resolution 1e-5, and the farther point only to 1.60e-5: refused where it
+    /// leaves by its own distance, and not at half the weight.
+    #[test]
+    fn the_farthest_point_is_held_to_the_resolution_too() {
+        let row = |z: [f64; 2]| {
+            let knots = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            NurbsCurve::new(knots, vec![[0.0, 0.0, z[0]], [10.0, 0.0, z[1]]], None).unwrap()
+        };
+        let wires = CompatibleCurves::from_curves(&[row([0.0; 2]), row([1.0, 9.0])]).unwrap();
+        let ask = |weight, own, dv| {
+            let ends = [LoftEnd::Square { weight, order: 1 }, LoftEnd::Free];
+            let rules = LoftRules::as_saved().with_own_end_speeds(own);
+            let up = [Some(Vec3::Z), None];
+            let v = [0.0, dv];
+            held(
+                End::Start,
+                up,
+                ends,
+                [None; 2],
+                &wires,
+                &v,
+                [0, 1],
+                rules,
+                1e-5,
+            )
+        };
+        let refused = |asked: Result<Edge<3>, LoftError>| {
+            matches!(asked, Err(LoftError::Refused(LoftRefusal::Weight { .. })))
+        };
+        assert!(ask(8e9, false, 1.0).is_ok());
+        assert!(refused(ask(8e9, true, 1.0)));
+        assert!(ask(4e9, true, 1.0).is_ok());
+        // The same displacement, at a speed that is not finite.
+        assert!(refused(ask(4e9, true, 1e-300)));
+    }
 }
 
 /// A loft made the other way round only after an answer about it, never after the end of the work.
@@ -2285,7 +2681,7 @@ mod either_way {
         let mut scratch = Scratch::new();
         let mut cx = Cx::new(&doc, &settings, &mut scratch, stop, &NoTrace);
         let mut budget = Budget::new(limit);
-        let how = Loft::new();
+        let how = Loft::new(LoftRules::as_saved());
         let made = loft_searched(sections, &how, false, &mut cx, &mut budget, search);
         (made.map(drop), budget.used())
     }

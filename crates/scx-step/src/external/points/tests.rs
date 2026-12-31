@@ -31,10 +31,14 @@ impl Reads {
 /// Binds the points `root` takes from `part`, with `limit` units: what was read, the units used,
 /// and whether it came to an end.
 fn bound(root: &Exchange, part: &Exchange, limit: u64) -> (Reads, u64, bool) {
+    bound_to(Targets::Points, root, part, limit)
+}
+
+fn bound_to(targets: Targets, root: &Exchange, part: &Exchange, limit: u64) -> (Reads, u64, bool) {
     let files = BTreeMap::from([("root", root), ("part", part)]);
     let delivery = Delivery::new("root", files).unwrap();
     let (mut reads, mut budget) = (Reads::default(), Budget::new(limit));
-    let got = delivery.bind(&mut budget, &Stop::new(), |s| reads.add(s));
+    let got = delivery.bind(targets, &mut budget, &Stop::new(), |s| reads.add(s));
     (reads, budget.used(), got.is_ok())
 }
 
@@ -55,6 +59,33 @@ fn pair(count: u64, name: String) -> (Exchange, Exchange) {
     let mut part = data(vec![(7, point(name))]);
     part.anchor = Some("<p>=#7;".to_owned());
     (root, part)
+}
+
+#[test]
+fn each_copy_of_a_direction_pays_for_its_name_and_can_be_stopped() {
+    let (root, _) = pair(2, String::new());
+    let stop = Stop::new();
+    let bind = |bytes, limit| -> Result<u64, Unbound> {
+        let name = Param::Str("x".repeat(bytes));
+        let ratios = Param::List(vec![Param::Int(1), Param::Int(0)]);
+        let direction = Instance::simple("DIRECTION", vec![name, ratios]);
+        let mut part = data(vec![(7, direction)]);
+        part.anchor = Some("<p>=#7;".to_owned());
+        let files = BTreeMap::from([("root", &root), ("part", &part)]);
+        let delivery = Delivery::new("root", files).unwrap();
+        let mut budget = Budget::new(limit);
+        let bound = delivery.bind_points_and_directions(&mut budget, &stop)?;
+        assert!(bound.findings.is_empty());
+        assert_eq!(bound.exchange.len(), 2);
+        Ok(budget.used())
+    };
+    // At 32 parts of 64 bytes per unit, each 4096-byte name adds exactly two units.
+    let used = bind(4096, u64::MAX).unwrap();
+    assert_eq!(used, bind(0, u64::MAX).unwrap() + 4);
+    assert!(matches!(bind(4096, used - 1), Err(Unbound::Exhausted(_))));
+    assert_eq!(bind(4096, used), Ok(used));
+    stop.set();
+    assert!(matches!(bind(4096, used), Err(Unbound::Stopped(_))));
 }
 
 #[test]
@@ -91,7 +122,7 @@ fn a_stop_ends_even_an_empty_file_and_the_middle_of_a_list() {
     let root = data(vec![(9, Instance::simple("COORDINATES_LIST", vec![list]))]);
     let delivery = Delivery::new("root", BTreeMap::from([("root", &root)])).unwrap();
     let (stop, mut reads) = (Stop::new(), Reads::default());
-    let got = delivery.bind(&mut Budget::unlimited(), &stop, |s| {
+    let got = delivery.bind(Targets::Points, &mut Budget::unlimited(), &stop, |s| {
         reads.add(s);
         if reads.params == 1000 {
             stop.set();
@@ -102,6 +133,71 @@ fn a_stop_ends_even_an_empty_file_and_the_middle_of_a_list() {
     // The same by the grant: the list isn't gone through to learn its price.
     let (reads, _, done) = bound(&root, &root, 10);
     assert!(!done && reads.params <= 10 * PARTS_PER_UNIT, "{reads:?}");
+}
+
+/// Of `count` names of one placement, each is looked up with the three it names and gets a record,
+/// but the point and the directions are copied once. No grant reads more than it pays for, and a
+/// stop between two copies ends it.
+#[test]
+fn a_placement_pays_for_each_lookup_and_copy() {
+    let long = "x".repeat(4096);
+    let ratios = |x, z| Param::List(vec![Param::Int(x), Param::Int(0), Param::Int(z)]);
+    let direction =
+        |x, z| Instance::simple("DIRECTION", vec![Param::Str(long.clone()), ratios(x, z)]);
+    let names = [Param::Ref(8), Param::Ref(9), Param::Ref(10)];
+    let params = core::iter::once(Param::Str(String::new())).chain(names);
+    let place = Instance::simple("AXIS2_PLACEMENT_3D", params.collect());
+    let data = vec![
+        (7, place),
+        (8, point(long.clone())),
+        (9, direction(0, 1)),
+        (10, direction(1, 0)),
+    ];
+    let part = |data| {
+        let mut part = self::data(data);
+        part.anchor = Some("<p>=#7;".to_owned());
+        part
+    };
+    let part = part(data);
+    let all = |count, limit| {
+        bound_to(
+            Targets::Placements,
+            &pair(count, String::new()).0,
+            &part,
+            limit,
+        )
+    };
+    for count in [1, 2, 500] {
+        let (reads, used, done) = all(count, u64::MAX);
+        assert!(done);
+        assert_eq!((reads.sources, reads.records), (4 * count, 3 + count));
+        // Three names of 4096 bytes, and the keywords.
+        let keywords = 15 + 9 + 9 + 18 * usize::try_from(count).unwrap();
+        assert_eq!(reads.bytes, 3 * 4096 + keywords);
+        assert_eq!(all(count, used), (reads, used, true));
+        for limit in [0, 3, 10, used / 2, used - 1] {
+            let (reads, _, done) = all(count, limit);
+            assert!(
+                !done && reads.sources + reads.records <= limit,
+                "{limit}: {reads:?}"
+            );
+        }
+    }
+
+    let (root, _) = pair(1, String::new());
+    let files = BTreeMap::from([("root", &root), ("part", &part)]);
+    let delivery = Delivery::new("root", files).unwrap();
+    for after in 1..4 {
+        let (stop, mut reads) = (Stop::new(), Reads::default());
+        let got = delivery.bind(Targets::Placements, &mut Budget::unlimited(), &stop, |s| {
+            reads.add(s);
+            if reads.records == after {
+                stop.set();
+            }
+        });
+        assert!(matches!(got, Err(Unbound::Stopped(_))));
+        assert_eq!(reads.records, after);
+    }
 }
 
 /// Every text that is copied has its price: `long` bytes of it cost `long / 2048` units.

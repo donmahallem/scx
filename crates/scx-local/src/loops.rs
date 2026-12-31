@@ -5,9 +5,11 @@
 //! [`extend`](crate::extend) and [`replace`](crate::replace).
 
 use core::cell::OnceCell;
+use core::convert::Infallible;
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use scx_brep::{Drafting, EdgeId, EdgeShape, Face, FaceSide, Stage, Use, UseGeom, VertexId};
 use scx_curve::{Curve, Curve2};
@@ -18,13 +20,42 @@ use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
 use scx_num::interval::Ivl;
+use scx_num::units::Resolution;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, NurbsCurve};
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
-use scx_planar::{InnerLine, Segment};
+use scx_planar::{InnerLine, MAX_BEZIER_DEGREE, PlanarError, Region, STRAIGHT_ULPS, Segment};
 use scx_ssi::general::Implicit;
 use scx_surface::Surface;
+
+/// Asked before each step of a reading, with the step's units: the caller's budget and stop.
+pub(crate) type Toll<'t, E> = &'t mut dyn FnMut(usize) -> Result<(), E>;
+
+/// The most points a reading walks on one [`Toll`].
+const AT_ONCE: usize = 64;
+
+/// `toll` asked for `units`, [`AT_ONCE`] at a time.
+fn in_blocks<E>(units: usize, toll: Toll<'_, E>) -> Result<(), E> {
+    for from in (0..units).step_by(AT_ONCE) {
+        toll(AT_ONCE.min(units - from))?;
+    }
+    Ok(())
+}
+
+/// `toll` asked for one walk over what `n` stores, its points and knots.
+fn stored<const D: usize, E>(n: &NurbsCurve<D>, toll: Toll<'_, E>) -> Result<(), E> {
+    in_blocks(n.points().len() + n.knots().len(), toll)
+}
+
+/// `read` with nothing asked before its steps.
+fn free<T>(read: impl FnOnce(Toll<'_, Infallible>) -> Result<T, Infallible>) -> T {
+    match read(&mut |_| Ok(())) {
+        Ok(x) => x,
+        Err(e) => match e {},
+    }
+}
+
 /// Face `face`'s loops as plane segments, outer first, one segment a use: `None` when the face
 /// is not on a plane, or an edge is other than a line, a circle, an ellipse arc or a parabola's
 /// or hyperbola's arc ([`use_segment`]).
@@ -39,15 +70,23 @@ pub(crate) fn draft_plane_loops(face: Face<'_, Drafting<'_>>) -> Option<Vec<Vec<
 
 /// [`plane_use_pieces`] of a draft's plane face, its use ends read exactly.
 fn draft_pieces(face: Face<'_, Drafting<'_>>) -> Option<Vec<Vec<Vec<Segment>>>> {
-    pieces_with(face, plane_frame(face)?, None, |u| {
-        let (a, b) = (u.start()?, u.end()?);
-        Some((
-            u.edge()?.shape()?,
-            [a.point(), b.point()],
-            a.id() == b.id(),
-            [0.0; 2],
-        ))
-    })
+    let frame = plane_frame(face)?;
+    free(|toll| pieces_with(face, frame, Reading::PLAIN, draft_ends, toll))
+}
+
+/// What a use's piece is read from: its edge's shape, its end points, whether it is closed and how
+/// far a spline's spans may end from each end point.
+type Ends<'a> = (&'a EdgeShape, [Point3; 2], bool, [f64; 2]);
+
+/// The ends of a use in a draft, exact.
+fn draft_ends<'a>(u: Use<'a, Drafting<'_>>) -> Option<Ends<'a>> {
+    let (a, b) = (u.start()?, u.end()?);
+    Some((
+        u.edge()?.shape()?,
+        [a.point(), b.point()],
+        a.id() == b.id(),
+        [0.0; 2],
+    ))
 }
 
 /// A draft's plane face's loops as plane segments, outer first, a polynomial NURBS edge as
@@ -82,7 +121,8 @@ fn one_segment_a_use(pieces: Vec<Vec<Vec<Segment>>>) -> Option<Vec<Vec<Segment>>
 }
 
 /// Face `face`'s loops as plane segments, outer first, for a region check only: as
-/// [`plane_loops`], but a polynomial NURBS edge of degree at most 3 is read as its Bezier
+/// [`plane_loops`], but a NURBS edge shown straight ([`straight`]) is read as that line, and a
+/// polynomial one of degree at most [`MAX_BEZIER_DEGREE`] or a rational quadratic as its Bezier
 /// spans, several segments for the one use, its first and last span ending at the use's
 /// vertices where the curve ends within the edge's or that vertex's recorded accuracy of them
 /// (a fitted edge the body holds to its accuracy, as a line or an arc is read between its
@@ -91,16 +131,53 @@ fn one_segment_a_use(pieces: Vec<Vec<Vec<Segment>>>) -> Option<Vec<Vec<Segment>>
 /// A flat net's face ([`flat_net`]) is read so too, its edges seen along the net's plane's
 /// normal: loops that keep apart there keep apart on the net.
 pub(crate) fn plane_region_loops(face: Face<'_>, tol: f64) -> Option<Vec<Vec<Segment>>> {
+    free(|toll| paid_region_loops(face, tol, toll))
+}
+
+/// [`plane_region_loops`], `toll` asked before each loop, each use and each block of a spline's
+/// points and spans.
+pub(crate) fn paid_region_loops<E>(
+    face: Face<'_>,
+    tol: f64,
+    toll: Toll<'_, E>,
+) -> Result<Option<Vec<Vec<Segment>>>, E> {
     let frame = match face.surface() {
         Surface::Plane(pl) => *pl.frame(),
-        s => flat_net(s, tol)?,
+        s => {
+            if let Surface::Nurbs(net) = s {
+                for block in net.points().points().chunks(AT_ONCE) {
+                    toll(block.len())?;
+                }
+            }
+            match flat_net(s, tol) {
+                Some(f) => f,
+                None => return Ok(None),
+            }
+        }
     };
-    Some(
-        held_pieces(face, &frame, Some(tol), true)?
-            .into_iter()
-            .map(|lp| lp.into_iter().flatten().collect())
-            .collect(),
-    )
+    let read = Reading {
+        arcs: Some(tol),
+        every: true,
+    };
+    Ok(held_pieces(face, &frame, read, true, toll)?.map(flat))
+}
+
+/// Which NURBS edges a reading takes past the polynomial ones of degree at most 3.
+#[derive(Clone, Copy)]
+struct Reading {
+    /// A rational quadratic proved within this of a circle's arc, as that arc.
+    arcs: Option<f64>,
+    /// Every one a plane segment holds: straight, a polynomial of degree at most
+    /// [`MAX_BEZIER_DEGREE`], a conic's spans.
+    every: bool,
+}
+
+impl Reading {
+    /// None past those.
+    const PLAIN: Self = Self {
+        arcs: None,
+        every: false,
+    };
 }
 
 /// Each use of each loop of plane face `face` as its plane segments: one for a line, a circle
@@ -112,11 +189,31 @@ pub(crate) fn plane_use_pieces(
     face: Face<'_>,
     arcs: Option<f64>,
 ) -> Option<Vec<Vec<Vec<Segment>>>> {
-    held_pieces(face, plane_frame(face)?, arcs, arcs.is_some())
+    let frame = plane_frame(face)?;
+    let read = Reading { arcs, every: false };
+    free(|toll| held_pieces(face, frame, read, arcs.is_some(), toll))
+}
+
+/// The region that `outer` and `holes` bound in the plane of `frame`, whose coordinates they are in, for loops read off
+/// a body: a gap of the resolution stays by the rounding of their places in space ([`Region::stands_in`]), wherever the
+/// plane's origin lies.
+///
+/// # Errors
+///
+/// [`Region::new`]'s.
+pub(crate) fn face_region(
+    frame: &Frame,
+    outer: Vec<Segment>,
+    holes: Vec<Vec<Segment>>,
+    res: Resolution,
+) -> Result<Region, PlanarError> {
+    let region = Region::new(outer, holes, res)?;
+    region.stands_in(core::slice::from_ref(frame), 0.0)?;
+    Ok(region)
 }
 
 /// The frame of `face`'s plane, `None` when the face is not on one.
-fn plane_frame<S: Stage>(face: Face<'_, S>) -> Option<&Frame> {
+pub(crate) fn plane_frame<S: Stage>(face: Face<'_, S>) -> Option<&Frame> {
     match face.surface() {
         Surface::Plane(pl) => Some(pl.frame()),
         _ => None,
@@ -144,27 +241,50 @@ pub(crate) fn flat_net(s: &Surface, tol: f64) -> Option<Frame> {
 /// rounding of a net made flat, which one offset far from the origin and run on may pass.
 #[must_use]
 pub fn flat_face(f: Face<'_>, tol: f64) -> Option<(Point3, Vec3)> {
-    let (o, n) = match f.surface() {
-        Surface::Plane(p) => (p.frame().origin(), p.frame().z().as_vec()),
-        s @ Surface::Nurbs(net) => {
-            let trim = f.uv_box()?;
-            let mid = Point2::new(trim.x_interval().mid(), trim.y_interval().mid());
-            let n = s.normal(mid, [Approach::Above; 2])?.as_vec();
-            let &[x, y, z] = net.points().points().first()?;
-            let o = Point3::new(x, y, z);
-            if net_height(net, trim, o, n).is_none_or(|h| h > tol) {
-                return None;
-            }
-            (o, n)
-        }
-        _ => return None,
-    };
+    let Ok(flat) = flat_face_by(f, tol, |_| Ok::<(), Infallible>(()));
+    flat
+}
+
+/// [`flat_face`], with `charge` told before each part of the read how much it is: nothing for a plane; for
+/// a net 1 for each use of the face and the stored points of its pcurve, what [`Face::uv_box_by`] tells, the
+/// net's points once more where the trim runs on past it, and every point that is held to the plane, a few
+/// at a time.
+///
+/// # Errors
+///
+/// The one `charge` gives, which ends the read: it says nothing of whether the face is flat.
+pub(crate) fn flat_face_by<E>(
+    f: Face<'_>,
+    tol: f64,
+    mut charge: impl FnMut(u64) -> Result<(), E>,
+) -> Result<Option<(Point3, Vec3)>, E> {
     let solid = |side| f.shell(side).region().is_solid();
-    match (solid(FaceSide::Front), solid(FaceSide::Back)) {
-        (false, true) => Some((o, n)),
-        (true, false) => Some((o, -n)),
-        _ => None,
+    let sign = match (solid(FaceSide::Front), solid(FaceSide::Back)) {
+        (false, true) => 1.0,
+        (true, false) => -1.0,
+        _ => return Ok(None),
+    };
+    let net = match f.surface() {
+        Surface::Plane(p) => {
+            return Ok(Some((p.frame().origin(), p.frame().z().as_vec() * sign)));
+        }
+        Surface::Nurbs(net) => net,
+        _ => return Ok(None),
+    };
+    for u in f.uses() {
+        charge(1 + u.geom().stored_points())?;
     }
+    let Some(trim) = f.uv_box_by(&mut charge)? else {
+        return Ok(None);
+    };
+    let mid = Point2::new(trim.x_interval().mid(), trim.y_interval().mid());
+    let normal = f.surface().normal(mid, [Approach::Above; 2]);
+    let Some((n, &[x, y, z])) = normal.zip(net.points().points().first()) else {
+        return Ok(None);
+    };
+    let (o, n) = (Point3::new(x, y, z), n.as_vec());
+    let height = net_height(net, trim, o, n, &mut charge)?;
+    Ok(height.is_some_and(|h| h <= tol).then_some((o, n * sign)))
 }
 
 /// A bound on how far `net` stands from the plane through `o` square to the unit vector `n`, over
@@ -176,7 +296,16 @@ pub fn flat_face(f: Face<'_>, tol: f64) -> Option<(Point3, Vec3)> {
 /// off the points of the net continued over the trim, with the bound on their rounding. Along a
 /// period nothing is continued. The points are the homogeneous ones of a rational net, by
 /// which it is evaluated.
-fn net_height(net: &NurbsSurface<3>, trim: Extent2d, o: Point3, n: Vec3) -> Option<f64> {
+///
+/// `charge` is told of the points before they are read, [`READ_AT_ONCE`] of them at a time, and of the
+/// net's own once before it is continued; its error ends the read.
+fn net_height<E>(
+    net: &NurbsSurface<3>,
+    trim: Extent2d,
+    o: Point3,
+    n: Vec3,
+    charge: &mut impl FnMut(u64) -> Result<(), E>,
+) -> Result<Option<f64>, E> {
     let own = net.domain();
     let along = |axis, own: Extent1d, trim: Extent1d| match net.period(axis) {
         Some(_) => own,
@@ -189,7 +318,10 @@ fn net_height(net: &NurbsSurface<3>, trim: Extent2d, o: Point3, n: Vec3) -> Opti
     let (longer, off) = if over == own {
         (None, 0.0)
     } else {
-        let (longer, off) = net.extended_bounded(over).ok()?;
+        charge(net.points().points().len() as u64)?;
+        let Ok((longer, off)) = net.extended_bounded(over) else {
+            return Ok(None);
+        };
         (Some(longer), off)
     };
     let net = longer.as_ref().unwrap_or(net);
@@ -203,9 +335,15 @@ fn net_height(net: &NurbsSurface<3>, trim: Extent2d, o: Point3, n: Vec3) -> Opti
     let lengths = point(n.x.abs()) + point(n.y.abs()) + point(n.z.abs());
     let off_height = point(off) * (lengths + point(foot));
     let mut most = 0.0_f64;
-    for &[x, y, z] in points.points() {
+    for (i, &[x, y, z]) in points.points().iter().enumerate() {
+        if i % READ_AT_ONCE == 0 {
+            charge(READ_AT_ONCE.min(points.points().len() - i) as u64)?;
+        }
         let w = if net.is_rational() {
-            weights.next()?
+            let Some(w) = weights.next() else {
+                return Ok(None);
+            };
+            w
         } else {
             1.0
         };
@@ -217,17 +355,20 @@ fn net_height(net: &NurbsSurface<3>, trim: Extent2d, o: Point3, n: Vec3) -> Opti
         };
         let least = Ivl::difference(w, off);
         if !least.is_positive() {
-            return None;
+            return Ok(None);
         }
         let height = along([from(x, o.x), from(y, o.y), from(z, o.z)]).mag();
         let h = ((point(height) + off_height) / least).mag();
         if !h.is_finite() {
-            return None;
+            return Ok(None);
         }
         most = most.max(h);
     }
-    Some(most)
+    Ok(Some(most))
 }
+
+/// How many of a net's points are read between two charges ([`flat_face_by`]).
+const READ_AT_ONCE: usize = 256;
 
 /// [`plane_loops`] for a region check ([`crate::replace::judge_loops`]): each use's ends read
 /// to their records as [`plane_region_loops`] reads them, so an arc whose end vertex stands
@@ -236,108 +377,143 @@ fn net_height(net: &NurbsSurface<3>, trim: Extent2d, o: Point3, n: Vec3) -> Opti
 /// two radii, which rounds either way where the end stands just the zone off (a closed
 /// crevice's mouth foot, 100 from the origin).
 pub(crate) fn plane_held_loops(face: Face<'_>) -> Option<Vec<Vec<Segment>>> {
-    one_segment_a_use(held_pieces(face, plane_frame(face)?, None, true)?)
+    let frame = plane_frame(face)?;
+    one_segment_a_use(free(|toll| {
+        held_pieces(face, frame, Reading::PLAIN, true, toll)
+    })?)
 }
 
 /// [`plane_use_pieces`], each use's ends read to their records (`held`) or exactly.
-fn held_pieces(
+fn held_pieces<E>(
     face: Face<'_>,
     fr: &Frame,
-    arcs: Option<f64>,
+    read: Reading,
     held: bool,
-) -> Option<Vec<Vec<Vec<Segment>>>> {
-    pieces_with(face, fr, arcs, |u| {
-        let (a, b) = (u.start(), u.end());
-        let acc = |r: Option<&scx_num::Recorded>| r.map_or(0.0_f64, |r| r.acc.length().mm());
-        // Only a region check reads an edge's ends to their accuracy.
-        let held = |v: f64| if held { v } else { 0.0 };
-        let edge = acc(u.edge().accuracy());
-        Some((
-            u.edge().shape(),
-            [a.point(), b.point()],
-            a.id() == b.id(),
-            [
-                held(edge.max(acc(a.accuracy()))),
-                held(edge.max(acc(b.accuracy()))),
-            ],
-        ))
-    })
+    toll: Toll<'_, E>,
+) -> Result<Option<Vec<Vec<Vec<Segment>>>>, E> {
+    pieces_with(face, fr, read, |u| Some(held_ends(u, held)), toll)
+}
+
+/// The ends of a use in a body, read to their records' accuracy (`held`) or exactly.
+fn held_ends(u: Use<'_>, held: bool) -> Ends<'_> {
+    let (a, b) = (u.start(), u.end());
+    let acc = |r: Option<&scx_num::Recorded>| r.map_or(0.0_f64, |r| r.acc.length().mm());
+    // Only a region check reads an edge's ends to their accuracy.
+    let held = |v: f64| if held { v } else { 0.0 };
+    let edge = acc(u.edge().accuracy());
+    (
+        u.edge().shape(),
+        [a.point(), b.point()],
+        a.id() == b.id(),
+        [
+            held(edge.max(acc(a.accuracy()))),
+            held(edge.max(acc(b.accuracy()))),
+        ],
+    )
 }
 
 /// [`plane_use_pieces`] at any stage, each use's edge shape, end points, whether it is closed
 /// and how far a NURBS edge's spans may end from each end point (moved onto it) read by
-/// `ends`.
-fn pieces_with<'a, S: Stage>(
+/// `ends`; `toll` asked before each loop, use and block of a spline.
+fn pieces_with<'a, S: Stage, E>(
     face: Face<'a, S>,
     fr: &Frame,
-    arcs: Option<f64>,
-    ends: impl Fn(Use<'a, S>) -> Option<(&'a EdgeShape, [Point3; 2], bool, [f64; 2])>,
-) -> Option<Vec<Vec<Vec<Segment>>>> {
+    Reading { arcs, every }: Reading,
+    ends: impl Fn(Use<'a, S>) -> Option<Ends<'a>>,
+    toll: Toll<'_, E>,
+) -> Result<Option<Vec<Vec<Vec<Segment>>>>, E> {
     let mut loops = Vec::new();
     for lp in face.loops() {
+        toll(1)?;
         let mut uses = Vec::new();
         for u in lp.uses() {
-            let (shape, points, closed, allow) = ends(u)?;
-            let EdgeShape::Curve { curve, interval } = shape else {
-                return None;
+            toll(1)?;
+            let Some((shape, points, closed, allow)) = ends(u) else {
+                return Ok(None);
             };
-            let piece = if let Curve::Nurbs(n) = curve {
-                match arcs {
-                    Some(tol) if n.is_rational() => {
-                        let (circle, _) = curve.as_arc(*interval, tol)?;
-                        let arc = Curve::Circle(circle);
-                        let seg = use_segment(&arc, u.sense(), points, closed, fr)?;
-                        vec![seg.held_on_circle(allow[0].max(allow[1]))]
+            let EdgeShape::Curve { curve, interval } = shape else {
+                return Ok(None);
+            };
+            let read = match curve {
+                Curve::Nurbs(n) => {
+                    let mut read = None;
+                    if let Some(tol) = arcs
+                        && n.is_rational()
+                    {
+                        stored(n, toll)?;
+                        read = curve.as_arc(*interval, tol).and_then(|(circle, _)| {
+                            let arc = Curve::Circle(circle);
+                            let seg = use_segment(&arc, u.sense(), points, closed, fr)?;
+                            Some(vec![seg.held_on_circle(allow[0].max(allow[1]))])
+                        });
                     }
-                    _ => {
-                        let mut spans = nurbs_spans(n, *interval, u.sense(), fr)?;
-                        let [a, b] = points.map(|p| plane_point(fr, p));
-                        if let Some(first) = spans.first_mut() {
-                            onto(first, true, a, allow[0]);
-                        }
-                        if let Some(last) = spans.last_mut() {
-                            onto(last, false, b, allow[1]);
-                        }
-                        spans
+                    if read.is_none() {
+                        // (a line, before spans: at a high degree the one reading there is)
+                        let line = match arcs {
+                            Some(tol) if every && (n.is_rational() || n.degree() > 3) => {
+                                straight(n, *interval, fr, tol, toll)?
+                            }
+                            _ => None,
+                        };
+                        let spans = match line {
+                            Some(line) if u.sense() == Sense::Reversed => {
+                                Some(vec![line.reversed()])
+                            }
+                            Some(line) => Some(vec![line]),
+                            None => paid_spans(n, *interval, u.sense(), fr, every, toll)?,
+                        };
+                        read = spans.map(|s| ended(s, points.map(|p| plane_point(fr, p)), allow));
                     }
+                    read
                 }
-            } else if let (Curve::Ellipse(_), true) = (curve, closed) {
                 // A whole ellipse is two arcs (`Segment::Ellipse`): from the use's vertex to
                 // the point half its parameter round, and back.
-                let half = curve.point(interval.mid());
-                let [s, e] = points;
-                vec![
-                    use_segment(curve, u.sense(), [s, half], false, fr)?,
-                    use_segment(curve, u.sense(), [half, e], false, fr)?,
-                ]
-            } else {
+                Curve::Ellipse(_) if closed => {
+                    let half = curve.point(interval.mid());
+                    let [s, e] = points;
+                    let arc = |ends| use_segment(curve, u.sense(), ends, false, fr);
+                    arc([s, half]).zip(arc([half, e])).map(|(a, b)| vec![a, b])
+                }
                 // An arc read through its ends where they carry a record (ruling A).
-                let seg = use_segment(curve, u.sense(), points, closed, fr)?;
-                vec![seg.held_on_circle(allow[0].max(allow[1]))]
+                _ => use_segment(curve, u.sense(), points, closed, fr)
+                    .map(|seg| vec![seg.held_on_circle(allow[0].max(allow[1]))]),
+            };
+            let Some(piece) = read else {
+                return Ok(None);
             };
             uses.push(piece);
         }
         loops.push(uses);
     }
-    Some(loops)
+    Ok(Some(loops))
 }
 
-/// `seg`'s start (or end) moved onto `p` where it lies no farther than `allow` from it: a
-/// line's or a Bezier span's end point (the span's control polygon's end, so the rest of the
-/// span moves by less). Any other kind is left as it is.
+/// A spline's `spans`, the first's start and the last's end moved onto the use's ends `[a, b]`
+/// within `allow` ([`onto`]).
+fn ended(mut spans: Vec<Segment>, [a, b]: [Point2; 2], allow: [f64; 2]) -> Vec<Segment> {
+    if let Some(first) = spans.first_mut() {
+        onto(first, true, a, allow[0]);
+    }
+    if let Some(last) = spans.last_mut() {
+        onto(last, false, b, allow[1]);
+    }
+    spans
+}
+
+/// `seg`'s start (or end) moved onto `p` where it lies no farther than `allow` from it: a line's
+/// or a Bezier span's end point (the span's control polygon's end, so the rest of the span moves
+/// by less). Any other kind is left as it is.
 fn onto(seg: &mut Segment, at_start: bool, p: Point2, allow: f64) {
-    let end = match seg {
-        Segment::Line { start, end } | Segment::Cubic { start, end, .. } => {
-            if at_start {
-                start
-            } else {
-                end
-            }
-        }
-        _ => return,
-    };
+    if !matches!(
+        seg,
+        Segment::Line { .. } | Segment::Cubic { .. } | Segment::Conic { .. } | Segment::Bezier(_)
+    ) {
+        return;
+    }
+    let (a, b) = (seg.start(), seg.end());
+    let (end, ends) = if at_start { (a, [p, b]) } else { (b, [a, p]) };
     if end.distance(p) <= allow {
-        *end = p;
+        *seg = seg.with_ends(ends);
     }
 }
 
@@ -350,26 +526,69 @@ pub fn nurbs_spans(
     sense: Sense,
     fr: &Frame,
 ) -> Option<Vec<Segment>> {
-    if n.is_rational() {
-        return None;
+    free(|toll| paid_spans(n, interval, sense, fr, false, toll))
+}
+
+/// NURBS edge `n` over `interval` as the plane line between its ends, `None` where it is not shown
+/// to be one: every weight positive and every pole on its chord to rounding ([`STRAIGHT_ULPS`] of
+/// its largest coordinate, never more than a thousandth of the body's resolution, the bound a
+/// profile's straight spline is read by), running one way ([`Curve::line_within`]). So it holds at
+/// any degree. `toll` is asked before each pole.
+fn straight<E>(
+    n: &Arc<NurbsCurve<3>>,
+    interval: Extent1d,
+    fr: &Frame,
+    tol: f64,
+    toll: Toll<'_, E>,
+) -> Result<Option<Segment>, E> {
+    let mut size = 1.0_f64;
+    for block in n.points().chunks(AT_ONCE) {
+        toll(block.len())?;
+        size = block.iter().flatten().fold(size, |m, x| m.max(x.abs()));
     }
-    let flat: Vec<[f64; 2]> = n
-        .points()
-        .iter()
-        .map(|p| {
+    let bound = (STRAIGHT_ULPS * f64::EPSILON * size).min(tol * 1e-3);
+    let curve = Curve::Nurbs(Arc::clone(n));
+    let line = curve.line_within_paid(interval, bound, || toll(1))?;
+    let at = |t: f64| plane_point(fr, curve.point(t));
+    Ok(line.map(|_| Segment::line(at(interval.min()), at(interval.max()))))
+}
+
+/// [`nurbs_spans`], with `every` ([`Reading`]) also of a degree up to [`MAX_BEZIER_DEGREE`] and of
+/// a rational quadratic, `toll` asked before each block of its points and before each span.
+fn paid_spans<E>(
+    n: &NurbsCurve<3>,
+    interval: Extent1d,
+    sense: Sense,
+    fr: &Frame,
+    every: bool,
+    toll: Toll<'_, E>,
+) -> Result<Option<Vec<Segment>>, E> {
+    if n.is_rational() && !(every && n.degree() == 2) {
+        return Ok(None);
+    }
+    let mut flat: Vec<[f64; 2]> = Vec::with_capacity(n.points().len());
+    for block in n.points().chunks(AT_ONCE) {
+        toll(block.len())?;
+        flat.extend(block.iter().map(|p| {
             let q = plane_point(fr, Point3::new(p[0], p[1], p[2]));
             [q.x, q.y]
-        })
-        .collect();
-    let flat = NurbsCurve::new(n.knot_vector().clone(), flat, None).ok()?;
-    let mut piece = cubic_spans(&flat, interval.min(), interval.max())?;
+        }));
+    }
+    in_blocks(n.knots().len(), toll)?;
+    let weights = n.weights().map(<[f64]>::to_vec);
+    let Ok(flat) = NurbsCurve::new(n.knot_vector().clone(), flat, weights) else {
+        return Ok(None);
+    };
+    let Some(mut piece) = cubic_spans(&flat, interval.min(), interval.max(), every, toll)? else {
+        return Ok(None);
+    };
     if sense == Sense::Reversed {
         piece.reverse();
         for p in &mut piece {
             *p = p.reversed();
         }
     }
-    Some(piece)
+    Ok(Some(piece))
 }
 
 /// One use of an edge lying in a plane as a plane segment, in the coordinates
@@ -502,6 +721,8 @@ pub(crate) struct Lobes {
     legs: BTreeMap<VertexId, Vec<Leg>>,
     /// The recorded accuracy of each such vertex that has one, in mm.
     accuracy: BTreeMap<VertexId, f64>,
+    /// The face's plane.
+    pub(crate) frame: Frame,
 }
 
 /// An edge as it leaves a vertex where a loop passes more than once, from the edge's own
@@ -621,7 +842,7 @@ fn lens(a: &Leg, b: &Leg, zone: f64) -> Option<(f64, [Point2; 2])> {
             let u = d * (1.0 / dd);
             // `a` along `u` from `c1` to the chord: `r1 - a` and `r1 + a` as products.
             let below = outer * (r2 - r1 + dd) / (2.0 * dd);
-            let above = (dd + r1 - r2) * (dd + r1 + r2) / (2.0 * dd);
+            let above = (r1 - r2 + dd) * (dd + r1 + r2) / (2.0 * dd);
             let h = (below * above).sqrt();
             let m = c1 + u * (r1 - below);
             let n = Vec2::new(-u.y, u.x) * h;
@@ -760,6 +981,7 @@ impl Lobes {
             from,
             legs,
             accuracy,
+            frame: *fr,
         })
     }
 
@@ -815,6 +1037,7 @@ impl Lobes {
         let mut ends: BTreeMap<VertexId, Vec<[Point2; 2]>> = BTreeMap::new();
         let mut out = Vec::new();
         for lobe in &self.lobes {
+            let lobe = whole_arcs(lobe);
             let n = lobe.len();
             let mut segs = Vec::new();
             for (i, &(seg, at)) in lobe.iter().enumerate() {
@@ -846,6 +1069,100 @@ impl Lobes {
         };
         let apart = ends.values().map(nearest).fold(0.0, f64::max);
         Some((out, apart))
+    }
+}
+
+/// `lobe` with the arcs of one circle or one ellipse that run on through a vertex no other
+/// corner shares read as one: a hole's seam just beside the shared vertex leaves a piece shorter
+/// than the cut. An ellipse once round, which one segment does not hold, is two halves.
+fn whole_arcs(lobe: &[(Segment, Option<VertexId>)]) -> Vec<(Segment, Option<VertexId>)> {
+    let mut out: Vec<(Segment, Option<VertexId>)> = Vec::with_capacity(lobe.len());
+    let first = lobe.iter().position(|l| l.1.is_some()).unwrap_or(0);
+    let (before, from) = lobe.split_at(first);
+    for &(seg, at) in from.iter().chain(before) {
+        if at.is_none()
+            && let Some((last, _)) = out.last_mut()
+            && let Some(one) = run_on(last, &seg)
+        {
+            *last = one;
+        } else {
+            out.push((seg, at));
+        }
+    }
+    let halves = |(seg, at): (Segment, Option<VertexId>)| match seg {
+        Segment::Ellipse {
+            centre,
+            major,
+            ratio,
+            start,
+            end,
+            sense,
+        } if start == end => {
+            let far = centre + (centre - start);
+            let half = |a, b| Segment::ellipse(centre, major, ratio, [a, b], sense);
+            vec![(half(start, far), at), (half(far, end), None)]
+        }
+        _ => vec![(seg, at)],
+    };
+    out.into_iter().flat_map(halves).collect()
+}
+
+/// `a` and `b` as one segment, where they are arcs of one circle or one ellipse run the same way.
+fn run_on(a: &Segment, b: &Segment) -> Option<Segment> {
+    match (*a, *b) {
+        (
+            Segment::Arc {
+                centre,
+                start,
+                sense,
+                ..
+            },
+            Segment::Arc {
+                centre: c,
+                end,
+                sense: s,
+                ..
+            },
+        ) if c == centre && s == sense => Some(Segment::arc(centre, start, end, sense)),
+        (
+            Segment::Ellipse {
+                centre,
+                major,
+                ratio,
+                start,
+                sense,
+                ..
+            },
+            Segment::Ellipse {
+                centre: c,
+                major: m,
+                ratio: r,
+                end,
+                sense: s,
+                ..
+            },
+        ) if c == centre && m == major && r.to_bits() == ratio.to_bits() && s == sense => {
+            Some(Segment::ellipse(centre, major, ratio, [start, end], sense))
+        }
+        _ => None,
+    }
+}
+
+/// How far a place in the coordinates of `fr` may stand off along a direction there by rounding.
+///
+/// A place is stored in space to half an ulp of each coordinate, and its plane coordinates are
+/// sums of three products of the difference from the frame's origin, each step rounded once more:
+/// under four `EPSILON` of what each space coordinate is summed from. Only the coordinates the
+/// direction runs along count, by how much it runs along them.
+pub(crate) fn place_error(fr: &Frame) -> impl Fn(Point2, Vec2) -> f64 {
+    let (o, x, y) = (fr.origin(), fr.x().as_vec(), fr.y().as_vec());
+    move |p, n| {
+        let across = x * n.x + y * n.y;
+        let size = |o: f64, x: f64, y: f64| o.abs() + (x * p.x).abs() + (y * p.y).abs();
+        4.0 * f64::EPSILON
+            * (across.x.abs() * size(o.x, x.x, y.x)
+                + across.y.abs() * size(o.y, x.y, y.y)
+                + across.z.abs() * size(o.z, x.z, y.z))
     }
 }
 
@@ -946,7 +1263,7 @@ fn shortened(seg: &Segment, start: bool, end: bool, s: f64) -> Option<Segment> {
 /// ([`scx_planar::Region::holds_lines`]).
 pub(crate) fn uv_loops(face: Face<'_>, tol: f64) -> Option<UvLoops> {
     let mut walks = Vec::new();
-    for (lp, pieces) in face.loops().zip(uv_use_pieces(face)?) {
+    for (lp, pieces) in face.loops().zip(free(|toll| uv_use_pieces(face, toll))?) {
         walks.push(
             lp.uses()
                 .zip(pieces)
@@ -962,7 +1279,16 @@ pub(crate) fn uv_loops(face: Face<'_>, tol: f64) -> Option<UvLoops> {
                 .collect(),
         );
     }
-    fold_lines(walks, tol)
+    let far = face
+        .uses()
+        .map(|u| u.start().point().to_array())
+        .fold(TAU, |far, [x, y, z]| {
+            far.max(fmath::hypot(fmath::hypot(x, y), z))
+        });
+    Some(UvLoops {
+        far,
+        ..fold_lines(walks, tol)?
+    })
 }
 
 /// A curved face's loops in its uv, and the lines they ran down and back ([`uv_loops`]).
@@ -973,6 +1299,26 @@ pub(crate) struct UvLoops {
     /// Whether a loop keeps a line it runs down and back, as it does not close without it: no
     /// region.
     pub(crate) kept: bool,
+    /// How far out the face stands, and no less than a turn: the uv is no more rounded than that, wherever its own
+    /// origin lies.
+    pub(crate) far: f64,
+}
+
+impl UvLoops {
+    /// The region the loops bound in the uv, the first of them the outer; the lines are not looked at. `None` where
+    /// there is no loop.
+    pub(crate) fn region(
+        loops: Vec<Vec<Segment>>,
+        far: f64,
+        res: Resolution,
+    ) -> Option<Result<Region, PlanarError>> {
+        let mut loops = loops.into_iter();
+        let region = Region::new(loops.next()?, loops.collect(), res);
+        Some(region.and_then(|region| {
+            region.stands_within(far)?;
+            Ok(region)
+        }))
+    }
 }
 
 /// One use of a loop as [`fold_lines`] walks it: its edge, whether another face uses that
@@ -1047,7 +1393,12 @@ fn fold_lines(walks: Vec<Vec<Walked>>, tol: f64) -> Option<UvLoops> {
             spread,
         })
         .collect();
-    Some(UvLoops { loops, lines, kept })
+    Some(UvLoops {
+        loops,
+        lines,
+        kept,
+        far: f64::INFINITY,
+    })
 }
 
 /// The ends of a line run `down` and back `up`, as `down` has them, the one it leaves its loop
@@ -1073,12 +1424,18 @@ fn closes(segs: &[Segment], tol: f64) -> bool {
 
 /// Each use of each loop of curved face `face` as its uv segments, in the use's direction
 /// ([`uv_loops`]' reading: a straight pcurve as a line, a traced one as its Bezier spans); a
-/// pole's point use as none. `None` where a pcurve is of another kind.
-fn uv_use_pieces(face: Face<'_>) -> Option<Vec<Vec<Vec<Segment>>>> {
+/// pole's point use as none. `None` where a pcurve is of another kind. `toll` is
+/// asked before each loop and use, and for a spline as in [`cubic_spans`].
+fn uv_use_pieces<E>(
+    face: Face<'_>,
+    toll: Toll<'_, E>,
+) -> Result<Option<Vec<Vec<Vec<Segment>>>>, E> {
     let mut loops = Vec::new();
     for lp in face.loops() {
+        toll(1)?;
         let mut uses = Vec::new();
         for u in lp.uses() {
+            toll(1)?;
             let mut piece: Vec<Segment> = match u.geom() {
                 UseGeom::Pcurve {
                     curve: c @ (Curve2::Line(_) | Curve2::AngleLine(_)),
@@ -1090,9 +1447,12 @@ fn uv_use_pieces(face: Face<'_>) -> Option<Vec<Vec<Vec<Segment>>>> {
                 UseGeom::Pcurve {
                     curve: Curve2::Nurbs(n),
                     interval,
-                } => cubic_spans(n, interval.min(), interval.max())?,
+                } => match cubic_spans(n, interval.min(), interval.max(), false, toll)? {
+                    Some(spans) => spans,
+                    None => return Ok(None),
+                },
                 UseGeom::Point(_) => Vec::new(),
-                UseGeom::Pcurve { .. } => return None,
+                UseGeom::Pcurve { .. } => return Ok(None),
             };
             if u.sense() == Sense::Reversed {
                 piece.reverse();
@@ -1104,18 +1464,26 @@ fn uv_use_pieces(face: Face<'_>) -> Option<Vec<Vec<Vec<Segment>>>> {
         }
         loops.push(uses);
     }
-    Some(loops)
+    Ok(Some(loops))
 }
 
 /// Each use of each loop of `face` as segments in the face's own plane: its plane's frame
 /// for a face on a plane ([`plane_region_loops`]' reading, fitted edges to `tol`), its uv
 /// otherwise ([`uv_loops`]' reading). Loops and uses in the record's order. `None` where a
-/// use is not read so.
-pub(crate) fn use_pieces(face: Face<'_>, tol: f64) -> Option<Vec<Vec<Vec<Segment>>>> {
-    if matches!(face.surface(), Surface::Plane(_)) {
-        plane_use_pieces(face, Some(tol))
-    } else {
-        uv_use_pieces(face)
+/// use is not read so. `toll` is asked before each loop and use, and for a spline's points, knots
+/// and spans.
+pub(crate) fn use_pieces<E>(
+    face: Face<'_>,
+    tol: f64,
+    toll: Toll<'_, E>,
+) -> Result<Option<Vec<Vec<Vec<Segment>>>>, E> {
+    let read = Reading {
+        arcs: Some(tol),
+        every: false,
+    };
+    match face.surface() {
+        Surface::Plane(pl) => held_pieces(face, pl.frame(), read, true, toll),
+        _ => uv_use_pieces(face, toll),
     }
 }
 
@@ -1133,28 +1501,46 @@ pub(crate) enum Turning {
 /// The turning of the closed chain `pieces` (uses' segments in order) in its face's plane or
 /// uv ([`use_pieces`]), from its signed area with its bound
 /// ([`scx_planar::loop_orientation`]); `None` where it does not close within `tol` (not
-/// read).
-pub(crate) fn chain_turning<'a>(
-    pieces: impl IntoIterator<Item = &'a Vec<Segment>>,
+/// read). `toll` is asked for the segments before they are read, however many one use has.
+pub(crate) fn chain_turning<E>(
+    pieces: &[&Vec<Segment>],
     tol: f64,
-) -> Option<Turning> {
-    let segs: Vec<Segment> = pieces.into_iter().flatten().copied().collect();
-    if segs.is_empty() || !closes(&segs, tol) {
-        return None;
+    toll: Toll<'_, E>,
+) -> Result<Option<Turning>, E> {
+    let mut segs: Vec<Segment> = Vec::new();
+    for piece in pieces {
+        for block in piece.chunks(AT_ONCE) {
+            toll(block.len())?;
+            segs.extend_from_slice(block);
+        }
     }
-    Some(match scx_planar::loop_orientation(&segs) {
+    if segs.is_empty() || !closes(&segs, tol) {
+        return Ok(None);
+    }
+    Ok(Some(match scx_planar::loop_orientation(&segs) {
         Some(true) => Turning::Left,
         Some(false) => Turning::Right,
         None => Turning::Undecided,
-    })
+    }))
 }
 
 /// The Bezier spans of the polynomial curve `n` of degree 1 to 3 over `[a, b]`, each a cubic
-/// (a line for degree 1): `None` for a rational, unclamped or higher-degree curve.
-fn cubic_spans(n: &NurbsCurve<2>, a: f64, b: f64) -> Option<Vec<Segment>> {
+/// (a line for degree 1): `None` for a rational, unclamped or higher-degree curve. With `every`
+/// ([`Reading`]) also one of degree up to [`MAX_BEZIER_DEGREE`], each span a [`Segment::Bezier`],
+/// and a rational quadratic, each a conic's arc. `toll` is asked for the points and knots stored
+/// before each walk over them (a cut to `[a, b]`, the raising), before each inner knot raised for the
+/// points about it, and before each span.
+fn cubic_spans<E>(
+    n: &NurbsCurve<2>,
+    a: f64,
+    b: f64,
+    every: bool,
+    toll: Toll<'_, E>,
+) -> Result<Option<Vec<Segment>>, E> {
     let p = n.degree();
-    if n.is_rational() || !(1..=3).contains(&p) {
-        return None;
+    let most = if every { MAX_BEZIER_DEGREE } else { 3 };
+    if !(1..=most).contains(&p) || n.is_rational() && !(every && p == 2) {
+        return Ok(None);
     }
     let clamped = |k: &[f64]| {
         let (Some(&lo), Some(&hi)) = (k.first(), k.last()) else {
@@ -1165,41 +1551,64 @@ fn cubic_spans(n: &NurbsCurve<2>, a: f64, b: f64) -> Option<Vec<Segment>> {
             && k.iter().rev().take(p + 1).all(|&t| t == hi)
     };
     if !clamped(n.knots()) {
-        return None;
+        return Ok(None);
     }
     let d = n.domain();
     let eps = 1e-12 * (d.max() - d.min()).abs().max(1.0);
-    let mut c = n.clone();
+    let mut c = std::borrow::Cow::Borrowed(n);
     if a > d.min() + eps {
-        c = c.split(a).ok()?.1;
+        stored(&c, toll)?;
+        match c.split(a) {
+            Ok((_, right)) => c = std::borrow::Cow::Owned(right),
+            Err(_) => return Ok(None),
+        }
     }
     if b < c.domain().max() - eps {
-        c = c.split(b).ok()?.0;
-    }
-    // Every inner knot raised to the degree: the points then fall into spans of p + 1.
-    let knots = c.knots().to_vec();
-    let inner = knots
-        .get(p + 1..knots.len().saturating_sub(p + 1))
-        .unwrap_or(&[]);
-    let mut at = 0;
-    while let Some(&t) = inner.get(at) {
-        let m = inner.iter().skip(at).take_while(|&&k| k == t).count();
-        if m < p {
-            c = c.insert_knot(t, p - m).ok()?;
+        stored(&c, toll)?;
+        match c.split(b) {
+            Ok((left, _)) => c = std::borrow::Cow::Owned(left),
+            Err(_) => return Ok(None),
         }
-        at += m;
     }
-    let q: Vec<Point2> = c.points().iter().map(|x| Point2::new(x[0], x[1])).collect();
-    let mut out = Vec::with_capacity(q.len() / p);
-    for w in q.windows(p + 1).step_by(p) {
-        out.push(match *w {
-            [s, e] => Segment::line(s, e),
-            [s, m, e] => Segment::cubic(s, s + (m - s) * (2.0 / 3.0), e + (m - e) * (2.0 / 3.0), e),
-            [s, c1, c2, e] => Segment::cubic(s, c1, c2, e),
-            _ => return None,
-        });
+    // Every inner knot raised to the degree, in one pass: the points then fall into spans of p + 1.
+    let raising = &mut |units| in_blocks(units, toll);
+    let Some(runs) = scx_nurbs::bezier::bezier_spans_paid(&c, raising)? else {
+        return Ok(None);
+    };
+    // With no knot raised the points are the curve's own; else each is made from its weighted one.
+    let own = (runs.len() * p + 1 == c.points().len()).then(|| c.points());
+    let mut out = Vec::with_capacity(runs.len());
+    for (i, run) in runs.iter().enumerate() {
+        toll(1)?;
+        let at = |j: usize| -> Option<Point2> {
+            let &(q, w) = run.get(j)?;
+            let [x, y] = match own {
+                Some(own) => *own.get(i * p + j)?,
+                None => q.map(|x| x / w),
+            };
+            Some(Point2::new(x, y))
+        };
+        let Some(points) = (0..=p).map(at).collect::<Option<Vec<Point2>>>() else {
+            return Ok(None);
+        };
+        let span = match (points.as_slice(), run.as_slice()) {
+            (&[s, m, e], &[(_, w0), (_, w1), (_, w2)]) if n.is_rational() => {
+                Segment::conic(s, m, e, w1 / (w0 * w2).sqrt())
+            }
+            (&[s, e], _) => Some(Segment::line(s, e)),
+            (&[s, m, e], _) => {
+                let (c1, c2) = (s + (m - s) * (2.0 / 3.0), e + (m - e) * (2.0 / 3.0));
+                Some(Segment::cubic(s, c1, c2, e))
+            }
+            (&[s, c1, c2, e], _) => Some(Segment::cubic(s, c1, c2, e)),
+            (all, _) => Segment::bezier(all),
+        };
+        let Some(span) = span else {
+            return Ok(None);
+        };
+        out.push(span);
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// Points whose hull holds segment `seg`, in its order from start to end: a line's, a
@@ -1285,17 +1694,21 @@ fn joint_clear(ha: &[Point2], hb: &[Point2], p: Point2) -> bool {
 /// segments apart in the loop have boxes (grown by `pad`) that meet, or where two do, a line
 /// separates their hulls by `pad` ([`hulls_apart`]); and at each joint the two segments meet
 /// only there ([`joint_clear`]). A loop of one segment (a whole circle) is
-/// clear; one of two is left to the exact check. `false` says nothing either way.
-fn loop_clear(lp: &[Segment], pad: f64) -> bool {
+/// clear; one of two is left to the exact check. `false` says nothing either way. `toll` is asked for
+/// each segment, and for the boxes still open beside each, [`AT_ONCE`] of them a unit.
+fn loop_clear<E>(lp: &[Segment], pad: f64, toll: Toll<'_, E>) -> Result<bool, E> {
     let n = lp.len();
     if n < 2 {
-        return true;
+        return Ok(true);
     }
     if n == 2 {
-        return false;
+        return Ok(false);
+    }
+    for block in lp.chunks(AT_ONCE) {
+        toll(block.len())?;
     }
     let Some(hulls) = lp.iter().map(hull).collect::<Option<Vec<Vec<Point2>>>>() else {
-        return false;
+        return Ok(false);
     };
     if !hulls
         .iter()
@@ -1303,7 +1716,7 @@ fn loop_clear(lp: &[Segment], pad: f64) -> bool {
         .zip(lp.iter().cycle().skip(1))
         .all(|((a, b), s)| joint_clear(a, b, s.start()))
     {
-        return false;
+        return Ok(false);
     }
     // Sweep the hulls' boxes along x: each meets only those still open when it starts.
     let apart = |i: usize, j: usize| match (hulls.get(i), hulls.get(j)) {
@@ -1318,16 +1731,19 @@ fn loop_clear(lp: &[Segment], pad: f64) -> bool {
     boxes.sort_by(|(i, a), (j, b)| a[0].total_cmp(&b[0]).then(i.cmp(j)));
     let mut open: Vec<(usize, [f64; 4])> = Vec::new();
     for (i, bi) in boxes {
+        if open.len() >= AT_ONCE {
+            toll(open.len() / AT_ONCE)?;
+        }
         open.retain(|(_, bj)| bj[1] >= bi[0]);
         for (j, bj) in &open {
             let apart_in_loop = (i + 1) % n != *j && (j + 1) % n != i;
             if apart_in_loop && meet(&bi, bj) && !apart(i, *j) {
-                return false;
+                return Ok(false);
             }
         }
         open.push((i, bi));
     }
-    true
+    Ok(true)
 }
 
 /// The box `[x_lo, x_hi, y_lo, y_hi]` of points `h`, grown by `pad`.
@@ -1376,7 +1792,7 @@ fn hulls_apart(a: &[Point2], b: &[Point2], pad: f64) -> bool {
 /// A box `[x_lo, x_hi, y_lo, y_hi]` holding segment `seg`, grown by `pad`: a line's ends,
 /// an arc's [`hull`] (its whole circle if it has none), a circle's circle, an ellipse's
 /// circle on its longer semi-axis, a cubic's control points.
-fn seg_box(seg: &Segment, pad: f64) -> [f64; 4] {
+pub(crate) fn seg_box(seg: &Segment, pad: f64) -> [f64; 4] {
     let round = |c: Point2, r: f64| [c.x - r, c.x + r, c.y - r, c.y + r];
     let pts = |p: &[Point2]| {
         p.iter().fold(
@@ -1430,21 +1846,36 @@ fn meet(a: &[f64; 4], b: &[f64; 4]) -> bool {
 /// loop by a ray cast against it. Only an outer loop of lines is cast against. `false`
 /// says nothing either way: the exact check decides.
 pub(crate) fn loops_apart(loops: &[Vec<Segment>], pad: f64) -> bool {
-    if !loops.iter().all(|lp| loop_clear(lp, pad)) {
-        return false;
+    free(|toll| loops_apart_paid(loops, pad, toll))
+}
+
+/// [`loops_apart`], `toll` asked before each loop is read against itself ([`loop_clear`]), and before each
+/// hole's segments are and its box is held against the outer segments' and the earlier holes', [`AT_ONCE`]
+/// of them a unit: the misses are paid for too.
+pub(crate) fn loops_apart_paid<E>(
+    loops: &[Vec<Segment>],
+    pad: f64,
+    toll: Toll<'_, E>,
+) -> Result<bool, E> {
+    for lp in loops {
+        if !loop_clear(lp, pad, toll)? {
+            return Ok(false);
+        }
     }
     let Some((outer, holes)) = loops.split_first() else {
-        return true;
+        return Ok(true);
     };
     if holes.is_empty() {
-        return true;
+        return Ok(true);
     }
     let outer_boxes: Vec<[f64; 4]> = outer.iter().map(|s| seg_box(s, pad)).collect();
     let mut hole_boxes: Vec<[f64; 4]> = Vec::with_capacity(holes.len());
     for hole in holes {
         let Some(first) = hole.first() else {
-            return false;
+            return Ok(false);
         };
+        let beside = outer_boxes.len() + hole_boxes.len();
+        toll(hole.len().div_ceil(AT_ONCE) + beside.div_ceil(AT_ONCE))?;
         let b = hole.iter().map(|s| seg_box(s, pad)).fold(
             [
                 f64::INFINITY,
@@ -1462,7 +1893,7 @@ pub(crate) fn loops_apart(loops: &[Vec<Segment>], pad: f64) -> bool {
             },
         );
         if outer_boxes.iter().any(|o| meet(o, &b)) || hole_boxes.iter().any(|h| meet(h, &b)) {
-            return false;
+            return Ok(false);
         }
         // The hole meets no outer segment's box, so it lies wholly on one side of the outer
         // loop: one point of it decides which, by the parity of a ray cast along +x. No
@@ -1477,11 +1908,11 @@ pub(crate) fn loops_apart(loops: &[Vec<Segment>], pad: f64) -> bool {
             }
         }
         if !inside {
-            return false;
+            return Ok(false);
         }
         hole_boxes.push(b);
     }
-    true
+    Ok(true)
 }
 
 /// What [`uv_boxes_apart`] finds of a face's loops.
@@ -2838,6 +3269,7 @@ pub(crate) mod tests {
     use scx_brep::{Brep, Document, Draft, EdgeGeom, EdgeUse, FaceRecord, LoopRecord, ShellRecord};
     use scx_brep::{FaceId, RegionId, VertexRecord};
     use scx_curve::{Curve, Line, Line2};
+    use scx_num::budget::Budget;
     use scx_num::extent1d::Extent1d;
     use scx_num::frame::Frame;
     use scx_num::units::Resolution;
@@ -2847,8 +3279,10 @@ pub(crate) mod tests {
     use scx_surface::Plane;
 
     use super::*;
+    use crate::error::LocalError;
     use crate::extend::ExtendRefusal;
     use crate::replace::{ReplaceRefusal, Verdict};
+    use crate::runs_on::Meter;
 
     #[test]
     fn advancing_cuts_can_cross_below_their_joint() {
@@ -3285,6 +3719,125 @@ pub(crate) mod tests {
         d.finish_unoriented(&Document::default()).unwrap().0
     }
 
+    /// [`polygon`] of a square, its first side a spline of `n` spans along it.
+    fn square_with_a_spline(n: usize) -> Brep {
+        let square = polygon(&[(0., 0.), (9., 0.), (9., 9.), (0., 9.)]);
+        let along = |x: f64| x == 0.0;
+        let e = square
+            .edges()
+            .find(|e| {
+                e.ends()
+                    .iter()
+                    .all(|&v| along(square.vertex(v).unwrap().point().y))
+            })
+            .unwrap()
+            .id();
+        let inner = (1..n).map(|i| i as f64 / n as f64);
+        let knots: Vec<f64> = [0.0; 4].into_iter().chain(inner).chain([1.0; 4]).collect();
+        let points = knots
+            .windows(5)
+            .map(|k| [3.0 * (k[1] + k[2] + k[3]), 0.0, 0.0])
+            .collect();
+        let curve = NurbsCurve::new(KnotVector::new(3, knots).unwrap(), points, None).unwrap();
+        square_with(&square, e, curve)
+    }
+
+    /// `square` with its edge `e` on `curve`.
+    fn square_with(square: &Brep, e: EdgeId, curve: NurbsCurve<3>) -> Brep {
+        let mut d = square.edit();
+        let interval = curve.domain();
+        d.edge_mut(e).unwrap().shape = EdgeShape::Curve {
+            curve: Curve::Nurbs(curve.into()),
+            interval,
+        };
+        let f = square.faces().next().unwrap().id();
+        d.write_pcurves(f, &Document::default()).unwrap();
+        d.finish_unoriented(&Document::default()).unwrap().0
+    }
+
+    /// A flat face's loops are read no farther than the last step paid for: never more than a block
+    /// at once however many spans one edge has, every span asked for, and a halt at any step the
+    /// answer.
+    #[test]
+    fn a_flat_face_s_spans_are_each_asked_for_and_a_halt_ends_them() {
+        let read = |b: &Brep, most: usize| {
+            let (mut asked, mut units, mut late) = (0, 0, 0);
+            let face = b.faces().next().unwrap();
+            let out = paid_region_loops(face, 1e-5, &mut |k| {
+                assert!((1..=AT_ONCE).contains(&k), "{k}");
+                late += usize::from(asked >= most);
+                asked += 1;
+                units += k;
+                if asked > most { Err(()) } else { Ok(()) }
+            });
+            assert!(late <= 1, "asked again after a halt");
+            (out, asked, units)
+        };
+        let mut before = 0;
+        for n in [150, 300] {
+            let b = square_with_a_spline(n);
+            let (out, asked, units) = read(&b, usize::MAX);
+            assert_eq!(out.unwrap().unwrap()[0].len(), n + 3);
+            // One for each point, each inner knot and each span at least.
+            assert!(units >= 3 * n, "{n}: {units}");
+            // twice the spans, twice the units but for 21 that no span adds: the loop, the uses, the ends' knots
+            assert!(units + 21 >= 2 * before, "{n}: {units} {before}");
+            before = units;
+            for most in 0..asked {
+                assert!(read(&b, most).0.is_err(), "{most} of {asked}");
+            }
+        }
+    }
+
+    /// A side that is one Bezier of any degree along it, weighted or not, is read as the line it is;
+    /// one that bows is read where a segment holds it: a polynomial up to degree 9, a conic.
+    #[test]
+    fn a_side_of_a_high_degree_is_read_where_it_is_a_line_or_a_segment_holds_it() {
+        let square = polygon(&[(0., 0.), (9., 0.), (9., 9.), (0., 9.)]);
+        let e = square
+            .edges()
+            .find(|e| {
+                e.ends()
+                    .iter()
+                    .all(|&v| square.vertex(v).unwrap().point().y == 0.0)
+            })
+            .unwrap();
+        let from = square.vertex(e.ends()[0]).unwrap().point().x;
+        for p in [1, 2, 3, 4, 7, 9, 10, 14] {
+            for weighted in [false, true] {
+                for bow in [0.0, -2.0] {
+                    let knots = [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+                    let points = (0..=p)
+                        .map(|i| {
+                            let t = i as f64 / p as f64;
+                            [(from - 9.0 * t).abs(), bow * 4.0 * t * (1.0 - t), 0.0]
+                        })
+                        .collect();
+                    let weights = weighted.then(|| (0..=p).map(|i| 1.0 + (i % 2) as f64).collect());
+                    let knots = KnotVector::new(p, knots).unwrap();
+                    let curve = NurbsCurve::new(knots, points, weights).unwrap();
+                    let b = square_with(&square, e.id(), curve);
+                    let read = plane_region_loops(b.faces().next().unwrap(), 1e-6);
+                    let lines = |l: &[Vec<Segment>]| {
+                        l[0].iter()
+                            .filter(|s| matches!(s, Segment::Line { .. }))
+                            .count()
+                    };
+                    let said = read.map(|l| (l[0].len(), lines(&l)));
+                    let want = match (bow == 0.0 || p == 1, weighted, p) {
+                        // (a line of degree 2 or 3 stays the span it was, the region's to read)
+                        (true, false, 2 | 3) | (false, false, ..=9) | (false, true, 2) => {
+                            Some((4, 3))
+                        }
+                        (true, ..) => Some((4, 4)),
+                        _ => None,
+                    };
+                    assert_eq!(said, want, "{p} {weighted} {bow}");
+                }
+            }
+        }
+    }
+
     /// A line of four fins run down and back is held whole against every other edge of the
     /// face, wherever its loop starts (row PF8251). Lengths are in resolutions: the outer loop's
     /// bottom is at 0, the line runs from (0, 0) to (0, 100). A hole across it from (-10, 1.3) to
@@ -3336,7 +3889,7 @@ pub(crate) mod tests {
                         .collect()
                 })
                 .collect();
-            scx_planar::Region::new(loops.remove(0), holes, res)
+            Region::new(loops.remove(0), holes, res)
                 .unwrap()
                 .holds_lines(&lines)
         };
@@ -3398,7 +3951,7 @@ pub(crate) mod tests {
                 mut loops, lines, ..
             } = fold_lines(vec![uses], tol).unwrap();
             assert_eq!((loops[0].len(), lines.len()), (6, 2));
-            scx_planar::Region::new(loops.remove(0), Vec::new(), res)
+            Region::new(loops.remove(0), Vec::new(), res)
                 .unwrap()
                 .holds_lines(&lines)
         };
@@ -3904,6 +4457,7 @@ pub(crate) mod tests {
             from: vec![0, 1, 1],
             legs: BTreeMap::new(),
             accuracy: BTreeMap::new(),
+            frame: Frame::WORLD,
         }
     }
 
@@ -4171,6 +4725,129 @@ pub(crate) mod tests {
         assert!(matches!(refused(&tiny), Some(R::LoopsUnchecked { .. })));
     }
 
+    /// A straight line over `[0, 1]` as a clamped spline of `spans` equal spans, its points where its
+    /// knots' means are.
+    fn long_line(degree: usize, spans: usize) -> NurbsCurve<2> {
+        let inner = (1..spans).map(|i| i as f64 / spans as f64);
+        let knots: Vec<f64> = core::iter::repeat_n(0.0, degree + 1)
+            .chain(inner)
+            .chain(core::iter::repeat_n(1.0, degree + 1))
+            .collect();
+        let mean = |i: usize| knots[i + 1..=i + degree].iter().sum::<f64>() / degree as f64;
+        let points = (0..spans + degree).map(|i| [40.0 * mean(i), 3.0 * mean(i)]);
+        let points = points.collect();
+        NurbsCurve::new(KnotVector::new(degree, knots).unwrap(), points, None).unwrap()
+    }
+
+    /// The spans read of a long spline are paid as they are made: four times the spans, four times the
+    /// units, no payment for more than a block, and a payment refused at any place ends the reading as that.
+    #[test]
+    fn a_long_spline_is_paid_as_it_is_read() {
+        for (degree, sizes) in [
+            (3, [64, 256, 1024]),
+            (2, [64, 256, 1024]),
+            (1, [2048, 8192, 32_768]),
+        ] {
+            for [a, b] in [[0.0, 1.0], [0.1003, 0.9007]] {
+                let took = sizes.map(|spans| {
+                    let n = long_line(degree, spans);
+                    let (mut used, mut asked) = (0, 0);
+                    let read = cubic_spans(&n, a, b, false, &mut |units| {
+                        assert!((1..=AT_ONCE).contains(&units), "{units}");
+                        used += units;
+                        asked += 1;
+                        Ok::<_, Infallible>(())
+                    });
+                    let read = read.unwrap().unwrap();
+                    if a == 0.0 {
+                        assert_eq!(read.len(), spans);
+                    }
+                    assert!(used >= spans, "{used} for {spans}");
+                    for halt in (0..asked).step_by(1 + asked / 16) {
+                        // the stop set once the reading is under way
+                        let stop = Stop::new();
+                        let budget = &mut Budget::unlimited();
+                        let mut at = 0;
+                        let read = cubic_spans(&n, a, b, false, &mut |units| {
+                            if at == halt {
+                                stop.set();
+                            }
+                            at += 1;
+                            Meter::new(budget, &stop).spend(units)
+                        });
+                        assert!(matches!(read, Err(LocalError::Stopped)));
+                        assert_eq!(at, halt + 1);
+                    }
+                    used
+                });
+                for w in took.windows(2) {
+                    assert!(3 * w[0] <= w[1] && w[1] <= 5 * w[0], "{degree}: {took:?}");
+                }
+            }
+        }
+    }
+
+    /// The spans are, to the bit, those of the knots inserted one after another, each on a curve of its
+    /// own: of every degree read, and of a rational quadratic; with a knot raised or none.
+    #[test]
+    fn the_spans_are_those_of_one_knot_after_another() {
+        for (degree, weighted) in (1..=MAX_BEZIER_DEGREE)
+            .map(|p| (p, false))
+            .chain([(2, true)])
+        {
+            for knots in [
+                vec![],
+                vec![0.2, 0.45, 0.7],
+                vec![0.3, 0.3, 0.8],
+                vec![1.0 / 3.0; degree],
+            ] {
+                if degree == 1 && knots.windows(2).any(|w| w[0] == w[1]) {
+                    continue;
+                }
+                let mut all = vec![0.0; degree + 1];
+                all.extend(&knots);
+                all.extend(vec![1.0; degree + 1]);
+                let count = all.len() - degree - 1;
+                let points: Vec<[f64; 2]> = (0..count)
+                    .map(|i| [i as f64 * 1.7, (i * i % 5) as f64 / 3.0])
+                    .collect();
+                let weights =
+                    weighted.then(|| (0..count).map(|i| 1.0 + (i * 3 % 4) as f64 / 7.0).collect());
+                let kv = KnotVector::new(degree, all).unwrap();
+                let n = NurbsCurve::new(kv, points, weights).unwrap();
+                let mut one = n.clone();
+                for &t in &knots {
+                    let have = one.knots().iter().filter(|&&k| k == t).count();
+                    one = one.insert_knot(t, degree - have).unwrap();
+                }
+                let free = &mut |_| Ok::<_, Infallible>(());
+                let read = cubic_spans(&n, 0.0, 1.0, true, free).unwrap().unwrap();
+                let at = |i: usize| Point2::new(one.points()[i][0], one.points()[i][1]);
+                assert_eq!(read.len() * degree + 1, one.points().len());
+                for (k, seg) in read.iter().enumerate() {
+                    let all: Vec<Point2> = (k * degree..=(k + 1) * degree).map(at).collect();
+                    let want = match (all.as_slice(), one.weights()) {
+                        (&[s, m, e], Some(w)) => {
+                            let w = &w[k * degree..];
+                            Segment::conic(s, m, e, w[1] / (w[0] * w[2]).sqrt()).unwrap()
+                        }
+                        (&[s, e], _) => Segment::line(s, e),
+                        (&[s, m, e], _) => {
+                            let third = |a: Point2| a + (m - a) * (2.0 / 3.0);
+                            Segment::cubic(s, third(s), third(e), e)
+                        }
+                        (&[s, c1, c2, e], _) => Segment::cubic(s, c1, c2, e),
+                        (all, _) => Segment::bezier(all).unwrap(),
+                    };
+                    assert_eq!(
+                        *seg, want,
+                        "degree {degree}, weighted {weighted}, {knots:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A Bezier span or a line whose end lies within the allowance of the use's vertex ends
     /// there (the region check reads a fitted edge to its recorded accuracy); one farther off,
     /// or a span of another kind, is left as it is.
@@ -4251,6 +4928,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`net_height`] along z, with nothing charged.
+    fn unpaid(net: &NurbsSurface<3>, trim: Extent2d, o: Point3) -> Option<f64> {
+        let mut free = |_| Ok::<(), Infallible>(());
+        let Ok(height) = net_height(net, trim, o, Vec3::Z, &mut free);
+        height
+    }
+
     /// The parabola of heights 0, 0.9, 0 over u from 0 to 1, in units of the tolerance, is flat to it
     /// there with a level middle. Half as far again on it stands at -1.35, which its own points do
     /// not say; so a trim that runs there is not flat. Weights that are one number change
@@ -4270,7 +4954,7 @@ pub(crate) mod tests {
         };
         let height = |net: &NurbsSurface<3>, u: f64| {
             let trim = Extent2d::from_bounds(0.0, 0.0, u, 1.0).unwrap();
-            net_height(net, trim, Point3::ORIGIN, Vec3::Z)
+            unpaid(net, trim, Point3::ORIGIN)
         };
         // The figures' own roundings, the enclosure's among them: under ten operations, each two
         // roundings wide at most.
@@ -4303,7 +4987,7 @@ pub(crate) mod tests {
         let weights = Net::new(3, 2, vec![1.1, 1.1, 1.4, 1.4, 1.1, 1.1]).unwrap();
         let net = NurbsSurface::new(u, v, points, Some(weights)).unwrap();
         let trim = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap();
-        let height = net_height(&net, trim, Point3::new(0.0, 0.0, far), Vec3::Z).unwrap();
+        let height = unpaid(&net, trim, Point3::new(0.0, 0.0, far)).unwrap();
         // The stored numerator at u = 0 less the exact 1.1 far, over 1.1, in whole numbers.
         let want = 2.219_460_227_280_801_6e-5;
         assert!(

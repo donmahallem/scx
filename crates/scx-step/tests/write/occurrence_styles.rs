@@ -2,7 +2,8 @@
 //! #722: a plate is blue everywhere except at one end of one path.
 
 use super::*;
-use scx_step::presentation::Presentation;
+use scx_num::math::Affine;
+use scx_step::presentation::{Presentation, Style};
 use scx_step::write::{OccurrenceStyle, StyleFault, plan};
 use scx_testkit::bodies::made::{Hole, plate};
 
@@ -162,6 +163,131 @@ fn only_the_selected_b_is_red_in_either_record_order() {
         let inherited = presentation(&cleared);
         assert!(inherited.occurrences.is_empty());
         assert_eq!(inherited.style_at(&here, item).unwrap().colour, BLUE);
+    }
+}
+
+/// Find A and B by name and check both the resolved colour and where it came from.
+fn checked_uses(imported: &Import, b_x: f64, painted: bool) -> [(Frame, &Style); 2] {
+    let tree = &imported.read.products;
+    let look = &imported.presentation;
+    let [built] = imported.built.as_slice() else {
+        panic!("expected one shared plate")
+    };
+    let item = built.entity;
+    assert_eq!(tree.parts.len(), 2);
+    let plate = tree.parts.iter().position(|p| p.name == "Plate").unwrap();
+    assert_eq!(tree.instances.len(), 3);
+    assert_eq!(tree.placed.len(), 2);
+    assert!(look.unresolved.is_empty());
+    assert_eq!(look.styles.len(), 1);
+    let base = &look.styles[&item];
+    assert_eq!(base.colour, BLUE);
+    assert_eq!(base.opacity, None);
+    assert_eq!(base.name, None);
+    assert_eq!(look.occurrences.len(), usize::from(painted));
+
+    [("A", 0.0), ("B", b_x)].map(|(name, expected)| {
+        let placed = tree
+            .placed
+            .iter()
+            .find(|p| {
+                tree.instances[p.instance]
+                    .by
+                    .as_ref()
+                    .is_some_and(|u| u.name == name)
+            })
+            .unwrap_or_else(|| panic!("missing Pair/{name}"));
+        assert_eq!(tree.instances[placed.instance].part, plate);
+        assert_eq!(tree.shapes[placed.shape].part, plate);
+        assert_eq!(placed.body, item);
+        let world = placed.world.placed().unwrap();
+        assert_eq!(
+            *world,
+            Affine::translation(Vec3::new(expected, 0.0, 0.0)),
+            "{name}"
+        );
+        let here = path(tree, placed.instance);
+        let resolved = look.style_at(&here, item).unwrap();
+        assert!(!look.hidden_at(&here, item));
+        if name == "B" && painted {
+            let own = &look.occurrences[&here];
+            assert_eq!(own.len(), 1);
+            assert_eq!(own[&item].style.as_ref(), Some(resolved));
+            assert_eq!(resolved.colour, RED);
+            assert_eq!(resolved.name.as_deref(), Some("Signal"));
+            assert_eq!(resolved.opacity, Some(0.25));
+        } else {
+            assert!(!look.occurrences.contains_key(&here), "{name}");
+            assert_eq!(resolved, base, "{name}");
+        }
+        let frame =
+            Frame::from_axes(world.apply(Point3::ORIGIN), world.x_axis(), world.z_axis()).unwrap();
+        (frame, resolved)
+    })
+}
+
+/// #935: carry the imported plate, placements and colours through each edit.
+#[test]
+fn moving_b_keeps_its_red_override_until_it_is_removed() {
+    enum Edit {
+        Paint,
+        Move,
+        Clear,
+    }
+
+    let hole = Hole {
+        centre: [15.0, 10.0],
+        radius: 4.0,
+    };
+    let body = plate(&at([0.0; 3]), [30.0, 20.0], mm(5.0), &[hole], &doc())
+        .unwrap()
+        .body;
+    let blue = Colour::opaque(BLUE).unwrap();
+    let options = WriteOptions::default().without_validation();
+    let mut text = save(&pair(&body, &blue), 1, &options);
+
+    for (x, painted, next) in [
+        (80.0, false, Some(Edit::Paint)),
+        (80.0, true, Some(Edit::Move)),
+        (85.0, true, Some(Edit::Clear)),
+        (85.0, false, None),
+    ] {
+        let (ex, imported) = read_back(&text);
+        // A stale override must not survive in the file even if the reader ignores it.
+        let overrides = ex.instances().filter(|(_, e)| e.name() == OVERRIDE);
+        assert_eq!(overrides.count(), usize::from(painted));
+        let [(a, base), (b, style)] = checked_uses(&imported, x, painted);
+        let Some(next) = next else { break };
+        let colour = Colour::opaque(base.colour).unwrap();
+        let mut parts = pair(&imported.built[0].body, &colour);
+        let children = &mut parts[1].children;
+        children[0].placement = a;
+        children[1].placement = b;
+        let mut opts = WriteOptions::default().without_validation();
+        match next {
+            Edit::Paint => opts.occurrence_styles.push(red(&[1])),
+            Edit::Move => {
+                let shift = Affine::translation(Vec3::new(5.0, 0.0, 0.0));
+                children[1].placement = b.transformed(&shift).unwrap().0;
+                // Write B first so an override tied to the old index would colour A.
+                children.reverse();
+                let paint = Colour::new(
+                    style.colour,
+                    style.opacity.unwrap(),
+                    style.name.as_ref().unwrap(),
+                )
+                .unwrap();
+                opts.occurrence_styles.push(OccurrenceStyle {
+                    path: vec![0],
+                    body: 0,
+                    face: None,
+                    colour: Some(paint),
+                    hidden: false,
+                });
+            }
+            Edit::Clear => {} // Leave out B's override. Both uses inherit the plate's blue.
+        }
+        text = save(&parts, 1, &opts);
     }
 }
 
@@ -696,11 +822,49 @@ const SHEETS: &str = include_str!("../data/local_spline_style.step");
 fn a_bad_control_point_cannot_colour_or_hide_a_face_on_another_sheet() {
     use scx_step::{BuildError, LocalSplineFault};
 
-    for bad_point in [false, true] {
+    // The same patch as a complex instance.
+    let complex = SHEETS
+        .replace(
+            "=LOCALLY_REFINED_SPLINE_SURFACE('',(",
+            "=(BOUNDED_SURFACE() GEOMETRIC_REPRESENTATION_ITEM() LOCALLY_REFINED_SPLINE_SURFACE((",
+        )
+        .replace(
+            ".F.,.F.,.F.,((0.,1.),(0.,1.)));",
+            ".F.,.F.,.F.,((0.,1.),(0.,1.))) REPRESENTATION_ITEM('') SURFACE());",
+        );
+    assert!(complex.contains("SURFACE());"));
+    // An edge of the face on a locally refined curve, simple and complex.
+    const LINE: &str = "#104=LINE('',#100,#103);";
+    assert!(SHEETS.contains(LINE));
+    let own = "(#901,#902),(0.,1.),(#100,#120),(1.,1.),.F.,.LR_B_SPLINE.,.F.,(0.,1.)";
+    let curved = SHEETS.replace(
+        LINE,
+        &format!("#104=LOCALLY_REFINED_SPLINE_CURVE('',{own});"),
+    );
+    let complex_curve = SHEETS.replace(
+        LINE,
+        &format!(
+            "#104=(BOUNDED_CURVE() CURVE() GEOMETRIC_REPRESENTATION_ITEM()
+LOCALLY_REFINED_SPLINE_CURVE({own}) REPRESENTATION_ITEM(''));"
+        ),
+    );
+    let surface = ("(#910,#911,#912,#913)", "(#1012,#911,#912,#913)");
+    let curve = ("(#100,#120)", "(#1012,#120)");
+    for (sheets, (good, bad), bad_point) in [
+        (SHEETS, surface, false),
+        (SHEETS, surface, true),
+        (complex.as_str(), surface, false),
+        (complex.as_str(), surface, true),
+        (curved.as_str(), curve, false),
+        (curved.as_str(), curve, true),
+        (complex_curve.as_str(), curve, false),
+        (complex_curve.as_str(), curve, true),
+    ] {
         for context in [10, 1010] {
-            let mut text = SHEETS.replace("(#9006),#10)", &format!("(#9006),#{context})"));
+            let mut text = sheets.replace("(#9006),#10)", &format!("(#9006),#{context})"));
             if bad_point {
-                text = text.replace("(#910,#911,#912,#913)", "(#1012,#911,#912,#913)");
+                assert!(text.contains(good));
+                text = text.replace(good, bad);
             }
             let ex = parse(&text).unwrap().exchange;
             let look = presentation(&ex);
@@ -731,6 +895,11 @@ fn a_bad_control_point_cannot_colour_or_hide_a_face_on_another_sheet() {
                     BuildError::LocalSpline {
                         face: 12,
                         surface: 920,
+                        cause: LocalSplineFault::Support,
+                        ..
+                    } | BuildError::LocalCurve {
+                        user: 106,
+                        curve: 104,
                         cause: LocalSplineFault::Support,
                         ..
                     }

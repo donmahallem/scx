@@ -20,7 +20,7 @@ use super::losses::{
 use super::modifier::is_word;
 use super::{
     AffectedPlane, DatumModifier, DatumValue, FileItem, PerUnit, Projection, Reader, Skip,
-    ToleranceModifier, Why, Zone,
+    ToleranceModifier, UnitSize, Why, Zone,
 };
 
 /// The most modifiers, projections and planes one record holds, more than the tables have: a
@@ -28,17 +28,61 @@ use super::{
 /// of two of its counts.
 pub(crate) const MAX_HELD: usize = 64;
 
-/// The word of a modifier a record can hold: one of an enumeration, not past what is kept of a
-/// text.
-fn short(modifier: &Param) -> Option<&str> {
-    word(modifier).filter(|w| is_word(w))
+/// A bare enumeration is accepted in either list. A typed one must name the enumeration
+/// of its own attribute, even when both enumerations have the same word.
+#[derive(Default)]
+pub(super) struct ModifierWord<'a> {
+    pub(super) word: &'a str,
+    pub(super) wrong_type: Option<&'a str>,
+}
+
+impl<'a> ModifierWord<'a> {
+    fn read(modifier: &'a Param, expected: &[&str]) -> Self {
+        let Some(word) = word(modifier) else {
+            return Self::default();
+        };
+        let wrong_type = match modifier {
+            Param::Typed { name, .. } if !expected.contains(&name.as_str()) => Some(name.as_str()),
+            _ => None,
+        };
+        Self { word, wrong_type }
+    }
+
+    pub(super) fn tolerance(m: &'a Param) -> Self {
+        Self::read(m, &["GEOMETRIC_TOLERANCE_MODIFIER"])
+    }
+
+    /// The attribute is a select, `DATUM_REFERENCE_MODIFIER`. Its values are written by the type
+    /// chosen, but a file that gives the select's own name names this attribute and no other.
+    pub(super) fn datum(m: &'a Param) -> Self {
+        let own = [
+            "SIMPLE_DATUM_REFERENCE_MODIFIER",
+            "DATUM_REFERENCE_MODIFIER",
+        ];
+        Self::read(m, &own)
+    }
+
+    pub(super) fn valued(v: &'a Instance) -> Self {
+        let Some(kind) = v.params().first() else {
+            return Self::default();
+        };
+        Self::read(kind, &["DATUM_REFERENCE_MODIFIER_TYPE"])
+    }
+
+    fn held(self) -> Option<&'a str> {
+        (self.wrong_type.is_none() && is_word(self.word)).then_some(self.word)
+    }
 }
 
 /// The modifiers the record of the tolerance `e` holds: those of its first [`MAX_HELD`] that have
 /// a word, each once, a word of no table as it is; of Ⓜ and Ⓛ the first.
 pub(super) fn held_modifiers(e: &Instance) -> Vec<ToleranceModifier> {
     let mut out: Vec<ToleranceModifier> = Vec::new();
-    for m in modifiers(e).iter().take(MAX_HELD).filter_map(short) {
+    let words = modifiers(e)
+        .iter()
+        .take(MAX_HELD)
+        .map(ModifierWord::tolerance);
+    for m in words.filter_map(ModifierWord::held) {
         let m = ToleranceModifier::of(m);
         let second = m.material().is_some() && out.iter().any(|o| o.material().is_some());
         if !second && !out.contains(&m) {
@@ -74,17 +118,20 @@ impl Reader<'_> {
         self.length(p).filter(|v| *v > 0.0)
     }
 
+    /// Only this entity carries a datum modifier's kind and length.
+    pub(super) fn valued_modifier(&self, m: &Param) -> Option<&Instance> {
+        self.find(m.as_ref_id()?)
+            .filter(|v| v.name() == "DATUM_REFERENCE_MODIFIER_WITH_VALUE")
+    }
+
     /// The modifier `m` of a datum reference, where a record can hold it: a word, or a kind and
     /// its positive value.
     pub(super) fn datum_modifier(&self, m: &Param) -> Option<DatumModifier> {
-        let Some(valued) = m.as_ref_id() else {
-            return short(m).map(DatumModifier::of);
+        let Some(v) = self.valued_modifier(m) else {
+            return ModifierWord::datum(m).held().map(DatumModifier::of);
         };
-        let v = self
-            .find(valued)
-            .filter(|v| v.name() == "DATUM_REFERENCE_MODIFIER_WITH_VALUE")?;
         Some(DatumModifier::Valued {
-            kind: DatumValue::of(v.params().first().and_then(short)?),
+            kind: DatumValue::of(ModifierWord::valued(v).held()?),
             value_mm: self.size(v.params().get(1))?,
         })
     }
@@ -111,18 +158,43 @@ impl Reader<'_> {
         1 + modifiers + letters.len() / MAX_TEXT
     }
 
+    /// A size of an area. [`Self::measure`] checks the typed value against its unit, and those two say
+    /// what it is. An entity that names a kind of measure too has to name that one.
+    fn area_size(&self, p: &Param) -> Option<UnitSize> {
+        let id = p.as_ref_id()?;
+        let (v, _, angular) = self.measure(id).ok()?;
+        let agrees = |name: &str| match name.strip_suffix("_MEASURE_WITH_UNIT") {
+            Some("LENGTH" | "POSITIVE_LENGTH") => !angular,
+            Some("PLANE_ANGLE" | "POSITIVE_PLANE_ANGLE") => angular,
+            Some(_) => false,
+            None => true,
+        };
+        let names = self.find(id)?.records().iter().map(|r| r.name.as_str());
+        if !names.into_iter().all(agrees) || !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+        Some(if angular {
+            UnitSize::Angle(v)
+        } else {
+            UnitSize::Length(v)
+        })
+    }
+
     /// The unit the value of the tolerance `e` holds for; none for no unit, and for one that
     /// cannot be read whole.
     pub(super) fn per_unit(&self, e: &Instance) -> Option<PerUnit> {
-        let size = self.size(e.record("GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT")?.first())?;
+        let unit = e.record("GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT")?;
         let Some(area) = e.record("GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT") else {
-            return PerUnit::of(None, size, None);
+            return self.size(unit.first()).map(PerUnit::Length);
         };
-        let second = match area.get(1) {
-            None | Some(Param::Unset | Param::Derived) => None,
-            p => Some(self.size(p)?),
+        let [first] = unit else { return None };
+        // Only a circle or square can have no second size, as checked by from_area.
+        let (kind, second) = match area {
+            [kind] | [kind, Param::Unset | Param::Derived] => (kind, None),
+            [kind, p] => (kind, Some(self.area_size(p)?)),
+            _ => return None,
         };
-        PerUnit::of(Some(area.first()?.as_enum()?), size, second)
+        PerUnit::from_area(kind.as_enum()?, self.area_size(first)?, second)
     }
 
     /// The shift of the unequally disposed zone of the tolerance `e`.
@@ -176,9 +248,24 @@ impl Reader<'_> {
         Ok((items, sizes))
     }
 
-    /// The `TOLERANCE_ZONE` the record of the tolerance `id` holds: its last.
+    /// The last zone of this tolerance. A spherical area needs its oriented zone
+    /// even if a plain zone follows it. The other zones still go to the losses.
     pub(super) fn held_zone(&self, id: u64) -> Option<u64> {
-        self.zones.get(&id)?.last().copied()
+        let zones = self.zones.get(&id)?;
+        if zones.len() > 1
+            && self
+                .find(id)?
+                .record("GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT")
+                .and_then(|a| a.first()?.as_enum())
+                == Some("SPHERICAL")
+            && let Some(&oriented) = zones.iter().rev().find(|&&z| {
+                self.find(z)
+                    .is_some_and(|e| e.has("ORIENTED_TOLERANCE_ZONE"))
+            })
+        {
+            return Some(oriented);
+        }
+        zones.last().copied()
     }
 
     /// The shape of the `TOLERANCE_ZONE` `zone`; none where it leads to no form, to one that
