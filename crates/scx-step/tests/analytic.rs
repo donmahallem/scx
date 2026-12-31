@@ -6040,27 +6040,42 @@ fn poly_box(w: &mut W, lo: V, hi: V) -> Vec<u64> {
         .to_vec()
 }
 
+/// `types` as one entity, with the outer shell of a block of 10 x 20 x 30 for `O` and the turned
+/// shells of voids of 3 x 4 x 5 and of 2 x 3 x 4 in it for `V` and `W`; and its id.
+fn of_types(types: &str, listed: bool) -> (Exchange, u64) {
+    let mut w = W::default();
+    let faces = poly_box(&mut w, [0.0; 3], [10.0, 20.0, 30.0]);
+    let outer = closed_shell(&mut w, &faces);
+    let mut void = |lo: V, hi: V| {
+        let faces = poly_box(&mut w, lo, hi);
+        let shell = closed_shell(&mut w, &faces);
+        w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"))
+    };
+    let first = void([2.0; 3], [5.0, 6.0, 7.0]);
+    let mut types = types
+        .replace("(O)", &format!("(#{outer})"))
+        .replace("(V)", &format!("(#{first})"));
+    // a shell that nothing names is a body of its own in a file that lists none
+    if types.contains("(V,W)") {
+        let second = void([6.0, 2.0, 2.0], [8.0, 5.0, 6.0]);
+        types = types.replace("(V,W)", &format!("(#{first},#{second})"));
+    }
+    let id = w.add(format!("({types})"));
+    let ex = if listed { w.file(&[id]) } else { w.unlisted(1) };
+    (ex, id)
+}
+
+/// The types of a plain solid with the outer shell of [`of_types`].
+const SOLID_TYPES: &str = "GEOMETRIC_REPRESENTATION_ITEM() MANIFOLD_SOLID_BREP(O) \
+                           REPRESENTATION_ITEM('n') SOLID_MODEL()";
+
 /// A body written as an entity of several types is the one those types make together, whichever
 /// comes first in the file: its outer shell is that of `MANIFOLD_SOLID_BREP`, its voids are those of
 /// `BREP_WITH_VOIDS`, its name that of `REPRESENTATION_ITEM`. A block of 10 x 20 x 30 with a void
 /// of 3 x 4 x 5.
 #[test]
 fn a_body_of_several_types_reads_each_from_its_own() {
-    // `types` with the outer shell for `O` and the turned shell of the void for `V`
-    let written = |types: &str, listed: bool| {
-        let mut w = W::default();
-        let faces = poly_box(&mut w, [0.0; 3], [10.0, 20.0, 30.0]);
-        let outer = closed_shell(&mut w, &faces);
-        let faces = poly_box(&mut w, [2.0; 3], [5.0, 6.0, 7.0]);
-        let void = closed_shell(&mut w, &faces);
-        let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{void},.F.)"));
-        let types = types.replace("(O)", &format!("(#{outer})"));
-        let id = w.add(format!("({})", types.replace("(V)", &format!("(#{void})"))));
-        let ex = if listed { w.file(&[id]) } else { w.unlisted(1) };
-        (ex, id)
-    };
-    let solid = "GEOMETRIC_REPRESENTATION_ITEM() MANIFOLD_SOLID_BREP(O) \
-                 REPRESENTATION_ITEM('n') SOLID_MODEL()";
+    let solid = SOLID_TYPES;
     for (types, faces, volume) in [
         (
             format!("BREP_WITH_VOIDS((V)) FACETED_BREP() {solid}"),
@@ -6074,6 +6089,7 @@ fn a_body_of_several_types_reads_each_from_its_own() {
         ),
         (format!("BREP_WITH_VOIDS((V)) {solid}"), 12, 5940.0),
         (format!("{solid} BREP_WITH_VOIDS((V))"), 12, 5940.0),
+        (format!("BREP_WITH_VOIDS((V,W)) {solid}"), 18, 5916.0),
         (format!("FACETED_BREP() {solid}"), 6, 6000.0),
         (solid.to_owned(), 6, 6000.0),
         (
@@ -6084,7 +6100,7 @@ fn a_body_of_several_types_reads_each_from_its_own() {
             6000.0,
         ),
     ] {
-        let (ex, id) = written(&types, true);
+        let (ex, id) = of_types(&types, true);
         let r = read(&ex, &ReadOptions::default()).unwrap();
         assert!(r.skipped.is_empty(), "{types}: {:?}", r.skipped);
         assert_eq!((r.bodies[0].entity, r.bodies[0].name.as_str()), (id, "n"));
@@ -6094,7 +6110,7 @@ fn a_body_of_several_types_reads_each_from_its_own() {
         near(vol(&b), volume);
     }
     // one that no representation lists
-    let (ex, _) = written(
+    let (ex, _) = of_types(
         &format!("BREP_WITH_VOIDS((V)) FACETED_BREP() {solid}"),
         false,
     );
@@ -6104,10 +6120,49 @@ fn a_body_of_several_types_reads_each_from_its_own() {
         "BREP_WITH_VOIDS((V)) FACETED_BREP() REPRESENTATION_ITEM('n')".to_owned(),
         format!("BREP_WITH_VOIDS() {solid}"),
     ] {
-        let (ex, id) = written(&types, true);
+        let (ex, id) = of_types(&types, true);
         let r = read(&ex, &ReadOptions::default()).unwrap();
         let skipped: Vec<u64> = r.skipped.iter().map(|s| s.entity).collect();
         assert_eq!((r.bodies.len(), skipped), (0, vec![id]), "{types}");
+    }
+}
+
+/// A body whose types are not one body, or that has one type twice, is skipped by name in every order
+/// of the types: read by one of them, it would lose the shells of the others without a word.
+#[test]
+fn a_body_of_types_that_do_not_stand_together_is_skipped() {
+    let (kind, once) = ("a body of one kind", "a body with each of its types once");
+    let solid = SOLID_TYPES;
+    let surface = "GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('n')";
+    for (types, expected) in [
+        (format!("{solid} SHELL_BASED_SURFACE_MODEL((V))"), kind),
+        (format!("SHELL_BASED_SURFACE_MODEL((V)) {solid}"), kind),
+        (format!("FACE_BASED_SURFACE_MODEL((V)) {solid}"), kind),
+        (format!("CSG_SOLID(V) {solid}"), kind),
+        (
+            format!("FACE_BASED_SURFACE_MODEL((O)) {surface} SHELL_BASED_SURFACE_MODEL((V))"),
+            kind,
+        ),
+        (format!("{solid} MANIFOLD_SOLID_BREP(V)"), once),
+        (format!("MANIFOLD_SOLID_BREP(V) {solid}"), once),
+        // also with the same shell in both
+        (
+            format!("BREP_WITH_VOIDS((V)) {solid} MANIFOLD_SOLID_BREP(O)"),
+            once,
+        ),
+        (
+            format!("BREP_WITH_VOIDS((V)) BREP_WITH_VOIDS((V)) {solid}"),
+            once,
+        ),
+    ] {
+        for listed in [true, false] {
+            let (ex, id) = of_types(&types, listed);
+            let r = read(&ex, &ReadOptions::default()).unwrap();
+            let skipped: Vec<u64> = r.skipped.iter().map(|s| s.entity).collect();
+            assert_eq!((r.bodies.len(), skipped), (0, vec![id]), "{types}");
+            let why = format!("{:?}", r.skipped[0].why);
+            assert!(why.contains(expected), "{types}: {why}");
+        }
     }
 }
 

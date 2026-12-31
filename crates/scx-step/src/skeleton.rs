@@ -482,12 +482,43 @@ fn shell(
     plain(ex, id, role, costs, each)
 }
 
-/// The shells that the body `e` lists, each without the `ORIENTED_*_SHELL` that turns it, and the list
-/// of its faces: what a plan of the body holds, told before there is one.
+/// Refuses `e`, `#id`, a body by its shells written as several types that are not one body: the plan
+/// is made of one kind, so what the other types list would be lost. A `BREP_WITH_VOIDS` and a
+/// `FACETED_BREP` are both a `MANIFOLD_SOLID_BREP`, so these three stand together. No other two
+/// types of a body do, and none stands twice.
+fn one_body(e: &Instance, id: u64) -> Result<()> {
+    let by_shells = body_of(e).filter(|k| e.is_complex() && !k.is_constructed());
+    let Some(kind) = by_shells else {
+        return Ok(());
+    };
+    let is_solid = |k: BodyKind| {
+        matches!(
+            k,
+            BodyKind::ManifoldSolidBrep | BodyKind::BrepWithVoids | BodyKind::FacetedBrep
+        )
+    };
+    let mut met = Vec::new();
+    for of in e.records().iter().filter_map(|r| body_kind(&r.name)) {
+        if of != kind && !(is_solid(of) && is_solid(kind)) {
+            return Err(wrong(e, id, "a body of one kind"));
+        }
+        if met.contains(&of) {
+            return Err(wrong(e, id, "a body with each of its types once"));
+        }
+        met.push(of);
+    }
+    Ok(())
+}
+
+/// The shells that the body `e`, `#id`, lists, each without the `ORIENTED_*_SHELL` that turns it, and
+/// the list of its faces: what a plan of the body holds, told before there is one. A body whose types
+/// are not one is refused first ([`one_body`]).
 pub(crate) fn listed<'a>(
     ex: &'a Exchange,
+    id: u64,
     e: &'a Instance,
-) -> impl Iterator<Item = (u64, &'a [Param])> + 'a {
+) -> Result<impl Iterator<Item = (u64, &'a [Param])> + 'a> {
+    one_body(e, id)?;
     // Of a complex instance, what each of its types that lists shells has; a simple one has the name first.
     let lists = |r: &&Record| body_kind(&r.name).is_some();
     let skip = usize::from(!e.is_complex());
@@ -500,7 +531,7 @@ pub(crate) fn listed<'a>(
         Param::List(l) => l.as_slice(),
         p => core::slice::from_ref(p),
     });
-    of.filter_map(Param::as_ref_id).map(|shell| {
+    Ok(of.filter_map(Param::as_ref_id).map(|shell| {
         let inner = |e: &Instance| {
             let turned = ["ORIENTED_CLOSED_SHELL", "ORIENTED_OPEN_SHELL"];
             turned.iter().find_map(|n| e.record(n)?.get(2)?.as_ref_id())
@@ -511,7 +542,7 @@ pub(crate) fn listed<'a>(
             p?.get(1)?.as_list()
         });
         (shell, faces.unwrap_or_default())
-    })
+    }))
 }
 
 /// The face that a shell lists as `id`, without the `ORIENTED_FACE` that turns it, and how many bounds
@@ -627,6 +658,7 @@ fn body_at(
     each: Each<'_>,
 ) -> Result<(SolidOrSheet, Vec<ShellPlan>)> {
     let e = get(ex, id)?;
+    one_body(e, id)?;
     let (kind, mut shells) = match kind {
         BodyKind::ManifoldSolidBrep | BodyKind::FacetedBrep | BodyKind::BrepWithVoids => {
             let (p, at) = own(e, id, "MANIFOLD_SOLID_BREP", 1)?;

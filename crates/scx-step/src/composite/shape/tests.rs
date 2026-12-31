@@ -235,7 +235,7 @@ fn a_rational_spline_is_read() {
 }
 
 /// A body is read as a complex instance too, whichever of its types comes first, as the import reads
-/// it. One without the type that has its shell is listed.
+/// it. One without the type that has its shell is listed, and one whose types are not one body.
 #[test]
 fn a_complex_body_is_read() {
     let uses = "#50=CLOSED_SHELL('',());\n";
@@ -252,7 +252,14 @@ fn a_complex_body_is_read() {
     ] {
         assert_eq!(bodies(body), (1, 0), "{body}");
     }
-    assert_eq!(bodies("BREP_WITH_VOIDS((#50))SOLID_MODEL()"), (0, 1));
+    for body in [
+        "BREP_WITH_VOIDS((#50))SOLID_MODEL()",
+        // types that are not one body, and one type twice
+        "MANIFOLD_SOLID_BREP(#50)SHELL_BASED_SURFACE_MODEL((#50))SOLID_MODEL()",
+        "MANIFOLD_SOLID_BREP(#50)MANIFOLD_SOLID_BREP(#50)SOLID_MODEL()",
+    ] {
+        assert_eq!(bodies(body), (0, 1), "{body}");
+    }
 }
 
 /// The curves, surfaces and what they stand on in the schema of AP242 edition 4, and the

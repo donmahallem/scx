@@ -439,7 +439,8 @@ fn shells(
         Some(
             kind @ (BodyKind::ManifoldSolidBrep | BodyKind::BrepWithVoids | BodyKind::FacetedBrep),
         ) => {
-            for (shell, faces) in e.into_iter().flat_map(|e| skeleton::listed(ex, e)) {
+            let listed = e.map(|e| skeleton::listed(ex, id, e)).transpose()?;
+            for (shell, faces) in listed.into_iter().flatten() {
                 // And the shell itself.
                 count.list(shell, faces.len() + 1)?;
                 for id in faces.iter().filter_map(Param::as_ref_id) {

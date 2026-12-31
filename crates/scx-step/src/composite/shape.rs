@@ -384,7 +384,7 @@ impl<'a> Geometry<'a> {
     /// already: a plan has all the faces of its shells, however many bodies share them. The
     /// first plan of a shell is the file's own size.
     fn charge_plan(&mut self, id: u64, e: &Instance) -> Result<()> {
-        for (shell, faces) in skeleton::listed(self.ex, e) {
+        for (shell, faces) in skeleton::listed(self.ex, id, e)? {
             if !self.planned.insert(shell) && !self.again.take(faces.len() + 1) {
                 return Err(too_many(id, super::MAX_LINKS));
             }
