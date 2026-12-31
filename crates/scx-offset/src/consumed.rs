@@ -351,7 +351,7 @@ fn clear_beyond(body: &Brep, inside: &BTreeSet<FaceId>, s: Side, tol: f64) -> bo
 ///
 /// # Errors
 ///
-/// [`OffsetError::Stopped`] and [`OffsetError::Exhausted`] from any step ([`OffsetError::short_of_budget`]).
+/// [`OffsetError::Stopped`] and [`OffsetError::Exhausted`] from any step.
 pub(crate) fn shell_without_consumed(
     body: &Brep,
     opened: &BTreeSet<FaceId>,
@@ -363,7 +363,11 @@ pub(crate) fn shell_without_consumed(
     if wall <= 0.0 {
         return Ok(None);
     }
-    let kept = |e: OffsetError| e.short_of_budget().map_or(Ok(None), Err);
+    let kept = |e: OffsetError| match e {
+        OffsetError::Stopped => Err(e),
+        e if e.out_of_work() => Err(OffsetError::of_spent(e.kind()).unwrap_or(e)),
+        _ => Ok(None),
+    };
     let mut source: Option<Brep> = None;
     let mut before = Report::<Shelled>::empty(0);
     for _ in 0..body.faces().len() {

@@ -413,7 +413,10 @@ pub(crate) fn with_pinched_rims(
     };
     let moved = match outset(&sharp.body, cx) {
         Ok(done) => done,
-        Err(e) => return e.short_of_budget().map_or(Ok(Pinched::FellBack), Err),
+        Err(e) if e.out_of_work() => {
+            return Err(OffsetError::of_spent(e.kind()).unwrap_or(e));
+        }
+        Err(_) => return Ok(Pinched::FellBack),
     };
     let mut done = sharp.kind().then(moved);
     if !holes.is_empty() {
