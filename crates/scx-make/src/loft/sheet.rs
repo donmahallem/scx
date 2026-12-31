@@ -2203,7 +2203,8 @@ fn squared_of(how: Option<Condition<'_>>) -> Option<([LoftEnd; 2], [Option<Vec3>
     }
 }
 
-/// [`FreeSheet`] through `rows` of degree `degree` across them (or one less than their count);
+/// [`FreeSheet`] through `rows` of degree `degree` across them (or one less than their count;
+/// where `chord_ends` hold an end, one less than their count and the ends held);
 /// with `square`, the skin leaves and reaches its end rows by those ends instead
 /// ([`skin_between`], of its own degree), on the same parameters; with `corners` (free ends,
 /// cubic), the skin of each piece between those rows on its own, the corner's parameter a knot
@@ -2262,6 +2263,9 @@ fn free_sheet(
         }
     };
     stop.check()?;
+    // A held end is one more column than the rows, so the skin with chord ends takes the degree asked
+    // as far as its own columns bear it: a cubic through three rows, as the plain loft's.
+    let asked = degree;
     let degree = degree.min(rows.len() - 1);
     let planes = planes(rows, round);
     let drafts = match square {
@@ -2270,7 +2274,7 @@ fn free_sheet(
         }
         _ => [None, None],
     };
-    let mut leave = |v: &[f64], ends: [bool; 2]| skin_chord_ends(&wires, v, ends, degree);
+    let mut leave = |v: &[f64], ends: [bool; 2]| skin_chord_ends(&wires, v, ends, asked);
     let (v, made, owed) = skinned(
         &wires,
         planes.as_deref(),

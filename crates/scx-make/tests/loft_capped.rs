@@ -21,8 +21,8 @@ use scx_brep::{Brep, Document};
 use scx_check::{Class, Scope};
 use scx_curve::{Circle, Curve, Line};
 use scx_make::loft::{
-    End, LoftCapped, LoftError, LoftRefusal, LoftSheet, SectionCurve, loft_capped,
-    loft_capped_loops,
+    End, Loft, LoftCapped, LoftError, LoftRefusal, LoftSheet, Section, SectionCurve, loft,
+    loft_capped, loft_capped_loops,
 };
 use scx_make::{Made, MakeError, PatchSide};
 use scx_mass::{MassSpec, RelAccuracy, mass};
@@ -31,8 +31,10 @@ use scx_num::extent1d::Extent1d;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
+use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{KnotVector, NurbsCurve};
+use scx_planar::Segment;
 use scx_surface::Surface;
 
 type P = [f64; 3];
@@ -703,4 +705,49 @@ fn an_arch_between_circles_in_one_plane_is_not_twisted() {
     for v in &volumes {
         assert!((v - volumes[0]).abs() <= 1e-9 * volumes[0], "{volumes:?}");
     }
+}
+
+/// The loft through squares about the z axis, `[width, height]` each, by [`loft`].
+fn plain(squares: &[[f64; 2]]) -> f64 {
+    let sections: Vec<Section> = squares
+        .iter()
+        .map(|&[w, z]| {
+            let h = 0.5 * w;
+            let at = [[-h, -h], [h, -h], [h, h], [-h, h]].map(|[x, y]| Point2::new(x, y));
+            let sides = (0..4).map(|i| Segment::line(at[i], at[(i + 1) % 4]));
+            let frame = Frame::new(p([0.0, 0.0, z]), Vec3::Z, Vec3::X).unwrap();
+            Section::new(frame, sides.collect())
+        })
+        .collect();
+    let m = loft(&sections, &Loft::new(), &mut PlainCx::new().cx(&cx_doc())).unwrap();
+    volume(&m.body)
+}
+
+/// Sections given curve by curve make the walls [`loft`] makes of them, through three sections as
+/// through more, whether or not a free end dips behind its section and is made to leave along the
+/// line to the next: held so, three sections bear the cubic too.
+#[test]
+fn a_loft_of_three_sections_is_the_plain_loft_where_an_end_dips() {
+    let capped = |squares: &[[f64; 2]], degree: usize| {
+        let sections: Vec<_> = squares
+            .iter()
+            .map(|&[w, z]| square_at(0.5 * w, z))
+            .collect();
+        volume(&built(&sections, degree).body)
+    };
+    // an end that dips: at the last section, the last, and the first
+    for (squares, want) in [
+        ([[20.0, 0.0], [60.0, 10.0], [56.0, 20.0]], 57_753.751_960),
+        ([[20.0, 0.0], [48.0, 4.0], [52.0, 12.0]], 27_228.497_969),
+        ([[60.0, 0.0], [62.0, 20.0], [20.0, 24.0]], 93_852.072_811),
+    ] {
+        let (a, b) = (plain(&squares), capped(&squares, 3));
+        near(b, a);
+        assert!((b - want).abs() < 1e-5, "{b} vs {want}");
+    }
+    // none that does, and four sections
+    let level: [[f64; 2]; 3] = [[20.0, 0.0], [24.0, 10.0], [20.0, 20.0]];
+    near(capped(&level, 3), plain(&level));
+    let four = [[20.0, 0.0], [60.0, 10.0], [56.0, 20.0], [50.0, 30.0]];
+    near(capped(&four, 3), plain(&four));
 }
