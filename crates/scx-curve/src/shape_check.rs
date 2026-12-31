@@ -132,7 +132,8 @@ pub enum Pass {
     /// (the test reports one failure a run).
     Run,
     /// What test 14 reads between these two parameters is passed over; the search goes on on
-    /// either side of them. The place asked about lies between them. For any other test as
+    /// either side of them. The place asked about lies between them: a stretch that does not hold
+    /// it, or that takes nothing off what is being read, is as [`Pass::No`]. For any other test as
     /// [`Pass::Run`].
     Stretch([f64; 2]),
 }
@@ -174,15 +175,23 @@ impl FailSink<'_, '_> {
     /// `Err(verdict)` to answer with; `Ok` when `all` takes the failure, or `pass` passes
     /// over it, and reading goes on; one passed over is listed in `passed` when `kept` (not a
     /// run's reading, which its search reads again). Returns the stretch `pass` passed over
-    /// where it named one.
+    /// where it named one. `over` is what is being read: a stretch has to hold `at` and to take
+    /// something off `over`, or the failure stands.
     fn fail(
         &mut self,
         test: ShapeTest,
         at: f64,
         kept: bool,
+        over: [f64; 2],
         budget: &mut Budget,
     ) -> Result<Option<[f64; 2]>, Ended> {
-        let answer = (self.pass)(test, at, budget).map_err(Ended::Halted)?;
+        let mut answer = (self.pass)(test, at, budget).map_err(Ended::Halted)?;
+        if let Pass::Stretch([from, to]) = answer
+            && test == ShapeTest::Radius
+            && !(from < to && from <= at && at <= to && from < over[1] && to > over[0])
+        {
+            answer = Pass::No;
+        }
         if answer != Pass::No {
             if kept {
                 self.passed.push((test, at));
@@ -224,7 +233,21 @@ impl ScanLog<'_, '_> {
         kept: bool,
         budget: &mut Budget,
     ) -> Result<Option<[f64; 2]>, Ended> {
-        self.sink.fail(test, at, kept, budget)
+        let whole = [f64::NEG_INFINITY, f64::INFINITY];
+        self.sink.fail(test, at, kept, whole, budget)
+    }
+
+    /// A failure of test 14 at `at`, in or beside a run: whether the run's one failure is told with
+    /// it. Not where a stretch is passed over, which goes to `passed`: the rest is still to be read.
+    fn tight(
+        &mut self,
+        at: f64,
+        passed: &mut Vec<[f64; 2]>,
+        budget: &mut Budget,
+    ) -> Result<bool, Ended> {
+        let stretch = self.fail(ShapeTest::Radius, at, true, budget)?;
+        passed.extend(stretch);
+        Ok(stretch.is_none())
     }
 }
 
@@ -717,8 +740,9 @@ impl ShapeCheck {
                     breaks: &breaks,
                     every: !log.first_only(),
                 };
-                let mut fail =
-                    |test, at, kept, budget: &mut Budget| log.sink.fail(test, at, kept, budget);
+                let mut fail = |test, at, kept, over, budget: &mut Budget| {
+                    log.sink.fail(test, at, kept, over, budget)
+                };
                 let mut note = |test, why| {
                     log.first_undecided.get_or_insert((test, why));
                 };
@@ -820,30 +844,37 @@ impl ShapeCheck {
             return Ok(());
         }
         let mut skip = [None; 2];
-        let mut bent = false;
+        let (mut told, mut passed) = (false, Vec::new());
         for (end, at, here) in [(0, lo_t, a == lo_t), (1, hi_t, b == hi_t)] {
             if !here || !scan.stops.get(end).copied().unwrap_or(false) {
                 continue;
             }
-            let (cleared, end_bent) =
-                self.stopped_end_clearance((end, at, b - a), scan.radius_tol, log, budget, stop)?;
+            let (cleared, end_told) = self.stopped_end_clearance(
+                (end, at, b - a),
+                scan.radius_tol,
+                (log, &mut passed),
+                budget,
+                stop,
+            )?;
             if let Some(slot) = skip.get_mut(end) {
                 *slot = cleared;
             }
-            bent |= end_bent;
+            told |= end_told;
         }
         // the run's one failure of test 14 is told
-        if bent {
+        if told {
             return Ok(());
+        }
+        // a stretch passed over leaves both its sides to be read (row PF11407)
+        let rest = (a + skip[0].unwrap_or(0.0), b - skip[1].unwrap_or(0.0));
+        if !passed.is_empty() {
+            return check_passed_sides(scan, beside(rest, &passed), log, budget, stop);
         }
         match run.radius_test(scan.radius_tol, skip, slow_at, budget, stop)? {
             None => {}
             Some(Verdict::Fails(at)) => {
                 if let Some(stretch) = log.fail(ShapeTest::Radius, at, true, budget)? {
-                    // a stretch passed over leaves both its sides to be read (row PF11407)
-                    let from = a + skip[0].unwrap_or(0.0);
-                    let to = b - skip[1].unwrap_or(0.0);
-                    check_passed_sides(scan, (from, to, stretch), log, budget, stop)?;
+                    check_passed_sides(scan, beside(rest, &[stretch]), log, budget, stop)?;
                 }
                 return Ok(());
             }
@@ -856,13 +887,14 @@ impl ShapeCheck {
         Ok(())
     }
 
-    /// Radius clearance at a zero-speed end `(end, at, reach)`: returns how far from the end
-    /// the radius is skipped and whether a bend of the curve's own was already reported beside it.
+    /// Radius clearance at a zero-speed end `(end, at, reach)`: how far from the end the radius is
+    /// skipped, and whether the run's failure of test 14 is told ([`ScanLog::tight`]). The
+    /// stretches passed over instead go to `passed`.
     fn stopped_end_clearance(
         &self,
         (end, at, reach): (usize, f64, f64),
         radius_tol: f64,
-        log: &mut ScanLog<'_, '_>,
+        (log, passed): (&mut ScanLog<'_, '_>, &mut Vec<[f64; 2]>),
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<(Option<f64>, bool), Ended> {
@@ -875,8 +907,7 @@ impl ShapeCheck {
                 return Ok((cleared, false));
             }
             if self.tight_stop(end, radius_tol) {
-                log.fail(ShapeTest::Radius, at, true, budget)?;
-                return Ok((None, true));
+                return Ok((None, log.tight(at, passed, budget)?));
             }
             log.note(ShapeTest::Radius, Undecided::Touch { at });
             return Ok((None, false));
@@ -889,7 +920,7 @@ impl ShapeCheck {
         // an end that only rounds to a straight stop: [`ShapeCheck::limit_start`]
         // reads the radius from a little way in and proves nothing before that,
         // where a real tight turn can lie, so the end stays open (row `PF6654`)
-        let mut bent = false;
+        let mut told = false;
         let from = if stretch.is_some() {
             stretch
         } else {
@@ -899,8 +930,7 @@ impl ShapeCheck {
                 // the piece passed over is a finding (row `PF9038`)
                 let bend = self.bends_beside(local, end, *from, radius_tol, None, budget, stop)?;
                 if let Some(t) = bend {
-                    log.fail(ShapeTest::Radius, t, true, budget)?;
-                    bent = true;
+                    told = log.tight(t, passed, budget)?;
                 }
                 log.note(ShapeTest::Radius, Undecided::Touch { at });
             }
@@ -916,12 +946,14 @@ impl ShapeCheck {
         };
         if let Some((from, local)) = from {
             let cleared = Self::cleared(&local, end, from, reach, radius_tol, budget, stop)?;
-            Ok((Some(cleared), bent))
+            Ok((Some(cleared), told))
         } else {
-            if !bent {
-                log.fail(ShapeTest::Radius, at, true, budget)?;
+            // the end itself, unless the run's failure is told or a stretch passed over holds it
+            let held = |over: &[f64; 2]| over[0] <= at && at <= over[1];
+            if !told && !passed.iter().any(held) {
+                told = log.tight(at, passed, budget)?;
             }
-            Ok((None, true))
+            Ok((None, told))
         }
     }
 
@@ -1686,26 +1718,35 @@ fn check_run_speed(
     Ok(slow_at)
 }
 
-/// Row PF11407: search both sides left around every stretch that `pass` passed over.
+/// What `stretches` leave of `over`, in order.
+fn beside(over: (f64, f64), stretches: &[[f64; 2]]) -> Vec<(f64, f64)> {
+    stretches.iter().fold(vec![over], |left, &[from, to]| {
+        left.into_iter()
+            .flat_map(|(x, y)| [(x, y.min(from)), (x.max(to), y)])
+            .filter(|(x, y)| x < y)
+            .collect()
+    })
+}
+
+/// Row PF11407: test 14 on `sides`, what is left beside the stretches that `pass` passed over, and
+/// on what is left beside those it passes over there.
 fn check_passed_sides(
     scan: &CertifiedScan<'_>,
-    initial: (f64, f64, [f64; 2]),
+    sides: Vec<(f64, f64)>,
     log: &mut ScanLog<'_, '_>,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<(), Ended> {
-    let mut left = vec![initial];
-    while let Some((x, y, s)) = left.pop() {
-        for (a, b) in [(x, y.min(s[0])), (x.max(s[1]), y)] {
-            if !a.is_finite() || !b.is_finite() || a >= b || (a == x && b == y) {
-                continue;
-            }
+    let mut left = vec![sides];
+    while let Some(sides) = left.pop() {
+        for (a, b) in sides {
             let side = Run::between(scan.curve, a, b, scan.domain, scan.edge);
             match side.radius_test(scan.radius_tol, [None; 2], None, budget, stop)? {
                 None => {}
                 Some(Verdict::Fails(at)) => {
-                    let over = log.fail(ShapeTest::Radius, at, true, budget)?;
-                    left.extend(over.map(|s| (a, b, s)));
+                    let sink = &mut log.sink;
+                    let over = sink.fail(ShapeTest::Radius, at, true, [a, b], budget)?;
+                    left.extend(over.map(|s| beside((a, b), &[s])));
                 }
                 Some(Verdict::Undecided(why)) => log.note(ShapeTest::Radius, why),
             }
@@ -4013,10 +4054,10 @@ mod tests {
         assert_eq!(unsmooth_corners(&c(1.0)), vec![1.0]);
     }
 
-    /// A `Pass::Stretch` that touches or does not shrink the remaining side must terminate
-    /// rather than re-queuing the same interval until budget exhaustion (both Prove and Sample).
+    /// A stretch that takes nothing off what is read, or does not hold the place asked about,
+    /// passes nothing over: the failure stands after a few questions, in both modes.
     #[test]
-    fn passed_stretch_that_does_not_shrink_side_terminates() {
+    fn a_stretch_beside_the_failure_does_not_pass_it_over() {
         // Hairpin cubic with speed well above `tol` everywhere, and tight radius around t = 0.5.
         let c = NurbsCurve::new(
             KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap(),
@@ -4034,26 +4075,105 @@ mod tests {
             ends: [EndSupport::Free; 2],
             res: Resolution::DEFAULT,
         };
-        for proofs in [Proofs::Prove, Proofs::Sample] {
-            let mut budget = Budget::new(200_000);
-            let mut asks = 0usize;
-            let mut pass = |test: ShapeTest, _at: f64, _: &mut Budget| {
-                if test == ShapeTest::Radius {
+        // the bend is tight on both sides of 0.5, and at 0.5 itself
+        for over in [[0.5, 0.6], [0.4, 0.5], [0.7, 0.8], [0.5, 0.5], [0.6, 0.4]] {
+            for proofs in [Proofs::Prove, Proofs::Sample] {
+                let mut asks = 0;
+                let mut pass = |test: ShapeTest, _: f64, _: &mut Budget| {
                     asks += 1;
-                    // Boundary 0.5 lies inside the tight region, so the left side [0.0, 0.5]
-                    // still fails test 14 and gets the same non-shrinking stretch back.
-                    Ok(Pass::Stretch([0.5, 0.6]))
-                } else {
-                    Ok(Pass::No)
-                }
+                    assert_eq!(test, ShapeTest::Radius);
+                    Ok(Pass::Stretch(over))
+                };
+                let (verdict, _) = check
+                    .run_passing_in(proofs, &mut pass, &mut Budget::new(200_000), &Stop::new())
+                    .settle_with(|_| {})
+                    .unwrap();
+                let ShapeVerdict::Fails { test, at } = verdict else {
+                    panic!("{proofs:?} {over:?}: {verdict:?}");
+                };
+                assert_eq!(test, ShapeTest::Radius);
+                assert!((at - 0.5).abs() < 0.05, "{proofs:?} {over:?}: {at}");
+                assert!(asks < 10, "{proofs:?} {over:?}: {asks}");
+            }
+        }
+        // one that holds the whole bend passes it over
+        for proofs in [Proofs::Prove, Proofs::Sample] {
+            let (verdict, passed) = check
+                .run_passing_in(
+                    proofs,
+                    &mut |_, _, _| Ok(Pass::Stretch([0.4, 0.6])),
+                    &mut Budget::new(200_000),
+                    &Stop::new(),
+                )
+                .settle_with(|_| {})
+                .unwrap();
+            assert_eq!(verdict, ShapeVerdict::Passes, "{proofs:?}");
+            assert_eq!(passed.len(), 1, "{proofs:?}: {passed:?}");
+        }
+    }
+
+    /// `(60 t^4 - 80 t^6, t^2 / 20)`: it stops along a straight line at `t = 0` with a tight bend
+    /// there, and turns back as tightly at `t^2 = 1/2`, all in one run.
+    fn tight_at_a_stop_and_after(reversed: bool) -> ShapeCheck {
+        let mut points: Vec<[f64; 3]> = [0.0, 0.0, 0.0, 0.0, 4.0, 20.0, -20.0]
+            .into_iter()
+            .zip([0.0, 0.0, 1.0, 3.0, 6.0, 10.0, 15.0])
+            .map(|(x, y)| [x, y / 300.0, 0.0])
+            .collect();
+        let mut ends = [EndSupport::FacesTangent, EndSupport::Free];
+        if reversed {
+            points.reverse();
+            ends.reverse();
+        }
+        let mut knots = vec![0.0; 7];
+        knots.extend([1.0; 7]);
+        ShapeCheck {
+            curve: Arc::new(
+                NurbsCurve::new(KnotVector::new(6, knots).unwrap(), points, None).unwrap(),
+            ),
+            ends,
+            res: Resolution::DEFAULT,
+        }
+    }
+
+    /// A stretch passed over at a stopped end leaves the rest of the run to be read: the bend
+    /// further along is found, and is a failure unless it is passed over as well.
+    #[test]
+    fn a_stretch_passed_over_at_a_stop_leaves_the_rest_to_be_read() {
+        for reversed in [false, true] {
+            let check = tight_at_a_stop_and_after(reversed);
+            let from_stop = |t: f64| if reversed { 1.0 - t } else { t };
+            let stretch = |a: f64, b: f64| {
+                let (a, b) = (from_stop(a), from_stop(b));
+                Pass::Stretch([a.min(b), a.max(b)])
             };
-            let res = check
-                .run_passing_in(proofs, &mut pass, &mut budget, &Stop::new())
-                .settle_with(|_| {});
-            assert!(
-                matches!(res, Ok((ShapeVerdict::Passes, _))),
-                "{proofs:?}: non-shrinking Pass::Stretch failed after {asks} asks: {res:?}"
-            );
+            for proofs in [Proofs::Prove, Proofs::Sample] {
+                for both in [false, true] {
+                    let mut pass = |test: ShapeTest, at: f64, _: &mut Budget| {
+                        assert_eq!(test, ShapeTest::Radius);
+                        Ok(match from_stop(at) {
+                            t if t < 0.3 => stretch(0.0, 0.3),
+                            _ if both => stretch(0.6, 0.8),
+                            _ => Pass::No,
+                        })
+                    };
+                    let (verdict, passed) = check
+                        .run_passing_in(proofs, &mut pass, &mut Budget::new(500_000), &Stop::new())
+                        .settle_with(|_| {})
+                        .unwrap();
+                    let case = format!("{reversed} {proofs:?} {both}: {verdict:?} {passed:?}");
+                    if both {
+                        assert_eq!(verdict, ShapeVerdict::Passes, "{case}");
+                        assert_eq!(passed.len(), 2, "{case}");
+                    } else {
+                        let ShapeVerdict::Fails { test, at } = verdict else {
+                            panic!("{case}");
+                        };
+                        assert_eq!(test, ShapeTest::Radius, "{case}");
+                        assert!((from_stop(at) - 0.5_f64.sqrt()).abs() < 0.05, "{case}");
+                    }
+                }
+            }
         }
     }
 
