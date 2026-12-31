@@ -91,6 +91,7 @@ use scx_num::interval::Ivl;
 use scx_num::invert::Inversion;
 use scx_num::jet::Jet2;
 use scx_num::math::EFF_ZERO_RAD;
+use scx_num::tol::rounding_of_copies;
 use scx_num::units::Resolution;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
@@ -1121,9 +1122,50 @@ fn split_hanging_on_path(
     Ok(true)
 }
 
+/// How a hanging edge is joined to a junction of the meet.
+enum Join {
+    /// Cut at this parameter: the part that reaches the vertex that goes is cut off.
+    Cut(f64),
+    /// Carried on to the junction, over this interval.
+    Carried(Extent1d),
+}
+
+/// How hanging edge `e`, whose end at `v` goes, is joined to a junction at `p`; `None` where it
+/// does not pass there. `walled`: a wall carried on past its stretch carries its hanging edges on
+/// with it (a seam), each to the junction on its curve's own continuation.
+fn join_at(
+    draft: &Draft,
+    (e, v): (EdgeId, VertexId),
+    p: Point3,
+    walled: bool,
+    work: &mut Work<'_, '_>,
+) -> Result<Option<Join>, LocalError> {
+    let g = draft.edge(e).ok_or_else(|| absent(e.into()))?.geometry();
+    let EdgeShape::Curve {
+        curve: c,
+        interval: iv,
+    } = &g.shape
+    else {
+        return Ok(None);
+    };
+    let starts = g.ends[0] == v;
+    match work.feet.invert(c, p, Some(iv), work.budget, work.stop)? {
+        Inversion::Inside(foot) if foot.distance <= work.tol => Ok(Some(Join::Cut(foot.at))),
+        _ if walled => {
+            let Some(t) = carried_to(work, c, iv, p, starts)? else {
+                return Ok(None);
+            };
+            let (lo, hi) = if starts { (t, iv.max()) } else { (iv.min(), t) };
+            Ok(Extent1d::new(lo, hi).map(Join::Carried))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Joins the interior junctions of `path` with `hanging` edges (splitting or carrying each hanging
 /// edge onto its junction), returning the full vertex chain from `ends[0]` to `ends[1]` and the
-/// set of cut-off edge parts.
+/// set of cut-off edge parts. `None` where an edge passes no junction, or more than one: the path
+/// may run along the edge between them, and which of them is its end is not read.
 fn join_hanging_edges(
     draft: &mut Draft,
     path: &[Piece],
@@ -1132,83 +1174,68 @@ fn join_hanging_edges(
     sides: [f64; 2],
     work: &mut Work<'_, '_>,
 ) -> Result<Option<JoinedChain>, LocalError> {
-    let count = path.len();
+    let junctions: Vec<Point3> = path
+        .iter()
+        .take(path.len().saturating_sub(1))
+        .map(|(curve, interval, forward)| {
+            curve.point(if *forward {
+                interval.max()
+            } else {
+                interval.min()
+            })
+        })
+        .collect();
+    // Every edge read whole, before one of them is cut or carried.
+    let mut joins: Vec<(usize, EdgeId, VertexId, Join)> = Vec::with_capacity(hanging.len());
+    for &(e, v) in hanging {
+        let mut found = None;
+        for (k, &p) in junctions.iter().enumerate() {
+            if let Some(join) = join_at(draft, (e, v), p, sides[0] != sides[1], work)?
+                && found.replace((k, e, v, join)).is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        joins.push(found);
+    }
     let mut chain: Vec<VertexId> = vec![ends[0]];
     let mut cut_off: BTreeSet<EdgeId> = BTreeSet::new();
-    // Walled: a wall carried on past its stretch carries its hanging edges on with it (a seam),
-    // each to the junction on its curve's own continuation.
-    let mut carried: BTreeSet<EdgeId> = BTreeSet::new();
-    let mut matched: BTreeSet<EdgeId> = BTreeSet::new();
-    for (curve, interval, forward) in path.iter().take(count.saturating_sub(1)) {
-        let p = curve.point(if *forward {
-            interval.max()
-        } else {
-            interval.min()
-        });
+    for (k, &p) in junctions.iter().enumerate() {
         let mut at = None;
-        for &(e, v) in hanging {
-            if matched.contains(&e) {
-                continue;
-            }
-            let g = draft.edge(e).ok_or_else(|| absent(e.into()))?;
-            let EdgeShape::Curve {
-                curve: c,
-                interval: iv,
-            } = &g.geometry().shape
-            else {
-                continue;
-            };
-            let ends_e = g.geometry().ends;
-            let foot = match work.feet.invert(c, p, Some(iv), work.budget, work.stop)? {
-                Inversion::Inside(foot) if foot.distance <= work.tol => foot,
-                _ if sides[0] != sides[1] => {
-                    let Some(t) = carried_to(work, c, iv, p, ends_e[0] == v)? else {
-                        continue;
-                    };
-                    let (lo, hi) = if ends_e[0] == v {
-                        (t, iv.max())
-                    } else {
-                        (iv.min(), t)
-                    };
-                    let Some(span) = Extent1d::new(lo, hi) else {
-                        continue;
-                    };
-                    let c = c.clone();
+        for &(_, e, v, ref join) in joins.iter().filter(|x| x.0 == k) {
+            let j = match *join {
+                Join::Carried(span) => {
                     let g = draft.edge_mut(e).ok_or_else(|| absent(e.into()))?;
-                    g.shape = EdgeShape::Curve {
-                        curve: c,
-                        interval: span,
-                    };
+                    if let EdgeShape::Curve { interval, .. } = &mut g.shape {
+                        *interval = span;
+                    }
                     draft.vertex_mut(v).ok_or_else(|| absent(v.into()))?.point = p;
-                    matched.insert(e);
-                    carried.insert(e);
-                    match at {
-                        None => at = Some(v),
-                        Some(keep) => {
-                            merge_into(draft, [v, keep], work.budget, work.stop)?;
+                    v
+                }
+                Join::Cut(t) => {
+                    let g = draft.edge(e).ok_or_else(|| absent(e.into()))?;
+                    let [start, end] = g.geometry().ends;
+                    // The far end of the edge at the junction (the pin's `vertex_on`, a vertex of
+                    // the walls at the point): the whole edge goes, and the junction is that
+                    // vertex.
+                    let far = if start == v { end } else { start };
+                    match draft.vertex(far) {
+                        Some(x) if far != v && (x.record().point - p).length() <= work.tol => {
+                            cut_off.insert(e);
+                            far
+                        }
+                        _ => {
+                            let Ok((j, rest)) = draft.split_edge(e, t) else {
+                                return Ok(None);
+                            };
+                            // The part reaching `v` goes; seams of both walls may meet there.
+                            cut_off.insert(if start == v { e } else { rest });
+                            j
                         }
                     }
-                    continue;
-                }
-                _ => continue,
-            };
-            // The far end of the edge at the junction (the pin's `vertex_on`, a vertex of the
-            // walls at the point): the whole edge goes, and the junction is that vertex.
-            let far = if ends_e[0] == v { ends_e[1] } else { ends_e[0] };
-            let j = match draft.vertex(far) {
-                Some(x) if far != v && (x.record().point - p).length() <= work.tol => {
-                    matched.insert(e);
-                    cut_off.insert(e);
-                    far
-                }
-                _ => {
-                    let Ok((j, rest)) = draft.split_edge(e, foot.at) else {
-                        return Ok(None);
-                    };
-                    // The part reaching `v` goes; seams of both walls may meet there.
-                    matched.insert(e);
-                    cut_off.insert(if ends_e[0] == v { e } else { rest });
-                    j
                 }
             };
             match at {
@@ -1230,9 +1257,6 @@ fn join_hanging_edges(
         chain.push(j);
     }
     chain.push(ends[1]);
-    if cut_off.len() + carried.len() != hanging.len() {
-        return Ok(None);
-    }
     Ok(Some(JoinedChain { chain, cut_off }))
 }
 
@@ -1900,11 +1924,14 @@ fn carrier_meets(
                     return Some(Vec::new());
                 }
                 // Collinear segments that do not overlap along their shared line within `zone`
-                // do not run along each other.
+                // do not run along each other. The gap has to be over `zone` by more than the
+                // rounding of its reading.
+                let size = [p, p + d, q, q + e].map(Point2::max_dimension);
+                let apart = zone + rounding_of_copies(size.into_iter().fold(0.0, f64::max)).mm();
                 let u = d * (1.0 / n);
                 let t0 = (q - p).dot(u);
                 let t1 = (q + e - p).dot(u);
-                return (t0.max(t1) < -zone || t0.min(t1) > n + zone).then(Vec::new);
+                return (t0.max(t1) < -apart || t0.min(t1) > n + apart).then(Vec::new);
             }
             let t = ((q - p).x * e.y - (q - p).y * e.x) / cross;
             Some(vec![p + d * t])
@@ -2822,68 +2849,103 @@ mod tests {
         );
     }
 
-    /// A hanging edge already split at an earlier junction of a multi-piece meet path must not
-    /// be re-visited and split a second time at a subsequent junction.
+    /// Two segments on one line, the second starting `zone` past the first's end or just less by
+    /// rounding: read as numbers the gap comes out over `zone`, and the pair is not apart for that.
+    /// A little further off it is.
     #[test]
-    fn join_hanging_edges_does_not_rematch_already_split_edge() {
+    fn a_gap_over_the_zone_by_rounding_alone_does_not_part_collinear_segments() {
+        let line = |a: Point2, b: Point2| {
+            let [p, q] = [a, b].map(|p| Point3::new(p.x, p.y, 0.0));
+            let curve = Curve::Line(scx_curve::Line::new(p, q - p).unwrap());
+            (Segment::line(a, b), curve)
+        };
+        let (a, b) = (Point2::new(39.9, -9.0), Point2::new(44.9, 3.0));
+        let c = Point2::new(44.900_000_384_615_38, 3.000_000_923_076_923);
+        let d = Point2::new(49.900_000_384_615_38, 15.000_000_923_076_923);
+        let (first, second) = (line(a, b), line(c, d));
+        let meets = |zone: f64| {
+            let forth = carrier_meets((&first.0, &first.1), (&second.0, &second.1), zone);
+            let back = carrier_meets((&second.0, &second.1), (&first.0, &first.1), zone);
+            assert_eq!(forth, back);
+            forth
+        };
+        assert_eq!(meets(1e-6), None);
+        assert_eq!(meets(0.999e-6), Some(Vec::new()));
+    }
+
+    /// A hanging edge along `x = 1` from `y = -5` up to `y = 1`, whose upper end goes, joined to
+    /// the inner corners of `path`: the vertices of the chain, the length cut off and the `y` over
+    /// which the edge stays. `starts`: the edge starts at the end that goes.
+    fn joined_upright(path: &[[f64; 2]], starts: bool) -> Option<(usize, f64, [f64; 2])> {
         let doc = Document::default();
-        let res = doc.resolution();
         let mut d = Draft::new();
-        let v_start = d
-            .add_vertex(VertexRecord::new(Point3::new(0.0, 0.0, 0.0)))
-            .unwrap();
-        let v_end = d
-            .add_vertex(VertexRecord::new(Point3::new(3.0, 0.0, 0.0)))
-            .unwrap();
-        let v_far = d
-            .add_vertex(VertexRecord::new(Point3::new(1.0, -5.0, 0.0)))
-            .unwrap();
-        let v_inner = d
-            .add_vertex(VertexRecord::new(Point3::new(1.0, 1.0, 0.0)))
-            .unwrap();
-        // Hanging edge from v_far (1,-5,0) to v_inner (1,1,0) — so `ends[1] == v_inner`.
-        let h_curve = Curve::Line(
-            scx_curve::Line::new(Point3::new(1.0, -5.0, 0.0), Vec3::new(0.0, 6.0, 0.0)).unwrap(),
-        );
-        let h_edge = d
+        let at = |[x, y]: [f64; 2]| Point3::new(x, y, 0.0);
+        let mut vertex = |p| d.add_vertex(VertexRecord::new(at(p))).unwrap();
+        let ends = [vertex(path[0]), vertex(path[path.len() - 1])];
+        let (mut ys, mut span) = ([-5.0, 1.0], [vertex([1.0, -5.0]), vertex([1.0, 1.0])]);
+        let goes = span[1];
+        if starts {
+            ys.reverse();
+            span.reverse();
+        }
+        let line = |a: Point3, b: Point3| Curve::Line(scx_curve::Line::new(a, b - a).unwrap());
+        let unit = Extent1d::new(0.0, 1.0).unwrap();
+        let e = d
             .add_edge(EdgeGeom::new(
                 EdgeShape::Curve {
-                    curve: h_curve,
-                    interval: Extent1d::new(0.0, 1.0).unwrap(),
+                    curve: line(at([1.0, ys[0]]), at([1.0, ys[1]])),
+                    interval: unit,
                 },
-                [v_far, v_inner],
+                span,
             ))
             .unwrap();
-        // 3-piece path with interior junctions p0 = (1, 0, 0) and p1 = (1, -2, 0), both lying
-        // on the hanging edge's carrier line: p0 splits h_edge, leaving the kept half covering p1.
-        let seg = |a: Point3, b: Point3| -> Piece {
-            (
-                Curve::Line(scx_curve::Line::new(a, b - a).unwrap()),
-                Extent1d::new(0.0, 1.0).unwrap(),
-                true,
-            )
-        };
-        let path = vec![
-            seg(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)),
-            seg(Point3::new(1.0, 0.0, 0.0), Point3::new(1.0, -2.0, 0.0)),
-            seg(Point3::new(1.0, -2.0, 0.0), Point3::new(3.0, 0.0, 0.0)),
-        ];
+        let pieces: Vec<Piece> = path
+            .windows(2)
+            .map(|w| (line(at(w[0]), at(w[1])), unit, true))
+            .collect();
         let (body, _) = Draft::new().finish(&doc).unwrap();
-        let mut budget = Budget::unlimited();
-        let stop = Stop::new();
-        let mut work = Work::new(&body, res, &mut budget, &stop);
-        let joined = join_hanging_edges(
-            &mut d,
-            &path,
-            &[(h_edge, v_inner)],
-            [v_start, v_end],
-            [1.0, 1.0],
-            &mut work,
-        )
-        .unwrap();
-        let joined = joined.expect("already-split hanging edge should not be split a second time");
-        assert_eq!(joined.chain.len(), 4);
-        assert_eq!(joined.cut_off.len(), 1);
+        let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+        let mut work = Work::new(&body, doc.resolution(), &mut budget, &stop);
+        let got = join_hanging_edges(&mut d, &pieces, &[(e, goes)], ends, [1.0; 2], &mut work)
+            .unwrap()?;
+        let over = |e: EdgeId| {
+            let g = d.edge(e).unwrap().geometry().clone();
+            let EdgeShape::Curve { curve, interval } = g.shape else {
+                panic!("a point");
+            };
+            let [a, b] = [interval.min(), interval.max()].map(|t| curve.point(t).y);
+            [a.min(b), a.max(b)]
+        };
+        let cut: f64 = got
+            .cut_off
+            .iter()
+            .map(|&e| over(e))
+            .map(|[a, b]| b - a)
+            .sum();
+        let low = if starts { span[1] } else { span[0] };
+        let stays = d.vertex(low).unwrap().edges().next().unwrap().id();
+        assert!(!got.cut_off.contains(&stays));
+        Some((got.chain.len(), cut, over(stays)))
+    }
+
+    /// A hanging edge that one junction lies on is cut there, whichever way the edge runs, and the
+    /// part up to the end that goes is cut off. One that passes two junctions, the path running
+    /// along it between them, is refused: cut at the first, the path would lie on what stays.
+    #[test]
+    fn a_hanging_edge_is_cut_at_its_one_junction_and_refused_at_two() {
+        for starts in [false, true] {
+            for y in [0.0, -2.0] {
+                let one = joined_upright(&[[0.0, 0.0], [1.0, y], [3.0, 0.0]], starts);
+                let (chain, cut, [low, high]) = one.unwrap();
+                assert_eq!(chain, 3);
+                assert!((cut - (1.0 - y)).abs() < 1e-12, "{starts} {y}: {cut}");
+                assert!((low + 5.0).abs() < 1e-12 && (high - y).abs() < 1e-12);
+            }
+            for ys in [[0.0, -2.0], [-2.0, 0.0]] {
+                let path = [[0.0, 0.0], [1.0, ys[0]], [1.0, ys[1]], [3.0, 0.0]];
+                assert_eq!(joined_upright(&path, starts), None, "{starts} {ys:?}");
+            }
+        }
     }
 
     /// `hanging_edges` collects non-lens edges incident on `inner` vertices without duplicates.
