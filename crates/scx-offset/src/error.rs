@@ -1197,6 +1197,19 @@ impl OffsetError {
             && matches!(self.kind(), ErrorKind::Exhausted | ErrorKind::Cancelled)
     }
 
+    /// The offset's error, bare, where a stop or a spent budget ended the step: [`Self::spent`] (a surface's own
+    /// limit of that kind too), or faces left undecided for the caller's budget and not for a limit of the
+    /// search's own ([`Why::Ceiling`]). `None` for any other, which its caller reads.
+    pub(crate) const fn short_of_budget(&self) -> Option<Self> {
+        let left_open =
+            matches!(self, Self::FacesUndecided { why, .. } if matches!(why, Why::Exhausted));
+        if left_open || self.spent() {
+            Self::of_spent(self.kind())
+        } else {
+            None
+        }
+    }
+
     /// Whether this says of the input that it is not to be made this way: a named refusal, or a search
     /// that left faces undecided. Then another construction may be tried. After a stop, a spent budget
     /// or a defect none may.
