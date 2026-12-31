@@ -48,6 +48,24 @@
 //! pin's two-distance fillet: [`crate::two_distance_conic`]); asked with another section it
 //! is refused ([`SizeError::ChamferNeedsChord`]), never quietly rounded.
 //!
+//! **A chamfer by a radius** (row `PF11637`): [`Size::Radius`] with [`Section::Chord`] has the
+//! edges a round of that radius has on the same edges. At every station the ball of radius `r`
+//! touches both faces and the chamfer is the straight line between its two feet, so its width
+//! follows the wedge as the round's does: `r / tan(a/2)` back from an edge of wedge `a` between
+//! two planes, `r` on a square edge. There it is the chamfer of that equal distance; where the
+//! wedge changes along the edge it is not, as a [`Chamfer::Equal`] keeps its distance. It is the
+//! one ask for such a chamfer: it names no face, every refusal speaks of the radius, and a size
+//! one names as fitting is a radius. A [`Size::Law`] of [`Measure::Radius`] with a
+//! [`Section::Chord`] means the same with a radius that varies: the chord across the feet of the
+//! ball the law gives at each station.
+//!
+//! **A lead-in by the circle it touches** ([`Size::Touches`]): a lead-in starts farther back than the
+//! circular round whose middle it shares, by the factor `1 + 0.91 L` of its length `L`
+//! ([`scx_surface::blend::LeadIn::reach`]) at every wedge. So the ball whose feet its rails are is
+//! that much larger than the circle, and the ask becomes that ball's ([`Size::Radius`]) where the
+//! blend begins (`crate::touching`). No other section shares its middle with a circle of a radius in
+//! one ratio to its ball at every wedge, and any other is [`SizeError::TouchesNeedsLeadIn`].
+//!
 //! **A chamfer by its offsets** ([`Chamfer::Offsets`], row `PF1289`: the pin's constant
 //! round with a second radius, the fork's `pOptSecondRadii`, f653ac9): the point whose feet
 //! are the rails stands `first` off the face `along` and `second` off the other, at every
@@ -85,7 +103,7 @@ use scx_num::fmath;
 use scx_num::interval::Ivl;
 use scx_num::units::Length;
 use scx_surface::blend::{
-    ArcLengthMap, LAW_RUN_ON, LAW_VALUES, Law, LawError, LawRound, Measure, Section,
+    ArcLengthMap, Fullness, LAW_RUN_ON, LAW_VALUES, Law, LawError, LawRound, Measure, Section,
     Size as DefSize, Unmapped,
 };
 
@@ -96,9 +114,21 @@ use scx_surface::blend::{
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Size {
-    /// A ball of this radius: the round's size, or with [`Section::Chord`] the chord across
-    /// the ball's feet.
+    /// A ball of this radius: the round's size, or with [`Section::Chord`] a **chamfer by a
+    /// radius**, the chord across the ball's feet, whose edges are the round's (module docs, row
+    /// `PF11637`).
     Radius(Length),
+    /// The circle of this radius, whose middle a **lead-in** touches
+    /// ([`Fullness::LeadIn`](scx_surface::blend::Fullness::LeadIn), the one section it is asked
+    /// with): between two flat faces the circular round of that radius on the same edge and the
+    /// lead-in pass through one middle, and so they do along the rim of a cylinder or a cone.
+    /// Beside a face that bends across the round it is refused
+    /// ([`SizeError::LeadInBesideBend`]). The blend and its plan read it as the ball whose feet the
+    /// rails are, a larger one ([`LeadIn::ball`](scx_surface::blend::LeadIn::ball)); that one is the
+    /// size of the definition the made face keeps. A size a refusal names for an asked edge is the
+    /// circle's; for an edge made on the way it is where all the asks have one circle and one
+    /// length, and among unlike asks none that fits is named.
+    Touches(Length),
     /// The distance between the two feet, the same at every station; the radius follows
     /// from the wedge.
     ChordWidth(Length),
@@ -540,16 +570,28 @@ impl EdgeLaw {
     /// the old one's place, and each placed edge's place moved onto `edge`'s image, the
     /// edge found again on the same curve, so its place keeps its parameters. `None` where a
     /// placed edge has no image.
-    pub(crate) fn moved(
+    ///
+    /// # Errors
+    ///
+    /// The first `edge` gives.
+    pub(crate) fn moved<E>(
         mut self,
         from: VertexId,
-        edge: impl Fn(EdgeId) -> Option<EdgeId>,
-    ) -> Option<Self> {
+        mut edge: impl FnMut(EdgeId) -> Result<Option<EdgeId>, E>,
+    ) -> Result<Option<Self>, E> {
         self.from = from;
         for slot in &mut self.place {
-            slot.edge = edge(slot.edge)?;
+            let Some(now) = edge(slot.edge)? else {
+                return Ok(None);
+            };
+            slot.edge = now;
         }
-        Some(self)
+        Ok(Some(self))
+    }
+
+    /// How many edges the law is placed on.
+    pub(crate) fn places(&self) -> usize {
+        self.place.len()
     }
 
     /// The vertex the first value is at.
@@ -913,6 +955,16 @@ impl Held {
 }
 
 impl Chamfer {
+    /// The first face the chamfer names, if it does.
+    pub(crate) const fn along(self) -> Option<FaceId> {
+        match self {
+            Self::Equal(_) => None,
+            Self::Distances { along, .. }
+            | Self::Offsets { along, .. }
+            | Self::DistanceAngle { along, .. } => Some(along),
+        }
+    }
+
     /// The chamfer with its first face, if it names one, `to` of it.
     pub(crate) fn with_along(self, to: impl FnOnce(FaceId) -> FaceId) -> Self {
         match self {
@@ -949,13 +1001,32 @@ impl Chamfer {
 }
 
 impl Size {
+    /// How many numbers a comparison with another size reads past a few: a law's values, breaks and
+    /// places (one asked for is placed later, by the blend). None for the law itself, shared.
+    pub(crate) fn numbers_against(&self, other: &Self) -> usize {
+        match (self, other) {
+            (Self::Law(a), Self::Law(b)) if !Arc::ptr_eq(a, b) => {
+                a.values.len() * LAW_VALUES + a.breaks.len() + a.place.len()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether it is `other`, a law shared by the two not read.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Law(a), Self::Law(b)) if Arc::ptr_eq(a, b)) || self == other
+    }
+
     /// The largest length the size names: the scale the edge reads (smooth or sharp, the
     /// knife-edge rule) are judged at.
     #[must_use]
     pub fn scale(&self) -> Length {
         match *self {
             Self::Law(ref law) => Length::from_mm(law.largest()),
-            Self::Radius(l) | Self::ChordWidth(l) | Self::Chamfer(Chamfer::Equal(l)) => l,
+            Self::Radius(l)
+            | Self::Touches(l)
+            | Self::ChordWidth(l)
+            | Self::Chamfer(Chamfer::Equal(l)) => l,
             Self::Chamfer(
                 Chamfer::Distances { first, second, .. } | Chamfer::Offsets { first, second, .. },
             ) => {
@@ -991,6 +1062,22 @@ impl Size {
         match *self {
             Self::Radius(r) => Some(r),
             _ => None,
+        }
+    }
+
+    /// The ball whose feet are the rails of a `section` that touches the circle of radius `circle`.
+    pub(crate) fn ball_touching(circle: Length, section: Section) -> Result<Length, SizeError> {
+        let Section::Smooth {
+            fullness: Fullness::LeadIn(lead_in),
+            ..
+        } = section
+        else {
+            return Err(SizeError::TouchesNeedsLeadIn { section });
+        };
+        if circle.mm().is_finite() && circle.mm() > 0.0 {
+            Ok(lead_in.ball(circle))
+        } else {
+            Err(SizeError::NotPositive { size: circle })
         }
     }
 
@@ -1121,6 +1208,10 @@ impl Size {
                 let r = positive(r)?;
                 return Ok(ball(r, DefSize::Constant(Length::from_mm(r))));
             }
+            Self::Touches(circle) => {
+                let r = positive(Self::ball_touching(circle, section)?)?;
+                return Ok(ball(r, DefSize::Constant(Length::from_mm(r))));
+            }
             Self::ChordWidth(w) => {
                 // feet `w` apart at equal setbacks: `w = 2 d sin(a/2)`, `r = d tan(a/2)`
                 let d = chord_setback(w, wedge)?;
@@ -1196,7 +1287,7 @@ impl Size {
         wedge: f64,
     ) -> Result<Option<[f64; 2]>, SizeError> {
         match *self {
-            Self::Radius(_) | Self::Law(_) => Ok(None),
+            Self::Radius(_) | Self::Touches(_) | Self::Law(_) => Ok(None),
             Self::ChordWidth(w) => {
                 let d = chord_setback(w, wedge)?;
                 Ok(Some([d, d]))
@@ -1402,6 +1493,41 @@ pub enum SizeError {
         /// The section asked.
         section: Section,
     },
+    /// A circle to touch ([`Size::Touches`]) was asked with a section that is no lead-in
+    /// ([`Fullness::LeadIn`]).
+    TouchesNeedsLeadIn {
+        /// The section asked.
+        section: Section,
+    },
+    /// A lead-in ([`Fullness::LeadIn`]), whatever its size, beside a face that bends across the
+    /// round: its sections square to the edge are not proved straight, at one angle with the other
+    /// face's all along it. The section would miss the middle of the circle there and may leave the
+    /// part (`crate::touching`). Two flat faces, and the rim of a cylinder or a cone with a flat or
+    /// another such face about its axis, are straight.
+    LeadInBesideBend {
+        /// The edge.
+        edge: EdgeId,
+    },
+    /// The section of a smooth round of this size passes out through the face, beside which it bends: it
+    /// would leave material outside the part at an outer edge, or take some inside it at an inner one
+    /// (`crate::section_out`). A smaller round, or a circular one, may stay inside.
+    SectionLeavesFace {
+        /// The edge.
+        edge: EdgeId,
+        /// The face passed.
+        face: FaceId,
+        /// By how much at the least, millimetres.
+        by: f64,
+    },
+    /// A round of equal area ([`Fullness::EqualArea`]) beside a face that bends towards the ball takes
+    /// an area more than 5 % off the circular round's, as estimated at the sections checked
+    /// (`crate::section_out`).
+    AreaNotEqual {
+        /// The edge.
+        edge: EdgeId,
+        /// How much more it takes than the circle, as a share of that; below 0 for less.
+        more: f64,
+    },
     /// A chamfer by its offsets ([`Chamfer::Offsets`], the pin's constant round with a second
     /// radius) was asked with a section other than [`Section::Chord`] (module docs).
     OffsetsNeedChord {
@@ -1572,6 +1698,9 @@ impl SizeError {
         | Self::LawChain { edge, .. }
         | Self::ChamferThroughFace { edge, .. }
         | Self::AngleNotHeld { edge, .. }
+        | Self::LeadInBesideBend { edge }
+        | Self::SectionLeavesFace { edge, .. }
+        | Self::AreaNotEqual { edge, .. }
         | Self::ConicNotStraight { edge, .. }
         | Self::ConicFolds { edge, .. }
         | Self::ConicNoRoom { edge, .. } = &mut self
@@ -1602,6 +1731,10 @@ impl SizeError {
             Self::NotAlong { .. } => "size_not_along",
             Self::ChamferNeedsChord { .. } => "size_chamfer_needs_chord",
             Self::OffsetsNeedChord { .. } => "size_offsets_need_chord",
+            Self::TouchesNeedsLeadIn { .. } => "size_touches_needs_lead_in",
+            Self::LeadInBesideBend { .. } => "size_lead_in_beside_bend",
+            Self::SectionLeavesFace { .. } => "size_section_leaves_face",
+            Self::AreaNotEqual { .. } => "size_area_not_equal",
             Self::Law { .. } => "size_law",
             Self::LawNotOnEdge { .. } => "size_law_not_on_edge",
             Self::LawNotMapped { .. } => "size_law_not_mapped",
@@ -1665,6 +1798,27 @@ impl fmt::Display for SizeError {
                     "two offsets take a chord section, not a {section} section"
                 )
             }
+            Self::TouchesNeedsLeadIn { section } => write!(
+                f,
+                "only a lead-in is asked by the circle it touches, not a {section} section"
+            ),
+            Self::LeadInBesideBend { .. } => write!(
+                f,
+                "a lead-in is built between two flat faces or along the rim of a round one, and a \
+                 face at the edge bends across the round"
+            ),
+            Self::SectionLeavesFace { by, .. } => write!(
+                f,
+                "a smooth round of this size passes out through a face that bends beside it, by {by} mm; \
+                 a smaller or a circular one may fit"
+            ),
+            Self::AreaNotEqual { more, .. } => write!(
+                f,
+                "a round of equal area of this size would take about {:.0} % {} than the circular one beside a \
+                 face that bends, more than the 5 % allowed; a smaller or a circular one may fit",
+                100.0 * more.abs(),
+                if *more < 0.0 { "less" } else { "more" }
+            ),
             Self::Law { cause } => write!(f, "the size law does not build: {cause}"),
             Self::LawNotOnEdge { .. } => write!(
                 f,
@@ -1776,10 +1930,13 @@ impl scx_brep::Located for SizeError {
             | Self::LawLength { edge, .. }
             | Self::LawChain { edge }
             | Self::AngleNotHeld { edge }
+            | Self::LeadInBesideBend { edge }
+            | Self::AreaNotEqual { edge, .. }
             | Self::ConicNotStraight { edge }
             | Self::ConicFolds { edge } => edge.loci(),
             Self::NotAlong { edge, face }
             | Self::ChamferThroughFace { edge, face, .. }
+            | Self::SectionLeavesFace { edge, face, .. }
             | Self::ConicNoRoom { edge, face, .. } => [edge.loci(), face.loci()].concat(),
             Self::LawNotOnEdge { edge, from } => [edge.loci(), from.loci()].concat(),
             Self::NotPositive { .. }
@@ -1787,6 +1944,7 @@ impl scx_brep::Located for SizeError {
             | Self::AngleOutOfRange { .. }
             | Self::ChamferNeedsChord { .. }
             | Self::OffsetsNeedChord { .. }
+            | Self::TouchesNeedsLeadIn { .. }
             | Self::Law { .. }
             | Self::LawPinched { .. }
             | Self::LawKnots { .. }

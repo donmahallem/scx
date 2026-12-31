@@ -78,6 +78,21 @@ struct Node<'a> {
     weight: usize,
     /// Whether it holds an element, kept or not.
     holds: bool,
+    /// Whether only what XML calls white space goes from its text and its attributes.
+    exact: bool,
+    /// Whether more than that went from its number, which the schemas then call none.
+    loose: bool,
+}
+
+impl Node<'_> {
+    /// What is white space here, in a document where that is `blank`.
+    const fn blank(&self, blank: fn(char) -> bool) -> fn(char) -> bool {
+        if self.exact && !self.holds {
+            xml_space
+        } else {
+            blank
+        }
+    }
 }
 
 /// The steps of a look at `text`.
@@ -145,6 +160,19 @@ impl<'a> Tree<'a> {
         text: &'a str,
         limits: &Limits,
         blank: fn(char) -> bool,
+        keep: impl FnMut(&str, &str) -> bool,
+    ) -> Result<Self, ReadError> {
+        Self::read_exact(text, limits, blank, |_, _| false, keep)
+    }
+
+    /// [`Tree::read_with`], but for the elements that `exact` names, asked as `keep` is, only
+    /// what XML calls white space goes from round their attributes and, where they hold no
+    /// element, their text.
+    pub fn read_exact(
+        text: &'a str,
+        limits: &Limits,
+        blank: fn(char) -> bool,
+        exact: impl Fn(&str, &str) -> bool,
         mut keep: impl FnMut(&str, &str) -> bool,
     ) -> Result<Self, ReadError> {
         let mut reader = Reader::new(text, limits.nodes);
@@ -169,7 +197,7 @@ impl<'a> Tree<'a> {
             let run = std::mem::take(&mut run);
             if !run.is_empty()
                 && let Some(n) = open.last().and_then(|o| nodes.get_mut(o.0))
-                && (keep_spaces(n.name) || !run.trim_matches(blank).is_empty())
+                && (keep_spaces(n) || !run.trim_matches(n.blank(blank)).is_empty())
             {
                 if n.text.is_empty() {
                     n.text = run;
@@ -183,8 +211,8 @@ impl<'a> Tree<'a> {
                 };
                 let mut weight = 0;
                 if let Some(n) = nodes.get_mut(done) {
-                    if n.holds || !keep_spaces(n.name) {
-                        n.text = trimmed(std::mem::take(&mut n.text), blank);
+                    if n.holds || !keep_spaces(n) {
+                        n.text = trimmed(std::mem::take(&mut n.text), n.blank(blank));
                     }
                     if n.holds && !n.text.is_empty() {
                         return Err(ReadError::Malformed {
@@ -219,6 +247,7 @@ impl<'a> Tree<'a> {
                 }
                 Some(_) => {}
             }
+            let exact = parent.is_some_and(|p| exact(p.name, name));
             if nodes.len() >= limits.elements {
                 return Err(ReadError::TooManyElements);
             }
@@ -238,9 +267,12 @@ impl<'a> Tree<'a> {
                 }
             }
             let mut given = e.given;
+            let blank = if exact { xml_space } else { blank };
+            let mut loose = false;
             for (n, v) in &mut given {
                 let bare = v.trim_matches(blank);
                 if !keep_attribute_spaces(name, n) && bare.len() != v.len() {
+                    loose |= n == "id" && v.trim_matches(xml_space).len() != bare.len();
                     *v = bare.to_owned();
                 }
             }
@@ -255,6 +287,8 @@ impl<'a> Tree<'a> {
                 children: 0,
                 weight,
                 holds: false,
+                exact,
+                loose,
             });
             open.push((index, 0));
         }
@@ -270,6 +304,14 @@ impl<'a> Tree<'a> {
     /// The checked source, without its byte order mark.
     pub(super) const fn text(&self) -> &'a str {
         self.text
+    }
+
+    /// The elements that [`Tree::read_exact`] was told to read exactly.
+    pub fn exact(&self) -> impl Iterator<Item = At<'_, 'a>> {
+        let nodes = self.nodes.iter().enumerate();
+        nodes
+            .filter(|(_, n)| n.exact)
+            .map(|(index, _)| At { tree: self, index })
     }
 
     pub const fn root(&self) -> At<'_, 'a> {
@@ -289,8 +331,21 @@ impl<'a> Tree<'a> {
 
     /// Every element with a number, by it.
     pub fn by_id(&self) -> Result<BTreeMap<u32, At<'_, 'a>>, Wrong> {
+        self.by_id_but(&[])
+    }
+
+    /// [`Tree::by_id`] without what the root's children named in `aside` hold: a wrong or a
+    /// repeated number there refuses nothing.
+    pub fn by_id_but(&self, aside: &[&str]) -> Result<BTreeMap<u32, At<'_, 'a>>, Wrong> {
         let mut out = BTreeMap::new();
-        for index in 0..self.nodes.len() {
+        // The elements are in document order, so each section is one run of them.
+        let sections = self.root().children().flat_map(|section| {
+            let next = section.node().map_or(0, |n| n.next);
+            let end = if next == 0 { self.nodes.len() } else { next };
+            let kept = !aside.contains(&section.name());
+            (section.index..end).filter(move |_| kept)
+        });
+        for index in std::iter::once(0).chain(sections) {
             let at = At { tree: self, index };
             if at.given("id").is_some() && out.insert(at.id()?, at).is_some() {
                 return Err(at.wrong(Malformed::RepeatedId));
@@ -304,16 +359,20 @@ impl<'a> Tree<'a> {
 /// four a plan can hold (QIF 3.0 `PlanType` and every type it leads to). The fixed plan token
 /// applies to an empty element, whereas a run of spaces alone is no token. Where one holds
 /// elements, as the outer of two `TextInstruction`, the space between them is none of these.
-fn keep_spaces(name: &str) -> bool {
+/// The results reader marks device and master fields exact so that the strings among them survive
+/// as written, without changing how a measured part's serial number is read. A device's `Name`
+/// is an xs:token and none of these.
+fn keep_spaces(node: &Node<'_>) -> bool {
     matches!(
-        name,
+        node.name,
         "ReportNumber"
+            | "OtherStatsEvalStatus"
             | "ReferencedQIFPlan"
             | "TextInstruction"
             | "OtherMeasureActionGroupFunction"
             | "OtherFileSpec"
             | "Description"
-    )
+    ) || (node.exact && matches!(node.name, "Manufacturer" | "ModelNumber" | "SerialNumber"))
 }
 
 /// The attributes that are an xs:string: the names of a user's own attributes and the value of
@@ -410,6 +469,12 @@ impl<'t, 'a> At<'t, 'a> {
     /// Its number (`QIFIdType`), if it has one.
     pub fn number(self) -> Option<u32> {
         self.given("id").and_then(id)
+    }
+
+    /// [`At::number`] if only what XML calls white space stands round it, as a link asks.
+    pub(super) fn exact_number(self) -> Option<u32> {
+        self.number()
+            .filter(|_| self.node().is_some_and(|n| !n.loose))
     }
 
     /// Its number, which it must have.

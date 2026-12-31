@@ -46,6 +46,9 @@ use crate::chain::{accuracy, curve_of};
 pub(crate) struct Chord {
     pub(crate) centre: Point3,
     pub(crate) feet: [Point3; 2],
+    /// Whether `centre` is the edge's own point, on the other side of the chord from a ball's: a
+    /// chamfer held from the edge ([`scx_surface::blend::Size::from_edge`]) rolls no ball.
+    pub(crate) on_edge: bool,
 }
 
 /// The stations of a run as sampled: its blend on the current supports and faces.
@@ -341,6 +344,7 @@ fn marched(
                 Chord {
                     centre: n.centre,
                     feet: n.feet,
+                    on_edge: r.blend.size().from_edge(),
                 }
             } else {
                 let before = r.faces;
@@ -395,6 +399,7 @@ fn marched(
                 Chord {
                     centre: s.centre(),
                     feet: s.feet(),
+                    on_edge: r.blend.size().from_edge(),
                 }
             };
             last = t;
@@ -586,6 +591,7 @@ impl Rolling<'_> {
             passes_side: [false; 2],
             past: self.run.past(),
             stops: self.run.stops(),
+            cut: self.run.cut(),
             unrolled: [None, None],
             swapped: [None, None],
             ruled: self.run.ruled,
@@ -593,7 +599,7 @@ impl Rolling<'_> {
             sampled: None,
             exits: None,
             exit_past_end: None,
-            to_crossing: [0.0; 2],
+            to_crossing: [super::Past::default(); 2],
             fold: None,
             rim: self.run.rim(),
             on_meeting: self.run.on_meeting,
@@ -606,6 +612,7 @@ impl Rolling<'_> {
             far_edge: [None; 2],
             after_exit: AfterExit::RollsOn,
             creased: None,
+            scanned: None,
         };
         let face = pick(self.faces, first);
         let other = pick(self.faces, !first);
@@ -793,7 +800,15 @@ fn seam_section(
     };
     let section = |t: f64, s: &Station| {
         let (centre, feet) = (s.centre(), s.feet());
-        Some((t, Chord { centre, feet }))
+        let on_edge = blend.size().from_edge();
+        Some((
+            t,
+            Chord {
+                centre,
+                feet,
+                on_edge,
+            },
+        ))
     };
     // An end whose foot is on the seam as near as the steps below take one to be is the
     // crossing: a foot that comes to the seam almost at rest at the run's reach stands off it
@@ -1004,6 +1019,7 @@ mod tests {
                 Chord {
                     centre: p(centre),
                     feet: feet.map(p),
+                    on_edge: false,
                 },
             )
         };

@@ -23,7 +23,7 @@ use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, CrossProof, CrossWhy, Document, EdgeId, EdgeShape, FaceId, VertexId};
 use scx_check::{CheckError, Finding, Findings, Scope, Taken, Undecided};
 use scx_curve::ParamShift;
-use scx_num::budget::Stop;
+use scx_num::budget::{Budget, Stop};
 use scx_num::cert::{Basis, Recorded};
 use scx_num::frame::{Frame, Sense};
 use scx_num::math::Affine;
@@ -759,4 +759,167 @@ fn a_rod_through_a_rings_wall_beside_where_they_touch_crosses_it() {
         "{:?}",
         f.list
     );
+}
+
+/// Review 1383X: the pairs of an edit for a caller that pays are [`scx_check::pairs_since`]'s, and every
+/// look is paid for before it is taken: a payer that ends the search after `k` units has seen no more
+/// than `k` pairs, those thrown away among them.
+#[test]
+fn pairs_since_by_pays_before_each_look() {
+    let base = finish(generate(Kind::Cavity, 0, 1).unwrap().draft);
+    let (b, wall, _) = poking(10.0 * ACC);
+    for from in [&base, &nothing(), &b] {
+        let all = scx_check::pairs_since(&b, from);
+        let run = |limit: usize, keep: &dyn Fn(FaceId, FaceId) -> bool| {
+            let (mut paid, mut seen) = (0, 0);
+            let pay = |n: usize| {
+                // nothing is looked at for the payment that is refused
+                if paid + n > limit {
+                    return Err(());
+                }
+                paid += n;
+                Ok(())
+            };
+            let found = scx_check::pairs_since_by(&b, from, pay, |x, y| {
+                seen += 1;
+                keep(x.id(), y.id())
+            });
+            (found, paid, seen)
+        };
+        let (found, whole, seen) = run(usize::MAX, &|_, _| true);
+        assert_eq!(found.as_ref(), Ok(&all));
+        assert!(seen >= all.len());
+        let of_wall = all.iter().copied().filter(|&(x, y)| x == wall || y == wall);
+        let (found, paid, _) = run(usize::MAX, &|x, y| x == wall || y == wall);
+        assert_eq!((found, paid), (Ok(of_wall.collect()), whole));
+        // none kept, the same paid and seen
+        assert_eq!(run(usize::MAX, &|_, _| false), (Ok(vec![]), whole, seen));
+        // a body against itself shares every table: nothing is read and nothing paid
+        assert_eq!(whole == 0, core::ptr::eq(from, &b));
+        for limit in 0..whole {
+            let (found, paid, by_then) = run(limit, &|_, _| false);
+            assert_eq!(found, Err(()));
+            assert!(paid <= limit && by_then <= paid.min(seen), "{limit}");
+            // the pairs left are paid for one by one, none of them seen yet
+            assert!(by_then + (whole - paid) >= seen, "{by_then} on {limit}");
+        }
+    }
+}
+
+/// The boxes looked at that no other meets are paid for too: a changed face alone in its corner is not free.
+#[test]
+fn a_search_that_finds_no_pair_is_paid_for() {
+    let b = finish(generate(Kind::Cavity, 0, 1).unwrap().draft);
+    let (mut paid, faces) = (0, b.faces().len());
+    let pay = |n: usize| {
+        paid += n;
+        Ok::<_, ()>(())
+    };
+    let none = scx_check::pairs_since_by(&b, &nothing(), pay, |_, _| false);
+    assert_eq!(none, Ok(vec![]));
+    let records = faces + b.edges().len() + b.vertices().len();
+    // itself, and a box over it, at the least
+    assert!(paid >= records + 3 * faces, "{paid}");
+}
+
+/// Review 1383X: a list of pairs costs a unit each before any is asked, those of faces the body lacks too,
+/// and a stop is heard while it is read.
+#[test]
+fn a_list_of_absent_faces_is_paid_for() {
+    let (b, wall, near) = poking(10.0 * ACC);
+    let absent = [pair(wall, near[0].0); 1000];
+    let within = |list: &[(FaceId, FaceId)], b: &Brep, limit: u64, stop: &Stop| {
+        let mut budget = Budget::new(limit);
+        let told = scx_check::faces_touch_pairs_within(b, list, 1 << 16, &mut budget, stop);
+        (told, budget.used())
+    };
+    let none = (Ok((vec![], vec![])), 1000);
+    assert_eq!(within(&absent, &nothing(), 1000, &Stop::new()), none);
+    let short = (Err(CheckError::Exhausted { limit: 10 }), 11);
+    assert_eq!(within(&absent, &nothing(), 10, &Stop::new()), short);
+    let stop = Stop::new();
+    stop.set();
+    let stopped = (Err(CheckError::Cancelled), 0);
+    assert_eq!(within(&absent, &nothing(), 1000, &stop), stopped);
+    // and one there is asked as ever
+    let one = [pair(wall, near[0].0)];
+    let (told, used) = within(&one, &b, u64::MAX, &Stop::new());
+    assert_eq!(told.unwrap().0.len(), 1);
+    assert!(used > 1);
+}
+
+/// Two rods of radius 1.5 whose axes stand 2.1 zones apart, the first's top rim holding a vertex
+/// recorded at 1.0575 zones: at that reach their walls are one band, at the coincidence they are two
+/// walls that cross on two rulings (row PF9413). The rods share a height, so the rulings run inside
+/// both walls half of it deep. 1.2 and 2 zones deep are found, and a millimetre; 0.8 zone, under the
+/// reach, is not, nor is it left open.
+#[test]
+fn two_walls_that_cross_beside_a_loose_vertex_are_still_found() {
+    let doc = Document::default();
+    let mm = Length::from_mm;
+    let zone = doc.resolution().zone().mm();
+    let rod = |y: f64, z: f64| {
+        let f = Frame::new(
+            Point3::new(0.0, y, z),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        made::cylinder(&f.unwrap(), mm(1.5), mm(3.0), &doc)
+            .unwrap()
+            .body
+    };
+    for (deep, crossing) in [
+        (0.8 * zone, false),
+        (1.2 * zone, true),
+        (2.0 * zone, true),
+        (1.0, true),
+    ] {
+        let (low, high) = (rod(0.0, 0.0), rod(-2.1 * zone, 3.0 - 2.0 * deep));
+        let (both, _) = scx_brep::compound(&[&low, &high], &doc).unwrap();
+        let mut d = both.edit();
+        let rim: Vec<VertexId> = d
+            .vertices()
+            .filter(|v| (v.point() - Point3::new(1.5, 0.0, 3.0)).length() < 1e-9)
+            .map(|v| v.id())
+            .collect();
+        let [v] = rim[..] else { panic!("{rim:?}") };
+        d.vertex_mut(v).unwrap().accuracy = recorded(1.0575 * zone);
+        let b = finish(d);
+        let f = found(&b, Scope::Full);
+        let wall = |id: FaceId| {
+            let s = b.face(id).unwrap().surface();
+            matches!(s, scx_surface::Surface::Cylinder(_))
+        };
+        let of_walls: Vec<(f64, f64, f64)> = f
+            .list
+            .iter()
+            .filter_map(|x| match x {
+                Finding::FacesCross {
+                    a,
+                    b,
+                    depth,
+                    allowed,
+                    ..
+                } if wall(*a) && wall(*b) => Some((depth.lower(), depth.upper(), allowed.mm())),
+                _ => None,
+            })
+            .collect();
+        let open = f
+            .undecided
+            .iter()
+            .any(|x| matches!(x, Undecided::FacesCross { a, b, .. } if wall(*a) && wall(*b)));
+        assert!(!open, "{deep:e}: {:?}", f.undecided);
+        if !crossing {
+            assert!(of_walls.is_empty(), "{deep:e}: {of_walls:?}");
+            continue;
+        }
+        let [(lower, upper, allowed)] = of_walls[..] else {
+            panic!("{deep:e}: {:?} {:?}", f.list, f.undecided)
+        };
+        assert!(allowed > 1.05 * zone, "{allowed:e}");
+        assert!(
+            lower > allowed && lower <= deep * (1.0 + 1e-6) && upper >= deep * (1.0 - 1e-6),
+            "{deep:e}: {lower:e} to {upper:e}"
+        );
+    }
 }

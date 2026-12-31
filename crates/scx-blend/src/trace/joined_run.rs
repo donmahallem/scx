@@ -21,7 +21,10 @@ use scx_num::budget::{Budget, Stop};
 use scx_num::cert::{Basis, Debts, Owed};
 use scx_num::domain::ParamDomain;
 use scx_num::extent1d::Extent1d;
-use scx_surface::blend::{Blend, Piece, RailSpan, RolledOff, Spine, Support, rail_curve_closed};
+use scx_surface::blend::{
+    Blend, Piece, RailSpan, RolledOff, Section, Spine, Support, rail_curve_closed,
+};
+use scx_surface::one_to_one::Halted;
 use scx_surface::{Definition, Surface};
 
 use crate::TraceError;
@@ -62,6 +65,9 @@ pub(crate) struct NextLink<'a> {
     /// What its own run's trace owes ([`Run::trace_debts`]).
     pub(crate) owes: Debts,
 }
+
+/// The part of the joined stretch read on each side of a joint for a turn of a chamfer's feet.
+const SEEN: f64 = 1e-2;
 
 /// `first`'s support `j` ruled past its face at the group's far end too, where `last`'s run is
 /// (row PF9437): each link rules a support past its own open ends ([`super::ruled_past`]), and the
@@ -314,7 +320,7 @@ fn march_joined(
     // a support whose own seam the rails cross at a joint is unrolled across it, as a
     // single link's rails crossing its face's seam (`crate::unroll`, research 80 `BL45f`): its
     // middle copy is the face's own surface, so the first link's spans read on it as they are;
-    // one that does not close exactly keeps its group apart
+    // one that does not close ([`unroll::Closes`]) keeps its group apart
     let (mut supports, mut ruled) = (first.blend.supports().clone(), first.ruled);
     for (j, (s, r)) in supports.iter_mut().zip(&mut ruled).enumerate() {
         if let Some(on) = ruled_at_both(body, first, last, j)? {
@@ -353,10 +359,11 @@ fn march_joined(
             Surface::Procedural(_) => return Ok(None),
             _ => continue,
         };
-        let Some((axis, l)) = unroll::closed_axis(n) else {
+        let closes = unroll::Closes::paid(s.surface(), tol, budget, stop)?;
+        let Some((axis, l)) = closes.one() else {
             return Ok(None);
         };
-        let Some(u) = unroll::unrolled(n, axis, l) else {
+        let Some(u) = unroll::unrolled_paid(n, axis, l, budget, stop)? else {
             return Ok(None);
         };
         let own = n.knot_vector(axis).domain();
@@ -426,12 +433,13 @@ fn march_joined(
             .or_else(|| at_seam.then_some(Owed::TraceAtSeam)),
         exits: first.exits,
         exit_past_end: first.exit_past_end,
-        to_crossing: [0.0; 2],
+        to_crossing: [super::Past::default(); 2],
         fold: first.fold,
         rim: on_rim,
         on_meeting: first.on_meeting,
         proofs: first.proofs,
         stops: first.stops,
+        cut: &first.cut,
         grown: None,
         stretch: super::Stretch::Edge,
         flat_past: [[None; 2]; 2],
@@ -440,6 +448,7 @@ fn march_joined(
         far_edge: [None; 2],
         after_exit: AfterExit::RollsOn,
         creased: None,
+        scanned: None,
     };
     // each rail's control at the span's end the march leaves from
     let seeds = span
@@ -513,8 +522,28 @@ fn march_joined(
     .narrowing_as(&tracer.blend);
     // a leg that winds past the copies its support is unrolled into is off the face there
     // (row PF7289): the group is kept apart
-    if !on_copies(body, &blend, run, (end, limit), tol, budget)? {
+    if !on_copies(body, &blend, run, (end, limit), tol, budget, stop)? {
         return Ok(None);
+    }
+    // a chord leans with its two feet, so where one turns at a joint (the edge was cut there,
+    // [`crate::rail_split`]) one face over it would crease (row PF11637); an arc is tangent to its
+    // faces at its feet on both sides
+    if blend.section() == Section::Chord {
+        let reach = SEEN * (limit - t0).abs();
+        for &(joint, ..) in &out.maps {
+            // the joint off the middle, clear of the places the search reads
+            let over = [joint - 0.7 * reach, joint + reach];
+            let least = crate::rail_split::turn_of(blend.section());
+            let turns = blend
+                .rail_corners(over, least, tol, budget, stop)
+                .map_err(|cause| match cause {
+                    Halted::Exhausted(x) => TraceError::Exhausted(x),
+                    Halted::Stopped => TraceError::Stopped,
+                })?;
+            if !turns.is_empty() {
+                return Ok(None);
+            }
+        }
     }
     let mut lims = run.lims;
     if let Some(l) = lims.get_mut(end) {
@@ -538,7 +567,7 @@ fn march_joined(
     }
     let wedge_unkept = run.wedge_unkept || tracer.sides.unkept(&spans);
     out.run = Run {
-        held: tracer.held_walls(&run.held),
+        held: tracer.held_feet(&run.held),
         blend,
         spans,
         joints,
@@ -652,6 +681,7 @@ pub(super) fn on_copies(
     (end, limit): (usize, f64),
     tol: f64,
     budget: &mut Budget,
+    stop: &Stop,
 ) -> Result<bool, TraceError> {
     for ((s, face), [lo, hi]) in blend.supports().iter().zip(run.faces).zip(run.rails) {
         let far = if end == 0 { hi } else { lo };
@@ -661,7 +691,7 @@ pub(super) fn on_copies(
         ) else {
             return Ok(false);
         };
-        let past = unroll::past_copies(face.surface(), s.surface(), s.rail(), over, budget)?;
+        let past = unroll::past_copies(face.surface(), s.surface(), s.rail(), over, budget, stop)?;
         if past.is_none_or(|by| by > tol) {
             return Ok(false);
         }
@@ -866,7 +896,7 @@ mod tests {
             }
             let chain = crate::Chain::new(&body, &[e.id(), next]).unwrap();
             let size = crate::Size::Radius(r);
-            let section = scx_surface::blend::Section::Circle;
+            let section = Section::Circle;
             let traced =
                 crate::trace(&body, &chain, &size, section, tol, &mut budget, &stop).unwrap();
             let [a, b] = traced.runs() else {
@@ -983,7 +1013,7 @@ mod tests {
             let tol = scx_num::units::Length::from_mm(5e-6);
             let r = scx_num::units::Length::from_mm(0.5);
             let chain = crate::Chain::new(&body, &[a, b]).unwrap();
-            let section = scx_surface::blend::Section::Circle;
+            let section = Section::Circle;
             let size = crate::Size::Radius(r);
             let traced =
                 crate::trace(&body, &chain, &size, section, tol, &mut budget, &stop).unwrap();

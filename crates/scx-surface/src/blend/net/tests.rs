@@ -1034,6 +1034,7 @@ fn a_bend_stands_on_the_spans_the_net_stores() {
                 &mut budget,
                 &stop,
                 how,
+                false,
             )
             .unwrap()
         };
@@ -1089,6 +1090,7 @@ fn a_crease_a_net_stores_stays_one() {
                 &mut budget,
                 &stop,
                 how,
+                false,
             )
             .unwrap()
         };
@@ -1696,6 +1698,77 @@ fn a_smooth_round_on_a_straight_spine_is_certified() {
         let bound = n.bound().unwrap();
         assert!(bound <= 1e-7, "{order:?}: {bound}");
         assert_eq!(n.spans().len(), 1, "{order:?}");
+    }
+}
+
+/// On a rim, whose walls are straight across it, the section held in between them is the one scx up to
+/// 0.6.0 had, to the bit, and is certified in the same spans with the same bounds: an enclosure of
+/// what is kept there would only be as narrow as its span.
+#[test]
+fn a_smooth_round_on_a_rim_is_certified_as_a_saved_one() {
+    use super::super::SavedFullness;
+    for (order, tol) in [(SmoothOrder::G2, 1e-5), (SmoothOrder::G4, 1e-3)] {
+        for (now, saved) in [
+            (Fullness::EqualArea, SavedFullness::EqualArea),
+            (Fullness::Unimodal, SavedFullness::Unimodal),
+        ] {
+            let [now, saved] = [now, Fullness::Saved(saved)].map(|fullness| {
+                let b = with_section(&rim(), Section::Smooth { order, fullness });
+                (net(&b, run(0.0, core::f64::consts::TAU), tol), b)
+            });
+            assert_eq!(now.0.undecided(), None, "{order:?}");
+            assert!(now.0.net() == saved.0.net(), "{order:?}");
+            assert_eq!(now.0.spans(), saved.0.spans(), "{order:?}");
+            assert!(now.1 == saved.1, "one surface");
+        }
+    }
+}
+
+fn lead_in(order: SmoothOrder, length: f64) -> Section {
+    Section::Smooth {
+        order,
+        fullness: Fullness::LeadIn(super::super::LeadIn::new(length).unwrap()),
+    }
+}
+
+/// A lead-in is certified as the other Gⁿ sections are, a short one with its one degree more: in
+/// one span on a straight spine, and with its bound over the sampled distance on every span of a
+/// turning one and of a bore's rim.
+#[test]
+fn a_lead_in_is_certified() {
+    for (length, degree) in [(0.2, 8), (0.5, 8), (1.0, 7), (3.0, 7)] {
+        let section = lead_in(SmoothOrder::G2, length);
+        let n = net(&square(1.0, section, x_line(1.0)), run(0.0, 3.0), 1e-7);
+        assert_eq!(n.undecided(), None, "{length}");
+        assert_eq!(n.spans().len(), 1, "{length}");
+        assert_eq!(n.net().knot_vector(ParamAxis::V).degree(), degree);
+        let rim = rim();
+        let rim = Blend::new(
+            rim.supports().clone(),
+            rim.spine().clone(),
+            rim.size().clone(),
+            section,
+        )
+        .unwrap();
+        for (b, along, tol) in [
+            (square(1.0, section, bent(1.0)), run(0.2, 0.5), 1e-4),
+            (rim, run(0.3, 0.8), 1e-3),
+        ] {
+            let n = net(&b, along, tol);
+            assert_eq!(n.undecided(), None, "{length}");
+            assert!(n.bound().unwrap() <= tol, "{length}");
+            let mut memo = super::SectionMemo::new();
+            for s in n.spans() {
+                let SpanProof::Certified { bound } = s.proof() else {
+                    panic!("unproven {s:?}");
+                };
+                let [lo, hi] = [s.along().min(), s.along().max()].map(|t| {
+                    super::knot(&b, n.layout, t, &mut memo, super::How::Certified).unwrap()
+                });
+                let seen = super::sampled(&b, n.layout, &lo, &hi, &mut memo, super::How::Certified);
+                assert!(seen <= bound, "{length}: {seen} > {bound}");
+            }
+        }
     }
 }
 
@@ -6215,6 +6288,7 @@ fn hermite_nets(b: &Blend) -> [BlendNet; 2] {
             &mut Budget::unlimited(),
             &Stop::new(),
             how,
+            false,
         )
         .unwrap()
     })
@@ -6541,10 +6615,133 @@ fn a_coarse_nets_edit_pays_for_every_span_it_proves_again() {
         assert_eq!(short.used(), limit + 1);
     }
     // a flag set once the edit's own spans are done: the proof asks it before it pays
-    let fine = old.edited_fine(along, &mut Budget::unlimited(), &go);
+    let fine = old.edited_fine(along, &mut Budget::unlimited(), &go, false);
     let paid = &mut Budget::new(29);
     let ended = fine.and_then(|n| n.coarsened_by(0.0, Some(&mut Spend::new(paid, &set))));
     assert_eq!((ended, paid.used()), (Err(NetError::Stopped), 0));
+
+    // for a caller with no use for a net the budget ran out on, one unit more for the edit, and no
+    // net of any shorter grant; the stop is asked first
+    let just = &mut Budget::new(30);
+    assert_eq!(old.edited_paid(along, just, &go).as_ref(), Ok(&kept));
+    for limit in 0..30 {
+        let ended = old.edited_paid(along, &mut Budget::new(limit), &go);
+        assert!(
+            matches!(ended, Err(NetError::Exhausted(e)) if e.limit == limit),
+            "{limit}"
+        );
+    }
+    let unasked = &mut Budget::new(30);
+    let ended = old.edited_paid(along, unasked, &set);
+    assert_eq!((ended, unasked.used()), (Err(NetError::Stopped), 0));
+}
+
+/// A paid edit that builds the net afresh (across a rail joint, past it, a walled round) is refused
+/// at every grant short of what it takes, soon, and its rebuild hears a stop.
+#[test]
+fn a_paid_edit_built_afresh_is_no_net_of_a_short_grant() {
+    const R: f64 = 0.1;
+    let (all, go, set) = (Budget::unlimited, Stop::new(), Stop::new());
+    set.set();
+    let paid = |n: &BlendNet, along: Extent1d, what: &str| {
+        let plenty = &mut all();
+        let made = n.edited_paid(along, plenty, &go).unwrap();
+        let need = plenty.used();
+        assert!(need > 1, "{what}: {need}");
+        let just = &mut Budget::new(need);
+        assert_eq!(n.edited_paid(along, just, &go), Ok(made), "{what}");
+        assert_eq!(just.used(), need, "{what}");
+        for limit in 0..need {
+            let short = &mut Budget::new(limit);
+            let ended = n.edited_paid(along, short, &go);
+            assert!(
+                matches!(ended, Err(NetError::Exhausted(e)) if e.limit == limit),
+                "{what} at {limit} of {need}: {ended:?}"
+            );
+            assert!(short.used() <= limit + 2, "{what}: {}", short.used());
+        }
+        // a flag set once the edit itself is paid for
+        let unasked = &mut all();
+        let ended = n.edited_fine(along, unasked, &set, true);
+        let stopped = NetError::Offset(scx_curve::CurveError::Stopped);
+        assert!(
+            matches!(&ended, Err(e) if *e == NetError::Stopped || *e == stopped),
+            "{what}: {ended:?}"
+        );
+        assert!(unasked.used() < need, "{what}");
+    };
+
+    let floor = Frame::new(
+        Point3::ORIGIN,
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let spine = Line::new(Point3::new(0.0, R, R), Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    for section in [Section::Circle, Section::Chord] {
+        let on = |s: Surface| Support::new(Arc::new(s), Side::Front, edge_rail());
+        let b = Blend::new(
+            [
+                on(Surface::Nurbs(Arc::new(bent_wall()))),
+                on(Surface::Plane(Plane::new(floor))),
+            ],
+            Curve::Line(spine),
+            Size::Constant(mm(R)),
+            section,
+        )
+        .unwrap();
+        let line = KnotLine {
+            support: 0,
+            axis: ParamAxis::U,
+            knot: 0.5,
+        };
+        let seed = [Point2::new(0.5, (R + 1.0) / 3.0), Point2::new(0.5, -R)];
+        let j = [b.rail_joint(line, 0.5, seed, 1.0).unwrap().net];
+        let (over, tol, fit) = (run(0.2, 0.8), 1e-7, NetFit::Exact);
+        let sampled = b
+            .to_nurbs_sampled(over, &j, &[], tol, fit, &mut all(), &go)
+            .unwrap();
+        let proved = b
+            .to_nurbs_across(over, &j, &[], tol, fit, &mut all(), &go)
+            .unwrap();
+        for (n, how) in [(&sampled, "sampled"), (&proved, "proved")] {
+            paid(n, run(0.19, 0.81), &format!("{section:?} {how} across"));
+            paid(n, run(0.55, 0.81), &format!("{section:?} {how} past"));
+        }
+    }
+
+    // a round on the edge between a floor and an extruded wall, a parabola
+    let ku = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    let kv = KnotVector::new(1, vec![-1.0, -1.0, 2.0, 2.0]).unwrap();
+    let poles = [[0.0, 0.0], [0.5, 0.0], [1.0, 0.05]];
+    let up = poles.iter().flat_map(|&[x, y]| [[x, y, -1.0], [x, y, 2.0]]);
+    let up = Net::new(3, 2, up.collect()).unwrap();
+    let wall = NurbsSurface::new(ku.clone(), kv, up, None).unwrap();
+    let edge = poles.iter().map(|&[x, y]| [x, y, 0.0]).collect();
+    let edge = NurbsCurve::new(ku, edge, None).unwrap();
+    let b = Blend::new(
+        [
+            Support::new(
+                Arc::new(Surface::Nurbs(Arc::new(wall))),
+                Side::Back,
+                edge_rail(),
+            ),
+            Support::new(
+                Arc::new(plane(Point3::ORIGIN, Vec3::new(0.0, 0.0, 1.0))),
+                Side::Front,
+                edge_rail(),
+            ),
+        ],
+        Curve::Nurbs(Arc::new(edge)),
+        Size::Constant(mm(R)),
+        Section::Circle,
+    )
+    .unwrap();
+    let n = b
+        .to_nurbs(run(0.2, 0.8), 1e-6, NetFit::Exact, &mut all(), &go)
+        .unwrap();
+    assert!(n.walled_foot().is_some());
+    paid(&n, run(0.1, 0.9), "walled");
 }
 
 /// The geometry's answer and the grant's stay apart: a net whose spans the radii apart do not

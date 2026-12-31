@@ -47,7 +47,9 @@ It writes no measured results.
   must agree with the named copies, and the local numbers that agreeing copies share are
   named (`unchecked`) as for a plan. `unread()` names opaque rule bodies, other
   measurement methods and resources, unhandled steps, and parts such as work instructions.
-- `read::model`: its part, with its bodies and requirements.
+- `read::model`: its part, with its bodies and requirements. Lengths of the product are divided
+  by its `ScaleCoefficient`; requirements are the part's own. A coefficient, or a unit's
+  factor divided by it, outside the range of normal doubles is refused.
 - `Header`, `Part`, `Body`, `LengthUnit`: what to write.
 - `Uuid`, `Identified`, `EntityId`: the persistent identifiers.
 - `QifError`, `LeftOut`, `LostIdentifier`: the typed refusals and notes.
@@ -74,6 +76,103 @@ as they were and no longer fit. Look for those yourself before an edit.
 The document and the plan keep their identifiers through an edit. Results that name the
 plan would find the edited one, so give both new identifiers before you use it beside the
 original.
+
+## Devices and processes in results
+
+For an 8 mm diameter, the characteristic item may permit devices 41 and 42 while a
+reading of 8.01 mm names only 42 and manufacturing process 71. `read::results` gives
+the caller three independent links within that document.
+
+| Field | QIF source | Target |
+|---|---|---|
+| `measurement.requirement.permitted_devices` | Item's `MeasurementDeviceIds` | `DeviceId` in `MeasurementResources/MeasurementDevices` |
+| `measurement.used_devices` | Reading's `MeasurementDeviceIds` | `DeviceId` in the same table |
+| `measurement.manufacturing_process` | Reading's `ManufacturingProcessId` | `ProcessId` in `ManufacturingProcessTraceabilities` |
+
+The device lists keep the local targets in file order. A missing list gives `None`.
+An empty list gives `Some(vec![])` and `ResourceError::EmptyList`, since QIF 3.0
+requires at least one entry in a present list. Neither identifies a device. Even
+when the item permits only one device, the reader never infers its use.
+
+`Skipped::Resource` gives the set, measurement, role and reason for each problem.
+A number with the wrong kind of target and one with no target are distinct. So is a
+number that any second QIF element of the document has, read here or not and also inside
+an element of another namespace: such a link is
+left out. External references are reported without following them. Only XML's white
+space may stand round a number. A bad entry leaves the other local links, value and
+verdict intact. Readings that share an item each get its list: past the limit on
+these copies, a reading has none and says so (`ResourceError::Limit`).
+
+`Results::devices` has each of these devices once, by its `DeviceId`: the kind, name,
+manufacturer, model and serial number, and its calibration records in file order. For
+gauge 41 with serial number `G-001`, look up `results.devices[&DeviceId(41)]`. The number 41
+means that gauge in this document only. A record whose date is missing or cannot be read
+keeps its place, and `Calibration::issues` says why. No record is chosen for a reading,
+and no dates are compared. A device whose number any second QIF element has is not in the
+table. Text beside the elements of a calibration list ends the read, as elsewhere in the
+device table.
+
+These reasons are given for links that a reading or its item asks for. A wrong or
+repeated number in a table that no link asks for, and a list's `n`, are not checked.
+Malformed XML, text beside elements and the reader's limits still end the read. The
+application decides suitability.
+
+## Plans and reports named by a simple study
+
+`read::results` returns the `SimpleStudyResults` in `Results::studies`. For example,
+a study with `ResultsIds` 91 then 90 names the sets with those `ResultSet::id` values
+in that order, even when report 90 comes first in the file. If report 91 is removed,
+the first entry becomes `StudyInput::Missing(91)`, the second still names report 90,
+and a reported `PASS` stays `Status::Pass`.
+
+`Results::study_plans` lists the local `SimpleStudyPlan` records in file order.
+For example, plan 130 calls for three samples and plan 131 for five. A study
+reporting three samples with `StudyId` 131 has `plan` equal to
+`StudyPlanReference::Simple(131)`. The planned count stays five even if the study
+names only one report. The reader makes no judgement about the difference.
+
+An omitted `StudyId`, a missing target and a target of the wrong kind give
+distinct answers. A study plan of another kind, which the schema allows here, is not
+read and counts as a wrong kind. An external link keeps both the document number and
+the plan number. None of these changes the reported count, status or inputs.
+
+`study.inputs.is_complete()` checks only that a nonempty list names its declared
+number of distinct local reports. Repeated entries keep their places. The study's
+`number_of_samples` is independent. A list with no entries is invalid in QIF 3.0
+and distinct from `StudyInputs::Omitted`. A number can be missing, belong to the
+wrong kind of element or be ambiguous because a second QIF element has it, as for
+devices.
+
+For `<Id xId="90">82</Id>`, the entry is `StudyInput::External { document: 82, id: 90 }`.
+Look up `results.external_documents.get(&82)` for that document's `QPId`. Report 90
+in the current file is a separate input. The same table gives the document of an
+external `StudyId`. A number missing from `ExternalQIFReferences` gives
+`StudyInput::UnlistedDocument` or `StudyPlanReference::UnlistedDocument`. Two declarations
+with the same number end the read with `qif_repeated_id`.
+
+The reader opens no other document and performs no statistical evaluation.
+External targets, lists of persistent identifiers and file references stay unresolved.
+
+A fault in a field or a link of a plan or study never costs the readings. One without a
+valid number is named in `Results::skipped`, and so is a count or status that is
+unreadable or stands twice, and a second list of reports. Only XML's white space may
+stand round a number or a status word. The free text of `OtherStatsEvalStatus` is given
+as written. A report whose own `id` has a no-break space beside it is read, but no link
+names it.
+
+Several `Statistics` elements and lists of plans or studies are read as one, in file
+order. Two plans or two studies with the same number are both given. A study that names
+such a plan gets `StudyPlanReference::Ambiguous`; the repetition is not reported
+otherwise.
+Malformed XML, text beside elements inside the statistics lists and the reader's limits
+still end the read, readings included.
+
+A simple plan and its result each have an optional `subgroup_size`. For
+example, twelve samples can be planned in groups of three and reported
+in groups of four. Neither size supplies the other or affects input
+completeness. An omitted size gives `None`. A zero, unreadable or repeated
+size also gives `None` and is named in `Results::skipped` with the record
+ID and the path `SimpleStudyPlan/SubgroupSize` or `SimpleStudyResults/SubgroupSize`.
 
 ## How it fits
 

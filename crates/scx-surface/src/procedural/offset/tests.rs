@@ -892,6 +892,70 @@ fn a_joint_where_the_base_is_once_differentiable_is_a_kink_of_the_net() {
     assert!(least >= 1.0 / 64.0, "a span of {least}");
 }
 
+/// The wall of an ellipse of half axes `a` and `b` as its four rational quarters, 36 high.
+fn elliptic_wall(a: f64, b: f64) -> Surface {
+    let h = core::f64::consts::FRAC_1_SQRT_2;
+    let section = [
+        [a, 0.0, 1.0],
+        [a, b, h],
+        [0.0, b, 1.0],
+        [-a, b, h],
+        [-a, 0.0, 1.0],
+        [-a, -b, h],
+        [0.0, -b, 1.0],
+        [a, -b, h],
+        [a, 0.0, 1.0],
+    ];
+    let points = section
+        .iter()
+        .flat_map(|&[x, y, _]| [[x, y, 0.0], [x, y, 36.0]])
+        .collect();
+    let weights = section.iter().flat_map(|&[_, _, w]| [w, w]).collect();
+    let quarters = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.5, 1.5, 2.0, 2.0, 2.0];
+    Surface::Nurbs(Arc::new(
+        NurbsSurface::new(
+            KnotVector::new(2, quarters).unwrap(),
+            KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+            Net::new(9, 2, points).unwrap(),
+            Some(Net::new(9, 2, weights).unwrap()),
+        )
+        .unwrap(),
+    ))
+}
+
+/// The arcs of an ellipse meet at its axes with one curvature, their speeds alone turning, so
+/// the wall's offset keeps its first partial there (row PF12341): its net, which takes those knots
+/// three times, turns by rounding across them and across the seam. Fitted alone it turned by 3e-5
+/// rad there, and a ball rolling along it stopped at the ridge.
+#[test]
+fn the_offset_of_an_ellipse_does_not_turn_at_its_axes() {
+    let base = elliptic_wall(17.0, 14.0);
+    let over = boxed(0.0, 0.0, 2.0, 1.0);
+    let quarters = vec![0.5, 1.0, 1.5];
+    let (joints_u, kinks_u) = joints(&base, ParamAxis::U, over.x_interval()).unwrap();
+    assert_eq!(joints_u, quarters);
+    assert_eq!(kinks_u, quarters);
+    let o = try_offset(&base, -1.5, over, 1e-5).unwrap();
+    assert!(o.proof().is_certified(), "{:?}", o.proof());
+    assert!(o.bound() <= 1e-5);
+    let along = |u: f64, v: f64, side: Approach| {
+        let jet = o.net().jet::<1>([u, v], [side, Approach::Above]).unwrap();
+        let [x, y, z] = jet.get(1, 0).unwrap();
+        Vec3::new(x, y, z).normalized().unwrap()
+    };
+    for v in [0.0, 0.3, 1.0] {
+        let meets = [(0.5, 0.5), (1.0, 1.0), (1.5, 1.5), (2.0, 0.0)];
+        for (below, above) in meets {
+            let (p, q) = (
+                along(below, v, Approach::Below),
+                along(above, v, Approach::Above),
+            );
+            let turn = p.cross(*q).length();
+            assert!(turn <= 1e-12, "{turn:e} at {below}, {v}");
+        }
+    }
+}
+
 /// [`Offset::creased`] says before the fit where its net takes a knot three times: across a line
 /// the box holds inside it, not one it stops short of (row PF7687).
 #[test]
@@ -3463,6 +3527,75 @@ fn an_enclosure_needs_the_breaks_and_no_joints() {
         assert!(read > 0);
         for &k in &inner {
             assert!(o.jet_beside(boxed(k, lo.y, k, hi.y)).is_none(), "{k}");
+        }
+    }
+}
+
+/// The first partials an offset is read by ([`Offset::moved_jet`]) lie in the definition's own
+/// enclosure and beside its series, on nets and on analytic bases, turned, placed and far out; and
+/// [`Surface::jets`] gives the same bits (row PF12031).
+#[test]
+fn first_partials_are_read_from_the_bases_second() {
+    let far = Affine::translation(Vec3::new(1e5, -1e5, 1e5));
+    let bent = boxed(0.05, 0.05, 0.95, 0.95);
+    let torus = Surface::Torus(
+        Torus::new(
+            tilted(),
+            Length::from_mm(9.0),
+            Length::from_mm(2.0),
+            Sense::Forward,
+        )
+        .unwrap(),
+    );
+    let weighted = rational(
+        2,
+        1,
+        &[
+            &[([0.0, 0.0, 0.0], 1.0), ([0.0, 4.0, 1.0], 1.0)],
+            &[([2.0, 0.0, 2.0], 0.7), ([2.0, 4.0, 3.0], 1.4)],
+            &[([4.0, 0.0, 0.0], 1.0), ([4.0, 4.0, 0.0], 2.0)],
+        ],
+    );
+    for (base, over) in [
+        (biquadratic(), bent),
+        (weighted, bent),
+        (torus, boxed(0.2, 0.3, 1.9, 2.1)),
+    ] {
+        let made = offset(&base, 0.25, over);
+        let turned = made.reversed(ParamAxis::U).0;
+        let both = turned.reversed(ParamAxis::V).0;
+        let moved = made.transformed(&far).unwrap().0;
+        for p in [made, turned, both, moved] {
+            let Definition::Offset(o) = p.definition() else {
+                panic!("an offset");
+            };
+            let size = if *o.place() == Affine::IDENTITY {
+                10.0
+            } else {
+                1e5
+            };
+            let on = o.over();
+            let surface = Surface::Procedural(Arc::new(p.clone()));
+            let mut kept = surface.jets::<1>();
+            for uv in grid(on, 6).into_iter().chain(grid(on, 6)) {
+                for side in [ABOVE, [Approach::Below; 2]] {
+                    let j = p.jet::<1>(uv, side);
+                    assert_eq!(kept.jet(uv, side), j, "{uv:?}");
+                    let series = series::jet::<1>(&(o.def(), side), uv);
+                    let held = o.partials_enclosed(uv, side);
+                    for (i, k) in [(0, 0), (1, 0), (0, 1)] {
+                        let (a, b) = (j.get(i, k).unwrap(), series.get(i, k).unwrap());
+                        assert!(
+                            (a - b).length() <= 4e-15 * size,
+                            "{uv:?} {i}{k}: {a:?} {b:?}"
+                        );
+                        for (x, e) in [a.x, a.y, a.z].into_iter().zip(held.get(i, k).unwrap()) {
+                            let off = (e.lo - x).max(x - e.hi);
+                            assert!(off <= 1e-15 * size, "{uv:?} {i}{k}: {x} in {e:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 }

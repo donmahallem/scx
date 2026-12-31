@@ -34,7 +34,7 @@ use scx_brep::{
     Brep, EdgeId, EdgeShape, Entity, Face, FaceId, FaceRecord, FaceSide, LoopRecord, Region,
     UseGeom, UvSide,
 };
-use scx_curve::{Curve, Curve2, Line};
+use scx_curve::{Curve, Curve2, CurveError, Line};
 use scx_num::Proofs;
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
@@ -161,6 +161,39 @@ pub fn edge_closest_point(
 ) -> Result<EdgeClosest, BodyqError> {
     finite_point(p)?;
     closest_on(body, edge, p, budget, stop)
+}
+
+/// [`edge_closest_point`] on the curve alone: its ends are the curve's own points at the ends of
+/// the edge's interval, and where the end vertices are stored says nothing. For a caller that
+/// compares two edges by their curves, as the full check does. The same work.
+///
+/// # Errors
+///
+/// As [`edge_closest_point`].
+pub fn edge_curve_closest_point(
+    body: &Brep,
+    edge: EdgeId,
+    p: Point3,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<EdgeClosest, BodyqError> {
+    finite_point(p)?;
+    let e = body.edge(edge).ok_or_else(|| no_edge(edge))?;
+    let EdgeShape::Curve { curve, interval } = e.shape() else {
+        return Err(BodyqError::Refused(BodyqRefusal::Collapsed { edge }));
+    };
+    let (parameter, point, distance) = edge_foot(e, p, budget, stop)?.unwrap_or_else(|| {
+        let [a, b] = [interval.min(), interval.max()].map(|t| {
+            let q = curve.point(t);
+            (t, q, q.distance(p))
+        });
+        if b.2 < a.2 { b } else { a }
+    });
+    Ok(EdgeClosest {
+        point,
+        parameter,
+        distance: Length::from_mm(distance),
+    })
 }
 
 /// The nearest point of edge `edge` to `p` for the members of a set: a collapsed edge is its
@@ -347,6 +380,52 @@ pub fn face_contains(
 ) -> Result<bool, BodyqError> {
     let f = face_uv(body, face, p, budget, stop)?;
     on_face(body, face, p, &f, budget, stop)
+}
+
+/// [`face_contains`] for a caller that pays for all of it or may stop it: the face's region
+/// ([`Face::read_region_within`]), the look for the side at the foot's own uv
+/// ([`Face::contains_uv_by`]) and the list of the edges too, each step before it is made. The answer is
+/// the same.
+///
+/// # Errors
+///
+/// As [`face_contains`].
+pub fn face_contains_paid(
+    body: &Brep,
+    face: FaceId,
+    p: Point3,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, BodyqError> {
+    finite_point(p)?;
+    let f = face_of(body, face)?;
+    f.read_region_within(budget, stop).map_err(|e| match e {
+        CurveError::Exhausted(x) => BodyqError::of_budget(x),
+        CurveError::Stopped => BodyqError::Cancelled,
+        _ => BodyqError::Defect(BodyqDefect::NoUvBox { face }),
+    })?;
+    let (uv, _, gap) = surface_foot(f, p, budget, stop)?;
+    if gap > coincidence(body, f.accuracy()) {
+        return Ok(false);
+    }
+    let mut pay = |units: u64| -> Result<(), BodyqError> {
+        budget.charge(units)?;
+        #[cfg(test)]
+        tests::sets_the_stop(stop, budget.used());
+        Ok(stop.check()?)
+    };
+    if f.contains_uv_by(uv, &mut pay)? == Some(UvSide::Inside) {
+        return Ok(true);
+    }
+    let mut edges = Vec::new();
+    for l in &f.record().loops {
+        pay(1)?;
+        for uses in l.uses.chunks(1024) {
+            pay(uses.len().div_ceil(16) as u64)?;
+            edges.extend(uses.iter().map(|u| u.edge));
+        }
+    }
+    on_edges(body, edges, p, budget, stop)
 }
 
 /// [`face_contains`] with the loops at the positions `left_out` of face `face`'s loops left
@@ -539,10 +618,22 @@ fn on_loop_edges(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<bool, BodyqError> {
-    let mut edges: Vec<EdgeId> = loops.iter().flat_map(|l| &l.uses).map(|u| u.edge).collect();
+    let edges = loops.iter().flat_map(|l| &l.uses).map(|u| u.edge).collect();
+    on_edges(body, edges, p, budget, stop)
+}
+
+/// Whether `p` is within coincidence of one of `edges`, in the order of their ids.
+fn on_edges(
+    body: &Brep,
+    mut edges: Vec<EdgeId>,
+    p: Point3,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, BodyqError> {
     edges.sort_unstable();
     edges.dedup();
     for id in edges {
+        stop.check()?;
         let Some(e) = body.edge(id) else { continue };
         let (_, d) = edge_nearest(body, id, p, budget, stop)?;
         if d <= coincidence(body, recorded(e.accuracy())) {
@@ -1338,6 +1429,10 @@ fn refusal(v: Vec3) -> ParallelTurnError {
         BodyqRefusal::NotFinite
     })
 }
+
+#[cfg(test)]
+#[path = "reads_paid_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

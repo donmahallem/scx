@@ -28,6 +28,7 @@
 mod bowed_prism;
 pub mod check;
 mod curved;
+mod joined_block;
 mod loose;
 pub mod made;
 mod mesh;
@@ -37,6 +38,7 @@ mod planar;
 mod pole_patch;
 mod shell;
 mod spline_block;
+mod uv_window;
 mod wreck;
 
 use core::fmt;
@@ -53,12 +55,15 @@ use scx_surface::{PcurveError, SurfaceError};
 
 pub use bowed_prism::bowed_prism;
 pub use check::Invariant;
+pub use joined_block::joined_block;
 pub use loose::loose;
 pub use net_lid::{net_lid, net_tube};
 pub use past_trims::{past_trims, past_trims_over};
 pub use pole_patch::{POLE_PATCH_L, pole_patch};
 pub use shell::quarter_shell;
 pub use spline_block::{SplineBlock, spline_block};
+pub use uv_window::uv_window;
+
 pub use wreck::broken;
 
 /// The resolution the generators build pcurves to: its approximation tolerance is

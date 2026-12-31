@@ -32,6 +32,7 @@
     clippy::indexing_slicing
 )]
 
+use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -44,7 +45,7 @@ use scx_p21::part42::geom::{
     Solid, SolidOperator, Surface, SurfaceCurveKind, SurfaceForm, Swept, Trim, TrimPreference,
     Vector,
 };
-use scx_p21::part42::read::{MAX_CTRL, MAX_DEGREE, MAX_GEOM_DEPTH, Reader};
+use scx_p21::part42::read::{MAX_CTRL, MAX_DEGREE, MAX_GEOM_DEPTH, Reader, made_from};
 use scx_p21::units::Units;
 use scx_p21::{Exchange, P21Error, parse};
 
@@ -697,6 +698,67 @@ fn nesting_is_bounded() {
             limit: MAX_GEOM_DEPTH
         }))
     );
+}
+
+/// A curve and a surface that the reader has no form for, given to it: what is made from them reads, also
+/// where it was asked for before, and what was nested too deep under them is read again.
+#[test]
+fn what_is_given_is_read_from() {
+    let data = "#20=LOCALLY_REFINED_SPLINE_SURFACE('');
+#21=OFFSET_SURFACE('',#20,2.,.F.);
+#22=SURFACE_REPLICA('',#21,#25);
+#25=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',$,'',$,$,#1,3.,$);
+#30=LOCALLY_REFINED_SPLINE_CURVE('');
+#31=TRIMMED_CURVE('',#30,(PARAMETER_VALUE(0.5)),(PARAMETER_VALUE(1.)),.T.,.PARAMETER.);
+#32=SURFACE_OF_LINEAR_EXTRUSION('',#31,#33);
+#33=VECTOR('',#2,4.);
+#40=SURFACE_CURVE('',#30,(#41,#22),.CURVE_3D.);
+#41=PCURVE('',#21,#42);";
+    let ex = file(&format!("{BASE}{data}"));
+    let mut r = Reader::new(&ex, MM);
+    let lost = unsupported(20, "LOCALLY_REFINED_SPLINE_SURFACE");
+    assert_eq!(r.surface(20).unwrap_err(), lost);
+    assert!(r.surface(22).is_err() && r.surface(32).is_err());
+    assert!(r.curve(31).is_err() && r.curve(40).is_err());
+
+    let plane = Surface::Plane { position: WORLD };
+    r.give_surface(20, plane.clone());
+    r.give_curve(30, Curve::Polyline(vec![[0.0; 3], [1.0, 2.0, 3.0]]));
+    assert_eq!(*r.surface(20).unwrap(), plane);
+    let copy = r.surface(22).unwrap();
+    let Surface::Replica { parent, .. } = &*copy else {
+        panic!("{copy:?}")
+    };
+    let Surface::Offset {
+        basis, distance, ..
+    } = &**parent
+    else {
+        panic!("{parent:?}")
+    };
+    assert_eq!((&**basis, *distance), (&plane, 2.0));
+    let swept = r.surface(32).unwrap();
+    let Surface::Extrusion { profile, .. } = &*swept else {
+        panic!("{swept:?}")
+    };
+    assert!(
+        matches!(&**profile, Curve::Trimmed { basis, .. } if matches!(**basis, Curve::Polyline(_)))
+    );
+    // Neither the pcurve on one nor the surface made from it is a fault of the curve.
+    let on = r.curve(40).unwrap();
+    assert!(matches!(&*on, Curve::SurfaceCurve { associated, .. }
+        if associated[..] == [Associated::Unread(41), Associated::Unread(22)]));
+    assert_eq!(r.unread_associated(), BTreeSet::new());
+}
+
+#[test]
+fn made_from_names_the_one_it_is_of() {
+    let ex = file(
+        "#5=OFFSET_SURFACE('',#6,1.,.F.);#6=TRIMMED_CURVE('',#7,(),(),.T.,.PARAMETER.);
+#7=LINE('',#1,#2);#8=OFFSET_SURFACE('');#9=(OFFSET_SURFACE('',#6) SURFACE());
+#10=SEAM_CURVE('',#7,(),.CURVE_3D.);",
+    );
+    let of = [5, 6, 7, 8, 9, 10].map(|id| made_from(ex.get(id).unwrap()));
+    assert_eq!(of, [Some(6), Some(7), None, None, None, Some(7)]);
 }
 
 #[test]
@@ -1553,20 +1615,22 @@ fn intersection_and_bounded_surface_curves() {
         Curve::SurfaceCurve { kind: SurfaceCurveKind::BoundedSurface, master: PreferredRep::PcurveS2, associated, .. }
             if associated.len() == 1
     ));
-    // At most two associated items (ISO 10303-42 surface_curve: SET [1:2]).
-    assert_eq!(
-        curve_err(
-            "#10=CIRCLE('',#4,5.);#11=PLANE('',#4);\
-             #13=SURFACE_CURVE('',#10,(#11,#11,#11),.CURVE_3D.);",
-            13,
-            MM
-        )
-        .map(|_| ()),
-        Err(P21Error::entity(
-            13,
-            EntityCause::Invalid(InvalidValue::SurfaceCurveItems)
-        ))
-    );
+    // At most two associated items (ISO 10303-42 surface_curve: SET [1:2]), each a reference.
+    // The curve in space stands where that does not hold, and the list is named by the curve.
+    for (list, good) in [("(#11,#11,#11)", 0), ("$", 0), ("#11", 0), ("(#11,$)", 1)] {
+        let ex = file(&format!(
+            "{BASE}#10=CIRCLE('',#4,5.);#11=PLANE('',#4);\
+             #13=SURFACE_CURVE('',#10,{list},.CURVE_3D.);"
+        ));
+        let mut reader = Reader::new(&ex, MM);
+        let c = reader.curve(13).unwrap();
+        let Curve::SurfaceCurve { associated, .. } = &*c else {
+            panic!("{c:?}")
+        };
+        assert_eq!(associated.len(), good + 1, "{list}");
+        assert_eq!(associated[good], Associated::Unread(13), "{list}");
+        assert_eq!(reader.unread_associated(), [13].into(), "{list}");
+    }
 }
 
 /// The reader has no form for a locally refined surface. A curve that lies on one is still its
@@ -1601,6 +1665,84 @@ fn a_curve_on_a_locally_refined_surface_keeps_its_curve_in_space() {
                 Associated::Surface(Arc::new(Surface::Plane { position: WORLD })),
             ]
         );
+    }
+}
+
+/// Whatever is wrong with an item of the associated geometry, the curve in space and the other
+/// item read, and the bad one is named. What the curve itself needs is still asked for.
+#[test]
+fn a_bad_associated_item_is_named_and_costs_the_curve_nothing() {
+    let flat = "#30=CARTESIAN_POINT('',(0.,0.));#31=CARTESIAN_POINT('',(1.,0.));\
+                #32=B_SPLINE_CURVE_WITH_KNOTS('',1,(#30,#31),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.);";
+    let good = "#20=PLANE('',#4);#21=DEFINITIONAL_REPRESENTATION('',(#32),$);";
+    for bad in [
+        // The surface: not there, of no known kind, bad data, bad in its last control point, and
+        // a chain of trimmed surfaces with no end.
+        "#12=PCURVE('',#99,#21);",
+        "#11=NO_SURFACE('');#12=PCURVE('',#11,#21);",
+        "#11=SPHERICAL_SURFACE('',#4,-1.);#12=PCURVE('',#11,#21);",
+        "#11=QUASI_UNIFORM_SURFACE('',1,1,((#99,#99),(#99,#99)),.UNSPECIFIED.,.F.,.F.,.F.);\
+         #12=PCURVE('',#11,#21);",
+        "#11=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,1.,0.,1.,.T.,.T.);#12=PCURVE('',#11,#21);",
+        // The 2D curve: its representation or itself not there, or two of them.
+        "#12=PCURVE('',#20,#99);",
+        "#12=PCURVE('',#20,$);",
+        "#22=DEFINITIONAL_REPRESENTATION('',(#99),$);#12=PCURVE('',#20,#22);",
+        "#22=DEFINITIONAL_REPRESENTATION('',(#32,#32),$);#12=PCURVE('',#20,#22);",
+        // Neither a pcurve nor a surface, and nothing at all.
+        "#12=DIRECTION('',(1.,0.,0.));",
+        "",
+    ] {
+        let text = |curve: &str| {
+            format!(
+                "{flat}{good}{bad}{curve}#13=PCURVE('',#20,#21);\
+                 #15=SURFACE_CURVE('',#10,(#12,#13),.PCURVE_S1.);\
+                 #16=SURFACE_CURVE('',#10,(#13,#12),.CURVE_3D.);"
+            )
+        };
+        let ex = file(&format!("{BASE}{}", text("#10=CIRCLE('',#4,5.);")));
+        let mut reader = Reader::new(&ex, MM);
+        // The second is read after the fault was found once.
+        for (id, unread) in [(15, 0), (16, 1)] {
+            let c = reader.curve(id).unwrap();
+            let Curve::SurfaceCurve {
+                curve_3d,
+                associated,
+                ..
+            } = &*c
+            else {
+                panic!("{c:?}")
+            };
+            assert!(matches!(**curve_3d, Curve::Circle { radius, .. } if radius == 5.0));
+            assert_eq!(associated.len(), 2);
+            assert_eq!(associated[unread], Associated::Unread(12), "{bad}");
+            assert!(
+                matches!(associated[1 - unread], Associated::Pcurve(_)),
+                "{bad}"
+            );
+        }
+        assert_eq!(reader.unread_associated(), [12].into());
+        // The curve in space is what the edge is.
+        for none in ["", "#10=CIRCLE('',#4,-5.);"] {
+            assert!(curve_err(&text(none), 15, MM).is_err(), "{bad}");
+        }
+    }
+}
+
+/// Two faces' surface curves lie on a surface swept from one of them: the ring in the file ends,
+/// and every curve reads.
+#[test]
+fn a_surface_swept_from_the_curve_that_lies_on_it_ends() {
+    let ex = file(&format!(
+        "{BASE}#6=VECTOR('',#2,1.);#10=CIRCLE('',#4,5.);\
+         #11=SURFACE_OF_LINEAR_EXTRUSION('',#15,#6);#12=SURFACE_OF_LINEAR_EXTRUSION('',#16,#6);\
+         #15=SURFACE_CURVE('',#10,(#11,#12),.CURVE_3D.);\
+         #16=SURFACE_CURVE('',#10,(#12,#11),.CURVE_3D.);"
+    ));
+    let mut reader = Reader::new(&ex, MM);
+    for id in [15, 16] {
+        let c = reader.curve(id).unwrap();
+        assert!(matches!(&*c, Curve::SurfaceCurve { associated, .. } if associated.len() == 2));
     }
 }
 

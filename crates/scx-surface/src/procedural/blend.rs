@@ -70,7 +70,7 @@ use scx_nurbs_surface::{Boundary, ExactContinuity, Growth, SideRows};
 use super::ProceduralError;
 use super::base::mapped_net;
 
-use crate::blend::{BlendNet, Section, order_of};
+use crate::blend::{BlendNet, Crossing, NetError, Section, crossing_of, order_of};
 use crate::error::SurfaceError;
 
 /// A blend's face: its net, placed (module docs).
@@ -95,6 +95,9 @@ pub struct BlendSurface {
     across: Option<Extent1d>,
     net: Arc<NurbsSurface<3>>,
     bound: f64,
+    /// What [`Self::gap_estimate`] reads for an unproven net, in the base net's lengths. Read once,
+    /// where the face is made: it walks the net's spans.
+    sampled: f64,
 }
 
 impl From<BlendNet> for BlendSurface {
@@ -120,6 +123,9 @@ impl BlendSurface {
             flip: [false, false],
             net: Arc::new(base.net().clone()),
             bound: base.bound().unwrap_or(f64::INFINITY),
+            sampled: (base.sampled().map(|s| 2.0 * s))
+                .or_else(|| base.deferred().map(|(estimate, _)| estimate))
+                .unwrap_or(f64::INFINITY),
             across: None,
             base,
         }
@@ -197,12 +203,12 @@ impl BlendSurface {
             ));
         }
         // the section's order (the pin's) and degree in t
-        let (order, section_degree) = match self.base.blend().section() {
-            Section::Chord => (0, 1),
-            Section::Circle => (1, 2),
-            Section::Smooth { order, .. } => {
-                let n = order_of(order);
-                (n, 3 * n + 1)
+        let (order, crossing, section_degree) = match self.base.blend().section() {
+            Section::Chord => (0, Crossing::Plain, 1),
+            Section::Circle => (1, Crossing::Plain, 2),
+            Section::Smooth { order, fullness } => {
+                let (n, crossing) = (order_of(order), crossing_of(fullness));
+                (n, crossing, crossing.degree(n))
             }
             Section::Conic(_) => {
                 return Err(refuse("blend section past its feet, a conic one"));
@@ -260,7 +266,7 @@ impl BlendSurface {
         for (te, extension) in grown {
             let x = (2.0 * te - t0 - t1).abs() / (t1 - t0);
             let ext = if te < t0 { [te, t0] } else { [t1, te] };
-            let w = match section_weight_range(order, [t0, t1], ext, thumbweight) {
+            let w = match section_weight_range(order, crossing, [t0, t1], ext, thumbweight) {
                 Ok(w) => w,
                 Err(SectionWeight::Vanishes) => return Ok(None),
                 Err(SectionWeight::NotProved) => {
@@ -470,6 +476,19 @@ impl BlendSurface {
         self.bound
     }
 
+    /// An **estimate** of how far the net stands from the blend's surface at the same `uv`, for a
+    /// choice of method and never as a bound: [`Self::bound`] where that is finite, else, for a net
+    /// fitted by samples, its largest sampled distance ([`BlendNet::sampled`]) at the placement's
+    /// scale and doubled, as the pin doubles its own (`SAMPLED_SAFETY`,
+    /// [`BlendNet::deferred`]'s has it already). Infinite where there is neither.
+    #[must_use]
+    pub(crate) fn gap_estimate(&self) -> f64 {
+        if self.bound.is_finite() {
+            return self.bound;
+        }
+        self.scale().map_or(f64::INFINITY, |by| self.sampled * by)
+    }
+
     /// What the placement scales every length of the blend by: `1` for one that keeps sizes
     /// ([`Affine::keeps_sizes`]), and above zero for a mirror, which turns no length. `None`
     /// for a map that is no similarity, to the roundings every edit takes one within: under it
@@ -621,7 +640,12 @@ impl BlendSurface {
     /// station or section at a new end; [`SurfaceError::WeightVanishes`] where a weight of
     /// the net continued across is not positive; those of [`BlendSurface::placed`] and of
     /// [`BlendSurface::across_by`].
-    pub(crate) fn extended(&self, to: Extent2d) -> Result<Option<Self>, SurfaceError> {
+    pub(crate) fn extended(
+        &self,
+        to: Extent2d,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<Self>, SurfaceError> {
         let d = self.net.domain();
         let (have, want) = (d.x_interval(), to.x_interval());
         let (hv, wv) = (d.y_interval(), to.y_interval());
@@ -631,7 +655,7 @@ impl BlendSurface {
             return Ok(None);
         }
         let face = if along {
-            self.along_to(have.union(want))?
+            self.along_to(have.union(want), budget, stop)?
         } else {
             self.clone()
         };
@@ -652,9 +676,35 @@ impl BlendSurface {
             .ok_or(SurfaceError::WeightVanishes { workable: None })
     }
 
+    /// At least how fast the surface runs along its spine at `u`, past its domain, read from the
+    /// blend there and not from a net made as far ([`BlendNet::speed_past`], a unit).
+    ///
+    /// # Errors
+    ///
+    /// [`SurfaceError::Exhausted`] and [`SurfaceError::Stopped`].
+    pub(crate) fn speed_at(
+        &self,
+        u: f64,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<f64>, SurfaceError> {
+        let t = self.base.leader().t(if self.flip[0] { -u } else { u });
+        let speed = self
+            .base
+            .speed_past(t, budget, stop)
+            .map_err(edit_refused)?;
+        let scale = self.place.axis_lengths().into_iter().fold(0.0, f64::max);
+        Ok(speed.map(|v| v * scale))
+    }
+
     /// The face with its spine run over `wide`, the surface's `u` (the net edited, only the
-    /// spans it adds certified).
-    fn along_to(&self, wide: Extent1d) -> Result<Self, SurfaceError> {
+    /// spans it adds certified, a unit each on the caller's budget).
+    fn along_to(
+        &self,
+        wide: Extent1d,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Self, SurfaceError> {
         // the spine edit rebuilds the net on the section only (PF1203); a face restricted
         // within the feet is restricted again on the rebuilt net (row PF6214)
         let section = self.base.net().domain().y_interval();
@@ -679,9 +729,18 @@ impl BlendSurface {
             .ok_or(SurfaceError::Procedural(ProceduralError::NotFinite))?;
         let base = self
             .base
-            .edited(along, &mut Budget::unlimited(), &Stop::new())
-            .map_err(|e| SurfaceError::Procedural(ProceduralError::BlendNet(e)))?;
+            .edited_paid(along, budget, stop)
+            .map_err(edit_refused)?;
         Self::placed_across(base, &self.place, self.flip, within)
+    }
+}
+
+/// A net's edit refused, the caller's budget and stop as themselves.
+fn edit_refused(e: NetError) -> SurfaceError {
+    match e {
+        NetError::Exhausted(e) => SurfaceError::Exhausted(e),
+        NetError::Stopped => SurfaceError::Stopped,
+        e => SurfaceError::Procedural(ProceduralError::BlendNet(e)),
     }
 }
 
@@ -758,6 +817,7 @@ enum SectionWeight {
 /// (given for a Gⁿ section only).
 fn section_weight_range(
     order: usize,
+    crossing: Crossing,
     certified: [f64; 2],
     ext: [f64; 2],
     thumbweight: Option<Ivl>,
@@ -775,7 +835,7 @@ fn section_weight_range(
             Ok((hi, lo))
         }
         (n, Some(w)) if w.lo.is_finite() && w.hi.is_finite() && w.lo <= w.hi => {
-            gn_weight_range(n, certified, ext, [w.lo, w.hi])
+            gn_weight_range(n, crossing, certified, ext, [w.lo, w.hi])
         }
         _ => Err(SectionWeight::NotProved),
     }
@@ -788,9 +848,12 @@ fn section_weight_range(
 /// (`A' = (n + 1) (t^n - (1 - t)^n)`, of the sign of `t - 1/2`), so its extremes on an
 /// interval are at the points farthest from and nearest to 1/2; `B` and `C` are bilinear in
 /// `(t, w)`, so their extremes on a box are at its corners. A corner of the continuation's
-/// box where `B` or `C` is not positive is a weight that vanishes there.
+/// box where `B` or `C` is not positive is a weight that vanishes there. Under
+/// [`Crossing::Soft`] `A` is another polynomial, enclosed by [`soft_sum_range`]; past a foot it
+/// comes down to zero, so such a section runs on a shorter way.
 fn gn_weight_range(
     n: usize,
+    crossing: Crossing,
     src: [f64; 2],
     ext: [f64; 2],
     w: [f64; 2],
@@ -823,14 +886,21 @@ fn gn_weight_range(
     };
     let (bs, cs) = corners(src);
     let mag = |x: &[f64; 4]| x.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-    let hi = a(far(src)) * fmath::powi(mag(&bs), exp) * fmath::powi(mag(&cs), exp);
+    let (a_hi, a_lo) = match crossing {
+        Crossing::Plain => (a(far(src)), a(near(ext))),
+        Crossing::Soft(e) => (soft_sum_range(n, e, src).hi, soft_sum_range(n, e, ext).lo),
+    };
+    if a_lo <= 0.0 {
+        return Err(SectionWeight::Vanishes);
+    }
+    let hi = a_hi * fmath::powi(mag(&bs), exp) * fmath::powi(mag(&cs), exp);
     let (be, ce) = corners(ext);
     let least = |x: &[f64; 4]| x.iter().fold(f64::INFINITY, |m, &v| m.min(v));
     let (bl, cl) = (least(&be), least(&ce));
     if !(bl > 0.0 && cl > 0.0) {
         return Err(SectionWeight::Vanishes);
     }
-    let lo = a(near(ext)) * fmath::powi(bl, exp) * fmath::powi(cl, exp);
+    let lo = a_lo * fmath::powi(bl, exp) * fmath::powi(cl, exp);
     // each a product of 3 n + 2 roundings at most: up and down by gamma_(4 n + 8)
     let g = gamma(4 * n + 8);
     let (hi, lo) = (hi * (1.0 + g), lo * (1.0 - g));
@@ -839,6 +909,45 @@ fn gn_weight_range(
     }
     Ok((hi, lo))
 }
+
+/// An interval holding `A(t) = (1-t)^(n+1) (1-t + e t) + t^(n+1) (t + e (1-t))`, the soft crossing's
+/// denominator, at every `t` of `[x, y]`. `A` is `s_(n+2) + e z s_n` in `z = t (1 - t)`, where
+/// `s_k = t^k + (1-t)^k` follows `s_k = s_(k-1) - z s_(k-2)` from `s_0 = 2`, `s_1 = 1`. `z` rises to
+/// 1/4 at `t = 1/2` and falls either side, so its range is known, and the polynomial is enclosed
+/// over [`SOFT_PIECES`] pieces of it.
+fn soft_sum_range(n: usize, e: f64, [x, y]: [f64; 2]) -> Ivl {
+    let z = |t: f64| Ivl::from(t) * (Ivl::from(1.0) - Ivl::from(t));
+    let (zx, zy) = (z(x), z(y));
+    let lo = zx.lo.min(zy.lo);
+    let hi = if x <= 0.5 && y >= 0.5 {
+        0.25
+    } else {
+        zx.hi.max(zy.hi)
+    };
+    let sum = |z: Ivl| {
+        let (mut s0, mut s1) = (Ivl::from(2.0), Ivl::from(1.0));
+        let mut below = s0;
+        for k in 2..=n + 2 {
+            (s0, s1) = (s1, s1 - z * s0);
+            if k == n {
+                below = s1;
+            }
+        }
+        s1 + Ivl::from(e) * z * below
+    };
+    let at = |i: u32| lo + (hi - lo) * (f64::from(i) / f64::from(SOFT_PIECES));
+    (0..SOFT_PIECES)
+        .map(|i| {
+            // the ends themselves, not their rounded sums
+            let end = if i + 1 == SOFT_PIECES { hi } else { at(i + 1) };
+            sum(Ivl::new(at(i).min(end), end))
+        })
+        .reduce(Ivl::hull)
+        .unwrap_or_else(|| sum(Ivl::new(lo, hi)))
+}
+
+/// The pieces [`soft_sum_range`] encloses its polynomial over.
+const SOFT_PIECES: u32 = 32;
 
 /// `T_m(x)` for `x >= 1` (`|x|` taken), by its recurrence (every term positive and
 /// increasing there), rounded up (the pin's `continuation::chebyshev`).

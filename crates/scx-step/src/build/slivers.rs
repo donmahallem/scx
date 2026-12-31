@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use scx_base::union_find::Sets;
 use scx_curve::Curve;
 use scx_num::budget::{Budget, Stop};
 use scx_num::domain::ParamDomain;
@@ -30,6 +31,7 @@ use scx_surface::{Aim, curve_curve_gap};
 
 use super::Reading;
 
+mod chained;
 mod hairpins;
 use crate::import::Note;
 use crate::{FacePlan, ImportedBody};
@@ -305,33 +307,37 @@ impl Left {
         self.at.insert(now, long);
     }
 
-    /// Whether the collapse of the edges `short`, their vertices made one as `parent` says,
+    /// Whether the collapse of the edges `short`, their vertices made one as `sets` says,
     /// leaves another edge of the body running from a vertex to itself; true as well where an
     /// edge's ends cannot be read. `ends` gives an edge's vertices as the joins have them, and
-    /// is asked of the edges at `parent`'s only: no other can come to run so.
+    /// is asked of the edges at `sets`' only: no other can come to run so.
     fn broken_by(
         &self,
         short: &BTreeSet<u64>,
-        parent: &BTreeMap<u64, u64>,
+        sets: &Sets<u64>,
         collapsed: &BTreeSet<u64>,
         mut ends: impl FnMut(u64) -> Option<[u64; 2]>,
     ) -> bool {
         self.unread
-            || (parent.keys().filter_map(|v| self.at.get(v)).flatten())
+            || (sets.keys().filter_map(|v| self.at.get(&v)).flatten())
                 .filter(|e| !short.contains(e) && !collapsed.contains(e))
-                .any(|&e| ends(e).is_none_or(|[a, z]| a != z && root(parent, a) == root(parent, z)))
+                .any(|&e| ends(e).is_none_or(|[a, z]| a != z && sets.root(a) == sets.root(z)))
     }
 }
 
-/// Union-find root of `v` in `parent` (a vertex not in it is its own).
-fn root(parent: &BTreeMap<u64, u64>, mut v: u64) -> u64 {
-    while let Some(&p) = parent.get(&v) {
-        if p == v {
-            break;
+/// The vertices the collapse of edges between `ends` makes one, and the pairs of sets it joins,
+/// in turn. An edge that already closes on its vertex makes nothing one, and its vertex is held
+/// by no set: [`Left::broken_by`] asks every edge at a vertex that is.
+fn made_one(ends: &[[u64; 2]]) -> (Sets<u64>, Vec<[u64; 2]>) {
+    let mut sets = Sets::default();
+    let mut joined = Vec::new();
+    for &[p, q] in ends {
+        let (rp, rq) = (sets.root(p), sets.root(q));
+        if rp != rq && sets.join(p, q) {
+            joined.push([rp.min(rq), rp.max(rq)]);
         }
-        v = p;
     }
-    v
+    (sets, joined)
 }
 
 impl Reading<'_> {
@@ -434,7 +440,7 @@ impl Reading<'_> {
         let p = self.ex.get(edge)?.record("EDGE_CURVE")?;
         let (a, z) = (p.get(1)?.as_ref_id()?, p.get(2)?.as_ref_id()?);
         let same = p.get(4)?.as_bool()?;
-        let read = self.reader.curve(p.get(3)?.as_ref_id()?).ok()?;
+        let read = self.curve(p.get(3)?.as_ref_id()?, budget, stop)?;
         let (curve, _) = crate::geom::edge_curve(&read).ok()?;
         let [pa, pz] = [self.vertex_at(a)?, self.vertex_at(z)?];
         let near = self.asm.allowance();
@@ -523,19 +529,9 @@ impl Reading<'_> {
             }
         }
         // The short edges' vertices, one class each.
-        let mut parent: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut joined = Vec::new();
-        for &e in &short {
-            let [p, q] = self.ends_of(e)?;
-            let (rp, rq) = (root(&parent, p), root(&parent, q));
-            if rp != rq {
-                let (lo, hi) = (rp.min(rq), rp.max(rq));
-                parent.insert(hi, lo);
-                parent.entry(lo).or_insert(lo);
-                joined.push([lo, hi]);
-            }
-        }
-        let class = |v: u64| root(&parent, v);
+        let ends: Option<Vec<_>> = short.iter().map(|&e| self.ends_of(e)).collect();
+        let (sets, joined) = made_one(&ends?);
+        let class = |v: u64| sets.root(v);
         // The long edges run in pairs between the same two vertices, once those are made one,
         // and not round to where they start: two edges to each pair of vertices, no more.
         let mut ends: Vec<([u64; 2], u64, usize)> = Vec::new();
@@ -610,7 +606,7 @@ impl Reading<'_> {
         let ends = |e: u64| self.ends_of(e);
         let collapsed = &self.joins.collapsed;
         let left = left.get_or_insert_with(|| Left::new(body, collapsed, ends));
-        if left.broken_by(&short_set, &parent, collapsed, ends) {
+        if left.broken_by(&short_set, &sets, collapsed, ends) {
             return None;
         }
         // The two long edges of a pair lie within the zone of each other, both ways: certified
@@ -687,7 +683,7 @@ impl Reading<'_> {
         let along = (same == forward) == *face.loop_senses.first()?;
         let jet = curve.jet::<1>(0.5 * (s + t), Approach::Above);
         let (m, run) = (jet.point, if along { jet.d[0] } else { -jet.d[0] });
-        let read = self.reader.surface(face.surface).ok()?;
+        let read = self.surface(face.surface, budget, stop)?;
         let (basis, turned) = crate::geom::untrimmed(&read);
         let mut rec = crate::geom::Recognize {
             accuracy: scx_num::units::Accuracy::ZERO,
@@ -878,7 +874,7 @@ impl Reading<'_> {
         budget: &mut Budget,
         stop: &Stop,
     ) -> Option<f64> {
-        let read = self.reader.surface(surface).ok()?;
+        let read = self.surface(surface, budget, stop)?;
         let (basis, _) = crate::geom::untrimmed(&read);
         let mut rec = crate::geom::Recognize {
             accuracy: scx_num::units::Accuracy::ZERO,

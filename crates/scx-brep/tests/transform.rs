@@ -1640,6 +1640,131 @@ fn a_cylinder_s_wall_and_rims_scale_together() {
     }
 }
 
+/// The gap of a use's lift from its edge's curve at nine points, as `finish` reads it.
+fn use_gap(s: &Surface, on: &Curve2, c: &Curve, over: &Extent1d) -> f64 {
+    (0..=8)
+        .map(|i| over.min() + f64::from(i) / 8.0 * (over.max() - over.min()))
+        .map(|t| (s.point(on.point(t)) - c.point(t)).length())
+        .fold(0.0, f64::max)
+}
+
+/// A flat sheet whose pcurves stand off its edges by `off` in the plane. Each use records its gap
+/// times `on_use`, each edge that gap times `on_edge`, or nothing.
+fn loose_sheet(off: [f64; 2], on_use: Option<f64>, on_edge: Option<f64>) -> Brep {
+    let b = body(Kind::QuadSheet, 1, 1);
+    let mut draft = b.edit();
+    let mut gaps = Vec::new();
+    let states = |mm: f64| Arc::new(Recorded::measured(Length::from_mm(mm)).unwrap());
+    for f in b.faces() {
+        let record = draft.face_mut(f.id()).unwrap();
+        for u in record.loops.iter_mut().flat_map(|l| &mut l.uses) {
+            let EdgeShape::Curve { curve: c, .. } = b.edge(u.edge).unwrap().shape() else {
+                panic!("a sheet's edge without a curve");
+            };
+            let UseGeom::Pcurve { curve, interval } = &mut u.geom else {
+                panic!("a sheet's use without a pcurve");
+            };
+            let Curve2::Line(l) = &*curve else {
+                panic!("a sheet's use that is no line");
+            };
+            let at = l.origin() + scx_num::vector2d::Vec2::new(off[0], off[1]);
+            *curve = Curve2::Line(Line2::new(at, l.direction()).unwrap());
+            let gap = use_gap(f.surface(), curve, c, interval);
+            u.bound = on_use.map(|k| states(k * gap));
+            gaps.push((u.edge, gap));
+        }
+    }
+    for (e, gap) in gaps {
+        draft.edge_mut(e).unwrap().accuracy = on_edge.map(|k| states(k * gap));
+    }
+    draft.finish(&doc()).unwrap().0
+}
+
+/// Row PF12855: a use whose gap is its whole record, as where a hole just touches a side face.
+/// Scaled, turned, mirrored and moved far out, the image's gap is within the image's record, so the
+/// body is taken. Each record is the image of its own source's length: it grows by the images'
+/// rounding alone, also one below the resolution, and an edge's that is not its use's.
+#[test]
+fn a_gap_as_wide_as_its_record_is_within_the_images() {
+    let far = Affine::translation(Vec3::new(1.0e4, 0.0, -3.0e3));
+    let zone = doc().resolution().zone().mm();
+    let mut grew = 0;
+    for off in [[0.8e-5, 0.7e-5], [1.9e-6, 0.7e-6]] {
+        for on_edge in [None, Some(0.4), Some(1.0), Some(3.0)] {
+            let b = loose_sheet(off, Some(1.0), on_edge);
+            for place in [Affine::IDENTITY, rigid(), mirror(), far] {
+                for k in [0.037, 0.75, 1.0, 1.1, 1.2, 1.7, 2.0, 3.0, 7.3, 25.4, 304.8] {
+                    let what = format!("{off:?} {on_edge:?} by {k}");
+                    let m = moved(&b, &(place * scale(k))).0;
+                    let uses = |b: &Brep| -> Vec<(Option<f64>, Option<f64>)> {
+                        let mm = |r: Option<&Recorded>| r.map(|r| r.acc.length().mm());
+                        let all = b.faces().flat_map(|f| f.uses().collect::<Vec<_>>());
+                        all.map(|u| (mm(u.bound()), mm(u.edge().accuracy())))
+                            .collect()
+                    };
+                    let (had, got) = (uses(&b), uses(&m));
+                    let f = m.faces().next().unwrap();
+                    for ((u, had), got) in f.uses().zip(had).zip(got) {
+                        let (
+                            UseGeom::Pcurve { curve, interval },
+                            EdgeShape::Curve { curve: c, .. },
+                        ) = (u.geom(), u.edge().shape())
+                        else {
+                            panic!("a sheet's use without a pcurve");
+                        };
+                        let gap = use_gap(f.surface(), curve, c, interval);
+                        let (of, is) = (had.0.unwrap(), got.0.unwrap());
+                        assert!(gap <= is.max(zone), "{what}: {gap:e} for {is:e}");
+                        assert!(is >= k * of * (1.0 - 1e-15), "{what}: {is:e} of {of:e}");
+                        assert!(is <= k * of + 1e-8, "{what}: {is:e} of {of:e}");
+                        grew += usize::from(gap > k * of);
+                        match (had.1, got.1) {
+                            // no record: the resolution's image, where that is wider
+                            (None, None) => assert!(k <= 1.0 + 1e-12, "{what}"),
+                            (None, Some(is)) => {
+                                assert!((is - k * zone).abs() <= 1e-8, "{what}: {is:e}");
+                            }
+                            (Some(of), Some(is)) if on_edge == Some(1.0) => {
+                                assert!((is - k * of).abs() <= 1e-8, "{what}: {is:e} of {of:e}");
+                            }
+                            // a use's gap that is not the edge's length says nothing of the edge
+                            (Some(of), Some(is)) => {
+                                let off = (is - k * of).abs();
+                                assert!(off <= 1e-14 * k * of, "{what}: {is:e} of {of:e}");
+                            }
+                            (Some(_), None) => panic!("{what}: an edge's record dropped"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        grew > 0,
+        "no image's gap passed the record scaled: the test reaches nothing"
+    );
+}
+
+/// A record that states less than the gap is not made good by a map. Within the resolution `finish`
+/// takes the body all the same. Scaled up past it the gap is refused, whatever the edges record.
+#[test]
+fn a_record_short_of_its_gap_is_refused_where_the_map_takes_it_past_the_resolution() {
+    for on_edge in [None, Some(0.6), Some(1.0), Some(3.0)] {
+        let b = loose_sheet([1.9e-6, 0.7e-6], Some(0.6), on_edge);
+        moved(&b, &scale(2.0));
+        for k in [7.3, 25.4] {
+            let mut draft = b.edit();
+            draft.transform(&scale(k), &doc()).unwrap();
+            let e = draft.finish(&doc()).unwrap_err();
+            let cause = format!("{:?}", e.cause);
+            assert!(
+                cause.contains("PcurveOffEdge"),
+                "{on_edge:?} by {k}: {cause}"
+            );
+        }
+    }
+}
+
 /// A rigid motion can keep the pcurve intact, including its original
 /// 3-D frame. A later scale must carry both parts of that pcurve.
 #[test]
@@ -1763,4 +1888,69 @@ fn a_box_turned_and_then_stretched_keeps_its_lifts_on_its_edges() {
             }
         }
     }
+}
+
+/// #1460: a map that leans and mirrors swaps each face's sides and turns each edge's fins round at
+/// any size it can be made at, and one that only leans leaves both. The two products its
+/// determinant is the difference of are past `f64` from about 1e103 on. (Nothing with an edge can be
+/// made as small as the size at which they are 0: the edge has no direction or no radius left.)
+#[test]
+fn a_leaning_mirror_swaps_the_sides_at_any_size() {
+    let mut wrong = Vec::new();
+    for kind in [Kind::Block, Kind::Prism, Kind::Holed, Kind::Cavity] {
+        let b = body(kind, 0, 2);
+        for k in [1.0, 1e100, 1e105, 1e120, 1e145] {
+            // of determinant -3 and 3
+            for (mirror, x, y) in [
+                (true, [1.0, 2.0], [2.0, 1.0]),
+                (false, [2.0, 1.0], [1.0, 2.0]),
+            ] {
+                let [x, y] = [x, y].map(|[a, b]| Vec3::new(a, b, 0.0) * k);
+                let a = Affine::from_axes(x, y, Vec3::Z * k, Point3::ORIGIN);
+                let mut d = b.edit();
+                d.transform(&a, &doc()).unwrap();
+                let turned = |now: bool| now == mirror;
+                let faces = b.faces().filter(|f| {
+                    let [front, back] = f.record().sides;
+                    !turned(d.face(f.id()).unwrap().record().sides == [back, front])
+                });
+                let edges = b.edges().filter(|e| {
+                    let fins: Vec<_> = e.fins().rev().collect();
+                    let now: Vec<_> = d.edge(e.id()).unwrap().fins().collect();
+                    !turned(now == fins)
+                });
+                let (faces, edges) = (faces.count(), edges.count());
+                if faces + edges > 0 {
+                    let what = if mirror { "mirror" } else { "no mirror" };
+                    wrong.push(format!(
+                        "{} {what} {k:e}: {faces} faces, {edges} edges",
+                        kind.name()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// #1460: a mirror stretched so far after a turn that its determinant's products vanish is refused
+/// as singular and the draft left as it was, not taken for a map that is no mirror.
+#[test]
+fn a_mirror_stretched_too_far_after_a_turn_is_refused() {
+    let b = body(Kind::Block, 0, 2);
+    let stretch = Affine::from_axes(
+        Vec3::X * -1e150,
+        Vec3::Y * 1e-150,
+        Vec3::Z * 1e-150,
+        Point3::ORIGIN,
+    );
+    let mut d = b.edit();
+    let said = d.transform(&(stretch * rigid()), &doc());
+    assert_eq!(said, Err(TransformError::MapSingular));
+    let (same, _) = d.finish(&doc()).unwrap();
+    assert!(
+        same.faces()
+            .zip(b.faces())
+            .all(|(f, g)| f.record() == g.record())
+    );
 }

@@ -1,4 +1,4 @@
-# pin 6589c047a1de203725af9c08baec97b0453d1bdb driver 37ca0a2aaeed254e
+# pin 1cc827a82349371818ca5244607ddec9c61839ea driver 26151be107074f51
 booleans%2f1107-join-hollow-hub-with-nine-blades%2330 3f2358f75e2656bf built 0 ok 40b1f3ace94c80b4 ok 40ba9f097334f28b
 booleans%2f114-extrude-join-on-curved-body-coincident-wall%236 c69c147a2e05e077 built 0 ok 40b268639437ef05 ok 40988b2f70498700
 booleans%2f1140-hollow-lofted-tube-cut-in-half-and-joined%236 c212d1d3f5df3f1c built 0 ok 415f1e5e94d778c5 ok 41358b1f37102c11
@@ -89,6 +89,8 @@ booleans%2f3671-intersect-tool-in-top-face-beside-rib%236 36db9bf08aaddb25 built
 booleans%2f3702-board-in-cavity-of-filleted-rim-case%237 9ec469c1aa170e9e built 0 ok 40bf0683aff20092 ok 40b94c5d8c6f89e3
 booleans%2f3703-two-face-extrudes-join-keep-the-step%236 90f9fa833e971a27 built 0 ok 40dec30000000000 ok 40b8ce0000000000
 booleans%2f3729-extrude-to-point-on-step-edge%236 72396edeeb422b3b built 0 ok 40b3ceaf92dcffbf ok 40a05c7edcf7ff52
+booleans%2f38456-ball-in-a-coil-that-touches-it-shared%230 2fd4487907db83ca refused the%20result%20is%20the%20first%20body%2c%20but%20its%20vertex%20%28-0.000000000000001819335009267778%2c%200%2c%20-8.086852800916956%29%20lies%20outside%20the%20second%20body:%20an%20intersection%20was%20missed
+booleans%2f38456-ball-in-a-coil-that-touches-it-shared%231 e71f381df641ea93 refused the%20result%20is%20the%20first%20body%2c%20but%20its%20vertex%20%28-7.218306516138931%2c%207.406703785568259%2c%201%29%20lies%20outside%20the%20second%20body:%20an%20intersection%20was%20missed
 booleans%2f3850-cross-cut-touching-round-side%236 0180110fd948ef46 built 0 ok 40e01030312fe341 ok 40c988e8fad36eb2
 booleans%2f3850-hole-through-wall-after-cross-cut%236 4f3c832c3c825293 built 0 ok 40dfbd937c5ee713 ok 40c989684c8ea227
 booleans%2f3968-hole-as-wide-as-a-cones-top%236 b4b8199b1497ae61 built 0 ok 40b78562cb9d1dde ok 40a3910a6e963d11
@@ -101,7 +103,7 @@ booleans%2f41685-rings-crossing-beside-a-middle-plane-intersect%230 d71ef426d14f
 booleans%2f423-through-all-cut-must-not-reach-behind-sketch-plane%236 749df2c9dc8f0d69 built 0 ok 40c683ec083126eb ok 40b9b9919ce075f6
 booleans%2f4286-split-body-and-join-pieces-back%236 d2e15fa499c155fd built 0 ok 40e6e2a0da460081 ok 40c2f463abeccab0
 booleans%2f4294-oblique-through-all-cut-of-slotted-ring%236 667546aa98fc3f71 built 0 ok 410ae4d5389c0368 ok 40e095bdbf2f8ffb
-booleans%2f4313-join-3x3-grid-of-overlapping-rings%2327 b646198fb2ddb3eb built 0 ok 40e437e642cbcb78 ok 40d6f838dafb795a
+booleans%2f4313-join-3x3-grid-of-overlapping-rings%2327 b646198fb2ddb3eb built 0 ok 40e437e642cbcb76 ok 40d6f838dafb7959
 booleans%2f4322-join-rectangle-cornered-on-slanted-edge%236 e69052219035fcd5 built 0 ok 40b9140000000000 ok 40a42a38735b0391
 booleans%2f4347-slab-joined-under-tapered-pyramid-base%236 72817dec9b06352a built 0 ok 40ec34c0629f18d6 ok 40c65472c3c5efcb
 booleans%2f4431-tapered-text-cut-over-block-edge%236 ba3508541407aaa9 built 0 ok 40fa9c409b24f64d ok 40d0019e251987bf

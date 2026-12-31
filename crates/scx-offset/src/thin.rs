@@ -594,7 +594,14 @@ pub(crate) fn net_cover(
     face: Face<'_>,
     s: &scx_nurbs_surface::NurbsSurface<3>,
 ) -> Option<(scx_num::extent2d::Extent2d, f64)> {
-    let (uv, past) = face.net_cover_past()?;
+    net_part(s, face.net_cover_past()?)
+}
+
+/// [`net_cover`] of a face whose [`Face::net_cover_past`] is read already.
+pub(crate) fn net_part(
+    s: &scx_nurbs_surface::NurbsSurface<3>,
+    (uv, past): (scx_num::extent2d::Extent2d, f64),
+) -> Option<(scx_num::extent2d::Extent2d, f64)> {
     if past == 0.0 {
         return Some((uv, 0.0));
     }
@@ -682,7 +689,8 @@ pub(crate) fn shell_without_pins(
     pins.sort_unstable();
     pins.dedup();
     let kept = |e: OffsetError| match e {
-        OffsetError::Stopped | OffsetError::Exhausted => Err(e),
+        OffsetError::Stopped => Err(e),
+        e if e.out_of_work() => Err(OffsetError::of_spent(e.kind()).unwrap_or(e)),
         _ => Ok(None),
     };
     let base = match scx_local::delete_picks_alone(body, &pins, cx) {

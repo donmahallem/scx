@@ -45,15 +45,18 @@
 use std::collections::BTreeSet;
 
 use scx_bodyq::BodyqError;
-use scx_brep::op::{Cx, Done};
-use scx_brep::{Brep, FaceId};
-use scx_local::{Drafted, LocalDefect, LocalError};
+use scx_brep::op::{Cx, Done, WarningKind};
+use scx_brep::{Brep, Entity, FaceId};
+use scx_local::{
+    AtPlate, DraftAngle, DraftPicks, DraftRefusal, Drafted, LocalDefect, LocalError, LocalRefusal,
+    NetsRead,
+};
 use scx_num::budget::Budget;
 use scx_num::cert::Owed;
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
 use scx_num::vector3d::UnitVec3;
-use scx_surface::{Plane, Surface};
+use scx_surface::Plane;
 
 use crate::blends::turned_with_blends;
 use crate::blends::{turned_blends, turned_rounds};
@@ -62,11 +65,15 @@ use crate::passed::{CutIn, passed_features};
 use crate::pockets::{Pocket, closed_pockets, draft_without_pockets};
 use crate::standing::{over_round, reached, refused, without};
 
-/// `body` with `faces` drafted by `angle` about their trace on `neutral` so that they pull free
-/// along `pull` ([`scx_local::draft_faces`]), the blends on them following (module docs). A
+/// `body` with `faces` drafted by `angle`, measured from the pull or from where each face stands
+/// ([`DraftAngle`]), about their trace on `neutral` so that they pull free along `pull`
+/// ([`scx_local::draft_faces`]), the blends on them following (module docs). A
 /// face asked with no draft of its own is left out and named by a warning as
 /// [`scx_local::draft_faces`] names it ([`scx_local::draft_picks`], row `PF3130`), the blends
 /// following only the faces drafted.
+///
+/// A closed sheet that records the space it encloses is drafted as that space's solid, and stays a
+/// sheet ([`scx_local::with_sheet_filled`]).
 ///
 /// The work in the report is the draft's, plus the blends' removal and making again.
 ///
@@ -82,7 +89,38 @@ pub fn draft_faces(
     faces: &[FaceId],
     neutral: &Plane,
     pull: UnitVec3,
-    angle: f64,
+    angle: DraftAngle,
+    cx: &mut Cx<'_>,
+) -> Result<Done<Drafted>, OffsetError> {
+    draft_faces_with(body, faces, neutral, (pull, angle), AtPlate::Stop, cx)
+}
+
+/// [`draft_faces`] by `angle` along `pull`, the flat top of a block that is drafted below the face of
+/// the plate it stands on going on from there as `at` says ([`AtPlate`]).
+///
+/// # Errors
+///
+/// As [`draft_faces`], and [`scx_local::MoveUnsupported::StopAtPlate`] where stopping at the plate is
+/// not made.
+pub fn draft_faces_with(
+    body: &Brep,
+    faces: &[FaceId],
+    neutral: &Plane,
+    (pull, angle): (UnitVec3, DraftAngle),
+    at: AtPlate,
+    cx: &mut Cx<'_>,
+) -> Result<Done<Drafted>, OffsetError> {
+    scx_local::with_sheet_filled(body, cx, OffsetError::Local, |body, cx| {
+        settled(body, faces, neutral, (pull, angle, at), cx)
+    })
+}
+
+/// [`draft_faces_with`] of a body that says where its material is.
+fn settled(
+    body: &Brep,
+    faces: &[FaceId],
+    neutral: &Plane,
+    (pull, angle, at): (UnitVec3, DraftAngle, AtPlate),
     cx: &mut Cx<'_>,
 ) -> Result<Done<Drafted>, OffsetError> {
     let mark = cx.scratch.owed_mark();
@@ -99,7 +137,7 @@ pub fn draft_faces(
     });
     let picks = within(&budget, picks)?;
     let made = cx.metered(&mut budget, |cx| {
-        pocketed(body, &picks.kept, neutral, pull, angle, cx)
+        pocketed(body, &picks, neutral, (pull, angle, at), cx)
     });
     within(&budget, made).map(|mut done| {
         done.settle(cx.scratch, mark);
@@ -117,12 +155,12 @@ fn drafted(
     body: &Brep,
     faces: &[FaceId],
     neutral: &Plane,
-    pull: UnitVec3,
-    angle: f64,
+    (pull, angle, at): (UnitVec3, DraftAngle, AtPlate),
     cx: &mut Cx<'_>,
 ) -> Result<Done<Drafted>, OffsetError> {
     let draft = |b: &Brep, cx: &mut Cx<'_>| {
-        scx_local::draft_faces(b, faces, neutral, pull, angle, cx).map_err(OffsetError::Local)
+        scx_local::draft_faces_with(b, faces, neutral, (pull, angle), at, cx)
+            .map_err(OffsetError::Local)
     };
     // Refuse bad input before any blend comes off.
     if faces.is_empty() || faces.iter().any(|&f| body.face(f).is_none()) {
@@ -131,7 +169,7 @@ fn drafted(
     // One balance through the passed features' scans, their removal and redraft, and the
     // ordinary draft after them.
     let mut budget = cx.budget();
-    if let Some(done) = past(body, faces, neutral, pull, angle, &mut budget, cx)? {
+    if let Some(done) = past(body, faces, neutral, (pull, angle, at), &mut budget, cx)? {
         return Ok(done);
     }
     let follow = |b: &Brep, cx: &mut Cx<'_>| match turned_with_blends(b, faces, cx, draft)? {
@@ -157,31 +195,35 @@ fn drafted(
 /// a drafted face filled first and cut again after ([`crate::pockets`], the pin's #32349):
 /// drafted faces leaning in as far as or past such a pocket's walls close off the face it
 /// opens on, which the draft's replacement cannot take away. Where no such pocket opens, the
-/// draft as it always was; where that route fails too, the first refusal stands. The second
+/// draft as it always was, and one refused at a hole made again with the nets read
+/// ([`between_nets`]); where that route fails too, the first refusal stands. The second
 /// try is the pin's own retry (`move_draft_onto`), owing [`Owed::PinRetry`] on the result
 /// (RD row to be assigned, `PF4578`).
 fn pocketed(
     body: &Brep,
-    faces: &[FaceId],
+    picks: &DraftPicks,
     neutral: &Plane,
-    pull: UnitVec3,
-    angle: f64,
+    (pull, angle, at): (UnitVec3, DraftAngle, AtPlate),
     cx: &mut Cx<'_>,
 ) -> Result<Done<Drafted>, OffsetError> {
-    // A reset moves only the tilted planes among the validated picks.
-    // Leave the other supports and their blends and pockets alone.
+    // A reset moves only the picks named as straightened, and a zero from where the faces stand
+    // none. Leave the other supports and their blends and pockets alone.
+    let faces = picks.kept.as_slice();
     let tilted;
-    let faces = if angle == 0.0 {
+    let faces = if angle.radians() == 0.0 {
+        let reset: BTreeSet<Entity> = picks
+            .warnings
+            .iter()
+            .filter(|w| matches!(w.kind, WarningKind::DraftStraightened { .. }))
+            .map(|w| w.entity)
+            .collect();
         tilted = faces
             .iter()
             .copied()
-            .filter(|&id| {
-                matches!(body.face(id).map(scx_brep::Face::surface), Some(Surface::Plane(p))
-                    if p.frame().z().as_vec().dot(pull.as_vec()).abs() > scx_local::PLANE_ACROSS_PULL)
-            })
+            .filter(|&id| reset.contains(&Entity::Face(id)))
             .collect::<Vec<_>>();
         if tilted.is_empty() {
-            return scx_local::draft_faces(body, faces, neutral, pull, angle, cx)
+            return scx_local::draft_faces_with(body, faces, neutral, (pull, angle), at, cx)
                 .map_err(OffsetError::Local);
         }
         tilted.as_slice()
@@ -202,17 +244,21 @@ fn pocketed(
     // spend.
     let mut budget = cx.budget();
     let made = cx.metered(&mut budget, |cx| {
-        drafted(body, faces, neutral, pull, angle, cx)
+        drafted(body, faces, neutral, (pull, angle, at), cx)
     });
     let first = match within(&budget, made) {
-        Err(e) if !pockets.is_empty() && !ends(&e) => e,
+        Err(e) if !ends(&e) && (!pockets.is_empty() || through(&e)) => e,
         made => return made,
     };
     // The first try's notes go with it.
     drop(cx.scratch.take_owed(mark));
-    let draft = |b: &Brep, cx: &mut Cx<'_>| drafted(b, faces, neutral, pull, angle, cx);
+    let draft = |b: &Brep, cx: &mut Cx<'_>| drafted(b, faces, neutral, (pull, angle, at), cx);
     let again = cx.metered(&mut budget, |cx| {
-        draft_without_pockets(body, faces, &pockets, cx, draft)
+        if pockets.is_empty() {
+            between_nets(body, picks, neutral, (pull, angle, at), cx)
+        } else {
+            draft_without_pockets(body, faces, &pockets, cx, draft)
+        }
     });
     match within(&budget, again) {
         Ok(Some(done)) => {
@@ -226,6 +272,45 @@ fn pocketed(
             Err(first)
         }
     }
+}
+
+/// Whether `e` names a hole that a drafted face breaks through.
+const fn through(e: &OffsetError) -> bool {
+    matches!(
+        e,
+        OffsetError::Local(LocalError::Refused(LocalRefusal::Draft(
+            DraftRefusal::BreaksThrough { .. }
+        )))
+    )
+}
+
+/// [`pocketed`] of `body` with its nets read as the surfaces they are, where the draft of the nets breaks
+/// through a hole in the face beside it: a pocket's walls are known only as planes and cylinders
+/// ([`crate::pockets`]). The nets that are to stay nets go back on the body made ([`NetsRead`]). `None` where no
+/// net is read, and where one does not go back.
+///
+/// # Errors
+///
+/// Those of the reading and of the draft.
+// perf: the reading of every net of the body and a second draft, only for a draft that is refused at a hole.
+fn between_nets(
+    body: &Brep,
+    picks: &DraftPicks,
+    neutral: &Plane,
+    by: (UnitVec3, DraftAngle, AtPlate),
+    cx: &mut Cx<'_>,
+) -> Result<Option<Done<Drafted>>, OffsetError> {
+    let mut budget = cx.budget();
+    let nets = NetsRead::of(body, &mut budget, cx);
+    let read = budget.used();
+    cx.scratch.note_charged(read);
+    let Some(nets) = nets.map_err(OffsetError::Local)? else {
+        return Ok(None);
+    };
+    let made = cx.metered(&mut budget, |cx| {
+        pocketed(&nets.body, picks, neutral, by, cx)
+    })?;
+    crate::direct::pull::put_back(&nets, made, (&mut budget, read), cx).map_err(OffsetError::Local)
 }
 
 /// Whether `e` ends the draft whatever route is tried next: a stop or a spent budget at any
@@ -317,7 +402,7 @@ fn scan_error(e: BodyqError) -> OffsetError {
 fn reached_off(
     body: &Brep,
     faces: &[FaceId],
-    (neutral, pull, angle): (&Plane, UnitVec3, f64),
+    (neutral, pull, angle): (&Plane, UnitVec3, DraftAngle),
     cx: &mut Cx<'_>,
     follow: &impl Fn(&Brep, &mut Cx<'_>) -> Result<Done<Drafted>, OffsetError>,
 ) -> Result<Option<Done<Drafted>>, OffsetError> {
@@ -336,7 +421,8 @@ fn reached_off(
     let Some(on) = reached(body, &asked, &blends, &onto) else {
         return Ok(None);
     };
-    if on.closed_below(body, &asked, (neutral, pull.as_vec(), angle)) {
+    // Read of cylinders alone, which hold the pull: the angle is their lean either way.
+    if on.closed_below(body, &asked, (neutral, pull.as_vec(), angle.radians())) {
         return Ok(None);
     }
     let mark = cx.scratch.owed_mark();
@@ -367,8 +453,7 @@ fn past(
     body: &Brep,
     faces: &[FaceId],
     neutral: &Plane,
-    pull: UnitVec3,
-    angle: f64,
+    (pull, angle, at): (UnitVec3, DraftAngle, AtPlate),
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<Option<Done<Drafted>>, OffsetError> {
@@ -418,7 +503,7 @@ fn past(
                 && faces.iter().all(|&f| removed.body.face(f).is_some()) =>
         {
             let made = cx.metered(budget, |cx| {
-                drafted(&removed.body, faces, neutral, pull, angle, cx)
+                drafted(&removed.body, faces, neutral, (pull, angle, at), cx)
             });
             within(budget, made).map(|made| Some(removed.kind().then(made)))
         }
@@ -464,7 +549,10 @@ fn past(
 mod tests {
     use super::*;
     use scx_bodyq::BodyqDefect;
+    use scx_brep::Face;
     use scx_num::budget::Exhausted;
+    use scx_num::frame::Frame;
+    use scx_num::vector3d::{Point3, Vec3};
     use scx_surface::SurfaceError;
 
     /// t2 1221zzOK: a spent budget wrapped in a local defect is the draft's
@@ -511,5 +599,54 @@ mod tests {
             within(&budget, Err::<(), _>(OffsetError::Stopped)),
             Err(OffsetError::Stopped)
         ));
+    }
+
+    /// The side of a block of nets, drafted past a pocket: the report says the work of the draft, of
+    /// reading the nets before it and of putting them back after it.
+    #[test]
+    fn a_draft_between_nets_tells_the_work_of_the_nets() {
+        let doc = scx_brep::Document::default();
+        let mut own = scx_brep::op::PlainCx::new();
+        let mut block = |at: Point3, size: [f64; 3]| {
+            let at = Frame::new(at, Vec3::Z, Vec3::X).unwrap();
+            let made = scx_make::block(&at, size.map(Length::from_mm), &mut own.cx(&doc));
+            made.unwrap().body
+        };
+        let whole = block(Point3::new(-10., -10., 0.), [20.; 3]);
+        let pocket = block(Point3::new(-8., -8., 8.), [16., 16., 20.]);
+        let cut = scx_boolean::BooleanOp::Subtract;
+        let made = scx_boolean::boolean(&whole, &pocket, cut, &mut own.cx(&doc));
+        let nets = scx_bodyq::nurbs_twin(&made.unwrap().body, &[])
+            .unwrap()
+            .body;
+        let side = |f: &Face<'_>| f.uses().all(|u| (u.start().point().x - 10.).abs() < 1e-9);
+        let side = [nets.faces().find(side).unwrap().id()];
+        let foot = Plane::new(Frame::new(Point3::ORIGIN, Vec3::Z, Vec3::X).unwrap());
+        let (up, lean) = (UnitVec3::Z, DraftAngle::FromPull(0.15));
+        let picks = scx_local::draft_picks(&nets, &side, &foot, up, lean, &mut own.cx(&doc));
+        let picks = picks.unwrap();
+        let by = (up, lean, AtPlate::Stop);
+        let cx = &mut own.cx(&doc);
+        let mut spent = Budget::unlimited();
+        let read = NetsRead::of(&nets, &mut spent, cx).unwrap().unwrap();
+        let alone = pocketed(&read.body, &picks, &foot, by, cx).unwrap();
+        let drafted = &alone.report;
+        let work = drafted.work;
+        assert!(spent.used() > 0 && work > 0);
+        read.back(alone, &mut spent, cx).unwrap().unwrap();
+        let made = between_nets(&nets, &picks, &foot, by, cx);
+        let said = made.unwrap().unwrap().report;
+        assert_eq!(said.work, work + spent.used());
+        // The work told is grant enough, and one that runs out is exhausted as such.
+        let on = |grant: u64| {
+            let mut own = scx_brep::op::PlainCx::with_budget(grant);
+            between_nets(&nets, &picks, &foot, by, &mut own.cx(&doc))
+        };
+        let enough = on(said.work).unwrap().unwrap().report;
+        assert_eq!(enough.work, said.work);
+        for grant in [1, spent.used() / 2, work] {
+            let short = on(grant).unwrap_err();
+            assert_eq!(short.kind(), ErrorKind::Exhausted, "{grant}: {short:?}");
+        }
     }
 }

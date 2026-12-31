@@ -742,7 +742,7 @@ fn two_vertices_at_one_point_are_not_joined() {
         // The loops do not join and the records do not finish, as the pin refuses a loop
         // that is not connected. A vertex 1 mm off also leaves its line 1 mm off a face,
         // past the largest tolerance a record takes, but the pin reads the loop first.
-        assert!(matches!(e, BuildError::Unfinished(_)), "{off}: {e:?}");
+        assert!(matches!(e, BuildError::Unfinished { .. }), "{off}: {e:?}");
     }
 }
 
@@ -1070,6 +1070,367 @@ fn a_cone_reaching_its_apex_through_a_vertex_loop_is_a_third_of_its_cylinder() {
     assert_eq!(s.edges.len(), 1);
     assert_eq!(s.vertices.len(), 2);
     near(vol(&s), PI * 25.0 * 10.0 / 3.0);
+}
+
+/// The solid inside the cone of apex (0, 0, -2) opening up z at 45 degrees, up to its lid of
+/// radius 5 at z = 3: from a floor of radius 2 at z = 0, or, with `tip`, from the apex. Its side
+/// is on a cone written by `(origin z, axis z, radius, semi-angle)`, or, with `moved`, on a
+/// `SURFACE_REPLICA` of that cone 7 mm lower, moved up.
+fn cone_stated(tip: bool, moved: bool, stated: (f64, f64, f64, f64)) -> Exchange {
+    let replicas: &[(f64, bool)] = if moved { &[(1.0, false)] } else { &[] };
+    cone_replicated(tip, replicas, stated, 1e-7)
+}
+
+/// [`cone_stated`] with its side on `SURFACE_REPLICA`s in one another, the outermost first:
+/// each `scale` times as large as its parent, mirrored in x with `mirror`, and moved up by 7.
+/// The cone is written where they take it to the side's. The file states `accuracy`.
+fn cone_replicated(
+    tip: bool,
+    replicas: &[(f64, bool)],
+    (z, up, radius, angle): (f64, f64, f64, f64),
+    accuracy: f64,
+) -> Exchange {
+    let mut w = W::default();
+    let (x, k) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let low = if tip {
+        [0.0, 0.0, -2.0]
+    } else {
+        [2.0, 0.0, 0.0]
+    };
+    let high = [5.0, 0.0, 3.0];
+    let (vl, vh) = (w.vertex(low), w.vertex(high));
+    let c = w.circle([0.0, 0.0, 3.0], k, x, 5.0);
+    let rim = w.add(format!("EDGE_CURVE('',#{vh},#{vh},#{c},.T.)"));
+    let seam = w.line_edge((vl, low), (vh, high), true);
+    let (mut faces, mut around) = (Vec::new(), Vec::new());
+    if !tip {
+        let c = w.circle([0.0; 3], k, x, 2.0);
+        let foot = w.add(format!("EDGE_CURVE('',#{vl},#{vl},#{c},.T.)"));
+        around.push(w.oe(foot, true));
+        let o = w.oe(foot, false);
+        let bound = w.bound(&[o], true, true);
+        let floor = w.plane([0.0; 3], [0.0, 0.0, -1.0], x);
+        faces.push(w.face(&[bound], floor, true));
+    }
+    around.extend([w.oe(seam, true), w.oe(rim, false), w.oe(seam, false)]);
+    let bound = w.bound(&around, true, true);
+    let (z, radius) = replicas.iter().fold((z, radius), |(z, r), (scale, _)| {
+        ((z - 7.0) / scale, r / scale)
+    });
+    let a = w.axis([0.0, 0.0, z], [0.0, 0.0, up], x);
+    let mut cone = w.add(format!(
+        "CONICAL_SURFACE('',#{a},{},{})",
+        real(radius),
+        real(angle)
+    ));
+    let mut outward = true;
+    for &(scale, mirror) in replicas.iter().rev() {
+        let axes = [Some([-1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), Some(k)];
+        let axes = if mirror { axes } else { [None; 3] };
+        let op = operator(&mut w, axes, [0.0, 0.0, 7.0], Some(scale));
+        cone = w.add(format!("SURFACE_REPLICA('',#{cone},#{op})"));
+        // A mirrored cone's own normal points into it.
+        outward ^= mirror;
+    }
+    faces.push(w.face(&[bound], cone, outward));
+    let o = w.oe(rim, true);
+    let bound = w.bound(&[o], true, true);
+    let lid = w.plane([0.0, 0.0, 3.0], k, x);
+    faces.push(w.face(&[bound], lid, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cone',#{shell})"));
+    w.file_in(&[solid], accuracy, false)
+}
+
+/// A `CONICAL_SURFACE` is both nappes, and a file may place it so that the face is on the one
+/// past its apex, where the written radius is negative (#2692). Each way to write the one cone,
+/// also as a replica, reads as the same solid: from the floor
+/// `pi h (R^2 + R r + r^2) / 3 = 39 pi`, from the apex `pi R^2 5 / 3 = 125 pi / 3`.
+#[test]
+fn a_cone_written_from_past_its_apex_reads_as_the_same_solid() {
+    let a = PI / 4.0;
+    for (tip, moved) in [(false, false), (true, false), (false, true), (true, true)] {
+        let want = if tip { 125.0 * PI / 3.0 } else { 39.0 * PI };
+        for stated in [
+            // From the face's side.
+            (0.0, 1.0, 2.0, a),
+            (0.0, -1.0, 2.0, -a),
+            // From past the apex.
+            (-6.0, -1.0, 4.0, a),
+            (-6.0, 1.0, 4.0, -a),
+            // From the apex itself, its axis into the face and away from it.
+            (-2.0, 1.0, 0.0, a),
+            (-2.0, -1.0, 0.0, a),
+        ] {
+            let s = built(&cone_stated(tip, moved, stated));
+            assert_eq!(s.findings.class, Class::Solid, "{tip} {moved} {stated:?}");
+            assert_eq!(
+                counts(&s)[2],
+                if tip { 2 } else { 3 },
+                "{tip} {moved} {stated:?}"
+            );
+            assert_eq!(cones_and_cylinders(&s), [1, 0], "{tip} {moved} {stated:?}");
+            assert!(
+                s.notes.is_empty(),
+                "{tip} {moved} {stated:?}: {:?}",
+                s.notes
+            );
+            near(vol(&s), want);
+        }
+    }
+}
+
+/// The cones of [`a_cone_written_from_past_its_apex_reads_as_the_same_solid`] on replicas that
+/// scale, in a file accurate to 0.001: what is past the apex is told in the file's units. In
+/// the parent's, on a replica 4096 times as large, the widest corner is only 0.00086 past it,
+/// and 3.5 in the file. Small and large, mirrored, nested, and nested with scales that cancel.
+#[test]
+fn a_cone_written_from_past_its_apex_reads_the_same_on_a_replica_of_any_scale() {
+    let a = PI / 4.0;
+    let mut nests: Vec<Vec<(f64, bool)>> = Vec::new();
+    for scale in [1.0 / 4096.0, 0.125, 1.0, 2.0, 1024.0, 4096.0, 65536.0] {
+        nests.extend([vec![(scale, false)], vec![(scale, true)]]);
+    }
+    for (outer, inner) in [
+        (64.0, 64.0),
+        (1024.0, 64.0),
+        (4096.0, 1.0 / 4096.0),
+        (1.0 / 4096.0, 4096.0),
+    ] {
+        nests.extend([
+            vec![(outer, false), (inner, false)],
+            vec![(outer, true), (inner, false)],
+            vec![(outer, true), (inner, true)],
+        ]);
+    }
+    let mut wrong = Vec::new();
+    for replicas in &nests {
+        for tip in [false, true] {
+            let (want, sides) = if tip {
+                (125.0 * PI / 3.0, 2)
+            } else {
+                (39.0 * PI, 3)
+            };
+            for stated in [
+                // From the face's side.
+                (0.0, 1.0, 2.0, a),
+                (0.0, -1.0, 2.0, -a),
+                // From past the apex.
+                (-6.0, -1.0, 4.0, a),
+                (-6.0, 1.0, 4.0, -a),
+            ] {
+                let right =
+                    try_built(&cone_replicated(tip, replicas, stated, 1e-3)).is_ok_and(|s| {
+                        s.findings.class == Class::Solid
+                            && s.findings.list.is_empty()
+                            && s.findings.undecided.is_empty()
+                            && s.notes.is_empty()
+                            && counts(&s)[2] == sides
+                            && cones_and_cylinders(&s) == [1, 0]
+                            && (vol(&s) - want).abs() < 1e-7 * want
+                    });
+                if !right {
+                    wrong.push((replicas, tip, stated));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:?}", wrong.len());
+}
+
+/// A shape of [`coned`] on the cone of apex (0, 0, -2) opening up z at 45 degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Coned {
+    /// The solid in the cone from z = 0 to 3.
+    Plug,
+    /// What that plug leaves of the cylinder of radius 6: the cone is a hole's wall.
+    Hole,
+    /// The solid in the cone from the apex to z = 3, and its image through the apex, both on the
+    /// one `CONICAL_SURFACE`.
+    Pair,
+}
+
+/// The solids of `shape`, tilted and off the origin, in inches with `inch`; the cone is written by
+/// `(origin z, axis z, radius)` at 45 degrees.
+fn coned(shape: Coned, inch: bool, (from, up, written): (f64, f64, f64)) -> Exchange {
+    // An orthonormal frame with no axis along the file's.
+    let axes = [
+        [2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0],
+        [2.0 / 3.0, 2.0 / 3.0, -1.0 / 3.0],
+        [-1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0],
+    ];
+    let turn = |p: V| [0, 1, 2].map(|k| (0..3).map(|i| p[i] * axes[i][k]).sum::<f64>());
+    let put = |p: V| {
+        let q = turn(p);
+        [q[0] + 11.0, q[1] - 7.0, q[2] + 5.0]
+    };
+    let (x, k) = (turn([1.0, 0.0, 0.0]), turn([0.0, 0.0, 1.0]));
+    let mut w = W::default();
+    let a = w.axis(put([0.0, 0.0, from]), turn([0.0, 0.0, up]), x);
+    let cone = w.add(format!(
+        "CONICAL_SURFACE('',#{a},{},{})",
+        real(written),
+        real(PI / 4.0)
+    ));
+    // The circle of radius `r` at `z`: its vertex, that one's place, and its edge.
+    let ring = |w: &mut W, r: f64, z: f64| {
+        let p = put([r, 0.0, z]);
+        let v = w.vertex(p);
+        let towards = if r < 0.0 { neg(x) } else { x };
+        let c = w.circle(put([0.0, 0.0, z]), k, towards, r.abs());
+        (v, p, w.add(format!("EDGE_CURVE('',#{v},#{v},#{c},.T.)")))
+    };
+    let solid = |w: &mut W, faces: &[u64]| {
+        let shell = closed_shell(w, faces);
+        w.add(format!("MANIFOLD_SOLID_BREP('cone',#{shell})"))
+    };
+    if shape == Coned::Pair {
+        let p = put([0.0, 0.0, -2.0]);
+        let mut solids = Vec::new();
+        for (r, z) in [(5.0, 3.0), (-5.0, -7.0)] {
+            let tip = w.vertex(p);
+            let (v, at, rim) = ring(&mut w, r, z);
+            let seam = w.line_edge((tip, p), (v, at), true);
+            let above = z > 0.0;
+            let around = [w.oe(seam, true), w.oe(rim, !above), w.oe(seam, false)];
+            let bound = w.bound(&around, true, true);
+            // The written normal is out of the cone on the side of the positive radius and, by its
+            // formula, out of it on the other too.
+            let side = w.face(&[bound], cone, true);
+            let o = w.oe(rim, above);
+            let bound = w.bound(&[o], true, true);
+            let out = if above { k } else { neg(k) };
+            let lid = w.plane(put([0.0, 0.0, z]), out, x);
+            let lid = w.face(&[bound], lid, true);
+            solids.push(solid(&mut w, &[side, lid]));
+        }
+        return w.file_in(&solids, 1e-7, inch);
+    }
+    let hole = shape == Coned::Hole;
+    let (low, high) = (ring(&mut w, 2.0, 0.0), ring(&mut w, 5.0, 3.0));
+    // The wall between two rings, facing away from the axis or towards it.
+    let wall = |w: &mut W, low: (u64, V, u64), high: (u64, V, u64), surface: u64, out: bool| {
+        let seam = w.line_edge((low.0, low.1), (high.0, high.1), true);
+        let around = if out {
+            [(low.2, true), (seam, true), (high.2, false), (seam, false)]
+        } else {
+            [(seam, true), (high.2, true), (seam, false), (low.2, false)]
+        };
+        let around = around.map(|(e, forward)| w.oe(e, forward));
+        let bound = w.bound(&around, true, true);
+        w.face(&[bound], surface, out)
+    };
+    let mut faces = vec![wall(&mut w, low, high, cone, !hole)];
+    let mut ends = [(0.0, vec![(low.2, hole)]), (3.0, vec![(high.2, !hole)])];
+    if hole {
+        let (under, over) = (ring(&mut w, 6.0, 0.0), ring(&mut w, 6.0, 3.0));
+        let a = w.axis(put([0.0; 3]), k, x);
+        let around = w.add(format!("CYLINDRICAL_SURFACE('',#{a},6.)"));
+        faces.push(wall(&mut w, under, over, around, true));
+        ends[0].1.insert(0, (under.2, false));
+        ends[1].1.insert(0, (over.2, true));
+    }
+    for (z, rims) in ends {
+        let out = if z > 0.0 { k } else { neg(k) };
+        let mut bounds = Vec::new();
+        for (n, (rim, forward)) in rims.into_iter().enumerate() {
+            let o = w.oe(rim, forward);
+            bounds.push(w.bound(&[o], n == 0, true));
+        }
+        let end = w.plane(put([0.0, 0.0, z]), out, x);
+        faces.push(w.face(&bounds, end, true));
+    }
+    let solid = solid(&mut w, &faces);
+    w.file_in(&[solid], 1e-7, inch)
+}
+
+/// [`a_cone_written_from_past_its_apex_reads_as_the_same_solid`] tilted, in mm and in inches, for
+/// the wall of a plug, for that of a hole, whose face is against the surface's normal, and for two
+/// solids on the two sides of one written cone. Volumes by hand: `39 pi`, `(108 - 39) pi`, and
+/// `125 pi / 3` each.
+#[test]
+fn a_cone_written_from_past_its_apex_bounds_plugs_holes_and_both_its_sides() {
+    let near_or_far = [
+        (0.0, 1.0, 2.0),
+        (-4.0, -1.0, 2.0),
+        (-6.0, -1.0, 4.0),
+        (3.0, 1.0, 5.0),
+    ];
+    for shape in [Coned::Plug, Coned::Hole, Coned::Pair] {
+        for inch in [false, true] {
+            for stated in near_or_far {
+                let ex = coned(shape, inch, stated);
+                let mm3 = if inch { 25.4 * 25.4 * 25.4 } else { 1.0 };
+                let (want, faces, bodies) = match shape {
+                    Coned::Plug => (39.0 * PI, 3, 1),
+                    Coned::Hole => (69.0 * PI, 4, 1),
+                    Coned::Pair => (125.0 * PI / 3.0, 2, 2),
+                };
+                let doc = Document::default();
+                let (settings, stop) = (Settings::new(), Stop::new());
+                let mut scratch = Scratch::default();
+                let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+                let r = read(&ex, &ReadOptions::default()).unwrap();
+                assert_eq!(r.bodies.len(), bodies);
+                for body in &r.bodies {
+                    let what = format!("{shape:?} {inch} {stated:?}");
+                    let s = build(&ex, body, &mut cx).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let found = &s.findings;
+                    assert_eq!(found.class, Class::Solid, "{what}");
+                    assert!(
+                        found.list.is_empty() && found.undecided.is_empty(),
+                        "{what}"
+                    );
+                    assert!(s.notes.is_empty(), "{what}: {:?}", s.notes);
+                    assert_eq!(counts(&s)[2], faces, "{what}");
+                    near(vol(&s) / mm3, want);
+                }
+            }
+        }
+    }
+}
+
+/// One face between a circle on each side of the apex is no face of a cone, which is two there:
+/// it is refused whichever side the cone is written from, and never built as one of the two.
+#[test]
+fn a_face_across_the_apex_of_a_cone_is_refused() {
+    for (z, up, radius) in [(0.0, 1.0, 2.0), (-6.0, -1.0, 4.0)] {
+        let mut w = W::default();
+        let (x, k) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let ends = [[-3.0, 0.0, -5.0], [5.0, 0.0, 3.0]];
+        let v = ends.map(|p| w.vertex(p));
+        let rims = [0, 1].map(|n: usize| {
+            let [r, _, z] = ends[n];
+            let c = w.circle([0.0, 0.0, z], k, [r.signum(), 0.0, 0.0], r.abs());
+            w.add(format!("EDGE_CURVE('',#{0},#{0},#{c},.T.)", v[n]))
+        });
+        let seam = w.line_edge((v[0], ends[0]), (v[1], ends[1]), true);
+        let around = [
+            (rims[0], true),
+            (seam, true),
+            (rims[1], false),
+            (seam, false),
+        ];
+        let around = around.map(|(e, forward)| w.oe(e, forward));
+        let bound = w.bound(&around, true, true);
+        let a = w.axis([0.0, 0.0, z], [0.0, 0.0, up], x);
+        let cone = w.add(format!(
+            "CONICAL_SURFACE('',#{a},{},{})",
+            real(radius),
+            real(PI / 4.0)
+        ));
+        let mut faces = vec![w.face(&[bound], cone, true)];
+        for (n, out) in [(0, neg(k)), (1, k)] {
+            let o = w.oe(rims[n], n == 1);
+            let bound = w.bound(&[o], true, true);
+            let end = w.plane([0.0, 0.0, ends[n][2]], out, x);
+            faces.push(w.face(&[bound], end, true));
+        }
+        let shell = closed_shell(&mut w, &faces);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('both',#{shell})"));
+        let made = try_built(&w.file(&[solid]));
+        assert!(made.is_err(), "{z} {up} {radius}");
+    }
 }
 
 /// A `VERTEX_LOOP` at a point of the cone that is not its apex takes nothing from the cone (row
@@ -3131,7 +3492,7 @@ fn a_solid_with_small_edge_gaps_is_closed_by_close_gaps() {
     let off = imported(&ex, &ReadOptions::default());
     assert!(off.built.is_empty());
     assert!(
-        matches!(off.unbuilt[0].why, BuildError::Unfinished(_)),
+        matches!(off.unbuilt[0].why, BuildError::Unfinished { .. }),
         "{:?}",
         off.unbuilt
     );
@@ -3203,7 +3564,7 @@ fn a_gap_past_the_allowance_is_refused_with_a_typed_error() {
     assert_eq!(why.kind(), scx_num::error::ErrorKind::Refused);
     assert_eq!(why.name(), "not_solid");
     let off = imported(&ex, &ReadOptions::default());
-    assert!(matches!(off.unbuilt[0].why, BuildError::Unfinished(_)));
+    assert!(matches!(off.unbuilt[0].why, BuildError::Unfinished { .. }));
 }
 
 /// A solid that closes as written is built exactly as without the option: no stitch runs.
@@ -4090,6 +4451,274 @@ fn a_cut_spline_ellipsoid_with_its_seam_as_a_bound_of_its_own_is_the_large_side(
     }
 }
 
+/// The volume of [`bored_egg`], worked out without a kernel (30 digits, two ways): `800 pi` less the
+/// hole, over the hole's disc `10 sqrt(1 - y^2 / 100 - z^2 / 36) - 5`.
+const BORED_EGG: f64 = 2_452.850_302_994_322;
+
+/// An egg of half axes 10, 10 and 6 on one closed spline, its poles on z and its seam `turn` degrees
+/// round from x; with `other`, a slit along another of its meridians ([`egg_slit`]) as one more
+/// bound of its face.
+fn egg(turn: f64, round_v: bool, other: Option<(f64, [f64; 2])>) -> Exchange {
+    let (s, c) = fmath::sin_cos(turn.to_radians());
+    let f = Frame::new(Point3::ORIGIN, Vec3::Z, Vec3::new(c, s, 0.0)).unwrap();
+    let ball = Surface::Sphere(Sphere::new(f, Length::from_mm(10.0), Sense::Forward).unwrap());
+    let n = ball
+        .to_nurbs(&Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap())
+        .unwrap();
+    let n = if round_v { n.swapped() } else { n };
+    let mut w = W::default();
+    let surface = moved_rational(&mut w, &n, |_, _, [x, y, z]| [x, y, 0.6 * z]);
+    let poles = [-90.0, 90.0].map(|t| egg_corner(&mut w, turn, t));
+    let mut bounds = vec![egg_slit(&mut w, turn, poles, true)];
+    if let Some((at, ends)) = other {
+        let ends = ends.map(|t| egg_corner(&mut w, at, t));
+        bounds.push(egg_slit(&mut w, at, ends, false));
+    }
+    // The exchanged net's normal is turned.
+    let face = w.face(&bounds, surface, !round_v);
+    let shell = closed_shell(&mut w, &[face]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    w.file(&[solid])
+}
+
+/// A vertex on [`egg`]'s meridian `at` degrees round from x, `up` degrees up from the equator; a
+/// pole is at 90 or -90.
+fn egg_corner(w: &mut W, at: f64, up: f64) -> u64 {
+    let (s, c) = fmath::sin_cos(at.to_radians());
+    let (z, r) = fmath::sin_cos(up.to_radians());
+    w.vertex([10.0 * r * c, 10.0 * r * s, 6.0 * z])
+}
+
+/// A bound out along [`egg`]'s meridian `at` degrees round from x and back, from its corner `a` up
+/// to its corner `b`.
+fn egg_slit(w: &mut W, at: f64, [a, b]: [u64; 2], outer: bool) -> u64 {
+    let (s, c) = fmath::sin_cos(at.to_radians());
+    let ax = w.axis([0.0; 3], [s, -c, 0.0], [c, s, 0.0]);
+    let k = w.add(format!("ELLIPSE('',#{ax},10.,6.)"));
+    let e = w.add(format!("EDGE_CURVE('',#{a},#{b},#{k},.T.)"));
+    let (out, back) = (w.oe(e, true), w.oe(e, false));
+    w.bound(&[out, back], outer, true)
+}
+
+/// [`egg`] with a blind hole of radius 2 along x, 5 deep, as this crate writes it. The hole's rim
+/// lies in no plane and goes round no pole.
+fn bored_egg(turn: f64, round_v: bool) -> String {
+    let egg = built(&egg(turn, round_v, None));
+    let doc = Document::default();
+    let (settings, stop) = (Settings::new(), Stop::new());
+    let mut scratch = Scratch::default();
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    let at = Frame::new(Point3::new(5.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+    let [r, h] = [2.0, 10.0].map(Length::from_mm);
+    let bore = scx_make::cylinder(&at, r, h, &mut cx).unwrap().body;
+    let cut = scx_boolean::boolean(&egg.body, &bore, scx_boolean::BooleanOp::Subtract, &mut cx);
+    let body = &cut.unwrap().body;
+    let file = scx_step::write::write_bodies(
+        "part",
+        &[scx_step::write::Body::new("egg", body)],
+        &scx_step::write::WriteOptions::default(),
+        &mut cx,
+    );
+    file.unwrap().into_parts().0.text
+}
+
+/// `text` ([`bored_egg`]'s) with the egg's rim marked as the face's outer bound and its seam not,
+/// and with more slits, up a meridian so many degrees round from x and with a vertex at each of
+/// some heights, in degrees up from the equator: a bound from each to the next. They are beside the
+/// seam, or in its place.
+fn rim_marked_outer(text: &str, more: Option<(f64, &[f64], bool)>) -> Exchange {
+    let Some((at, heights, beside)) = more else {
+        return rim_marked_outer_beside(text, None);
+    };
+    let bounds = |w: &mut W| {
+        let corners: Vec<u64> = heights.iter().map(|&t| egg_corner(w, at, t)).collect();
+        let ends = corners.windows(2);
+        ends.map(|ends| egg_slit(w, at, [ends[0], ends[1]], false))
+            .collect()
+    };
+    rim_marked_outer_beside(text, Some((&bounds, beside)))
+}
+
+/// The bounds a test adds to a file.
+type Bounds<'a> = &'a dyn Fn(&mut W) -> Vec<u64>;
+
+/// [`rim_marked_outer`] with the bounds the first of `more` writes, beside the seam or in its place.
+fn rim_marked_outer_beside(text: &str, more: Option<(Bounds<'_>, bool)>) -> Exchange {
+    let record = |id: &str| -> &str {
+        let from = text.find(&format!("\n{id}=")).unwrap() + 1;
+        text[from..].split_once(';').unwrap().0
+    };
+    let ids = |s: &str| -> Vec<String> {
+        s.split('#')
+            .skip(1)
+            .map(|r| {
+                format!(
+                    "#{}",
+                    r.split(|c: char| !c.is_ascii_digit()).next().unwrap()
+                )
+            })
+            .collect()
+    };
+    // The one bound no face has as its outer one is the rim on the egg.
+    let marked: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("=FACE_BOUND("))
+        .collect();
+    let [rim] = marked[..] else {
+        panic!("{marked:?}");
+    };
+    let rim = rim.split_once('=').unwrap().0;
+    let is_egg = |l: &&str| l.contains("=ADVANCED_FACE(") && ids(l).contains(&rim.to_string());
+    let face = text.lines().find(is_egg).unwrap();
+    let seam = ids(face)
+        .into_iter()
+        .find(|b| record(b).contains("=FACE_OUTER_BOUND("))
+        .unwrap();
+    let mut data = text.to_string();
+    for (id, from, to) in [
+        (rim, "=FACE_BOUND(", "=FACE_OUTER_BOUND("),
+        (&seam, "=FACE_OUTER_BOUND(", "=FACE_BOUND("),
+    ] {
+        let was = record(id);
+        data = data.replace(was, &was.replace(from, to));
+    }
+    if let Some((more, beside)) = more {
+        let mut w = W {
+            n: 900_000,
+            ..W::default()
+        };
+        let mut bounds = String::new();
+        for bound in more(&mut w) {
+            let _ = write!(bounds, "#{bound},");
+        }
+        if beside {
+            let _ = write!(bounds, "{seam},");
+        }
+        data = data.replace(face, &face.replace(&format!("{seam},"), &bounds));
+        let end = data.rfind("ENDSEC;").unwrap();
+        data.insert_str(end, &w.s);
+    }
+    parse(&data).unwrap().exchange
+}
+
+/// The one body of `ex` is [`bored_egg`]'s: the egg, the hole's wall and its floor, clean under the
+/// full check, its volume [`BORED_EGG`]. Returns the slits left out, by their number of edges.
+#[track_caller]
+fn is_the_bored_egg(what: &str, ex: &Exchange) -> Vec<usize> {
+    let s = try_built(ex).unwrap_or_else(|e| panic!("{what}: {e} ({})", e.name()));
+    assert!(s.findings.list.is_empty(), "{what}: {:?}", s.findings.list);
+    let doc = Document::default();
+    let (settings, stop) = (Settings::new(), Stop::new());
+    let mut scratch = Scratch::default();
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    let full = scx_check::check(&s.body, &mut cx, scx_check::Scope::Full).unwrap();
+    assert!(full.is_clean(), "{what}: {full:?}");
+    assert_eq!(s.body.faces().len(), 3, "{what}");
+    let v = vol(&s);
+    assert!((v - BORED_EGG).abs() <= 1e-6 * BORED_EGG, "{what}: {v}");
+    let left_out = |n: &Note| match n {
+        Note::SlitDropped { edges, .. } => Some(*edges),
+        _ => None,
+    };
+    s.notes.iter().filter_map(left_out).collect()
+}
+
+/// An egg's hole is a hole in it where the file marks the hole's rim as the outer bound and the
+/// egg's own seam as another: near the seam, a quarter turn from it and opposite, and whichever
+/// parameter goes round.
+#[test]
+fn a_hole_in_a_closed_spline_marked_as_its_outer_bound_is_a_hole() {
+    for (turn, round_v) in [(30.0, false), (90.0, true), (180.0, false), (180.0, true)] {
+        let what = format!("seam at {turn}, round v {round_v}");
+        let ex = rim_marked_outer(&bored_egg(turn, round_v), None);
+        assert!(is_the_bored_egg(&what, &ex).is_empty(), "{what}");
+    }
+}
+
+/// A slit that is not the seam says nothing of the egg and is left out, beside the seam and where
+/// the file gives none: part of the way along another meridian, and up to a pole. Before, it stayed
+/// in the face, or the body was refused, or without the seam the egg was read as the hole's plug.
+#[test]
+fn a_slit_that_is_not_a_closed_splines_seam_is_left_out() {
+    for (turn, round_v) in [(90.0, false), (180.0, true)] {
+        let text = bored_egg(turn, round_v);
+        for ends in [[-20.0, 30.0], [10.0, 90.0]] {
+            for seam in [true, false] {
+                let what = format!("seam at {turn}, round v {round_v}, {ends:?}, given {seam}");
+                let ex = rim_marked_outer(&text, Some((turn + 40.0, &ends, seam)));
+                assert_eq!(is_the_bored_egg(&what, &ex), [1], "{what}");
+            }
+            // The whole egg, bounded by its seam alone.
+            let s = built(&egg(turn, round_v, Some((turn + 40.0, ends))));
+            assert_eq!(s.body.faces().len(), 1);
+            near(vol(&s), 800.0 * PI);
+        }
+    }
+}
+
+/// So are slits that go the other way, along a circle round the poles: beside the seam and, where
+/// the file gives none, across the line the spline starts at; and two that share a vertex, one each
+/// way.
+#[test]
+fn slits_both_ways_round_a_closed_spline_are_left_out() {
+    for (turn, round_v) in [(90.0, false), (180.0, true)] {
+        let text = bored_egg(turn, round_v);
+        let round = |w: &mut W, up: f64, ends: [(f64, u64); 2]| {
+            let (z, r) = fmath::sin_cos(f64::to_radians(up));
+            let (s, c) = fmath::sin_cos(f64::to_radians(ends[0].0));
+            let k = w.circle([0.0, 0.0, 6.0 * z], [0.0, 0.0, 1.0], [c, s, 0.0], 10.0 * r);
+            let [a, b] = ends.map(|(_, v)| v);
+            let e = w.add(format!("EDGE_CURVE('',#{a},#{b},#{k},.T.)"));
+            let (out, back) = (w.oe(e, true), w.oe(e, false));
+            w.bound(&[out, back], false, true)
+        };
+        let beside = |w: &mut W| {
+            let ends = [turn + 20.0, turn + 50.0].map(|at| (at, egg_corner(w, at, 40.0)));
+            vec![round(w, 40.0, ends)]
+        };
+        let across = |w: &mut W| {
+            let ends = [turn - 20.0, turn + 20.0].map(|at| (at, egg_corner(w, at, 40.0)));
+            vec![round(w, 40.0, ends)]
+        };
+        let both_ways = |w: &mut W| {
+            let [a, b] = [turn + 20.0, turn + 50.0].map(|at| (at, egg_corner(w, at, 40.0)));
+            let up = egg_corner(w, turn + 50.0, 60.0);
+            vec![
+                round(w, 40.0, [a, b]),
+                egg_slit(w, turn + 50.0, [b.1, up], false),
+            ]
+        };
+        for (what, bounds, seam, gone) in [
+            ("beside", &beside as Bounds<'_>, true, 1),
+            ("beside, no seam", &beside, false, 1),
+            ("across", &across, false, 1),
+            ("both ways", &both_ways, true, 2),
+            ("both ways, no seam", &both_ways, false, 2),
+        ] {
+            let what = format!("{what}, seam at {turn}, round v {round_v}");
+            let ex = rim_marked_outer_beside(&text, Some((bounds, seam)));
+            let out = is_the_bored_egg(&what, &ex);
+            assert_eq!(out.iter().sum::<usize>(), gone, "{what}: {out:?}");
+        }
+    }
+}
+
+/// The egg's seam written as two bounds that meet at a vertex, each up to one pole, is not taken
+/// for two slits and left out. Such a file is refused today for the vertex its two loops share;
+/// read, it has to be the egg with nothing left out.
+#[test]
+fn a_closed_splines_seam_in_two_bounds_is_not_left_out() {
+    for (turn, round_v) in [(90.0, false), (180.0, true)] {
+        let what = format!("seam at {turn}, round v {round_v}");
+        let pieces = [-90.0, 10.0, 90.0];
+        let ex = rim_marked_outer(&bored_egg(turn, round_v), Some((turn, &pieces, false)));
+        match try_built(&ex) {
+            Err(e) => assert_eq!(e.name(), "vertex_on_two_loops", "{what}: {e}"),
+            Ok(_) => assert!(is_the_bored_egg(&what, &ex).is_empty(), "{what}"),
+        }
+    }
+}
+
 /// A patch of the elliptic tube of [`stretched_rational`] (semi-axes 7.5 along x and 5 along
 /// y about (1, 2)), written as its exact rational B-spline over the angles `0..turn` (a turn
 /// for the closed tube, half a turn for an open half), between the angles `t0` and `t1` and
@@ -4508,9 +5137,10 @@ fn an_edge_past_a_patch_side_collapsed_to_a_point_is_refused() {
         matches!(
             past,
             Err(BuildError::PastPatch { .. }
-                | BuildError::Unfinished(FinishCause::Geometry(
-                    GeometryCause::UseEndOffVertex { .. }
-                )))
+                | BuildError::Unfinished {
+                    cause: FinishCause::Geometry(GeometryCause::UseEndOffVertex { .. }),
+                    ..
+                })
         ),
         "{:?}",
         past.as_ref().map(|b| (&b.notes, &b.findings))
@@ -5204,9 +5834,10 @@ fn a_shell_in_pieces_not_touching_along_a_line_is_refused_as_not_connected() {
         assert!(
             matches!(
                 r,
-                Err(BuildError::Unfinished(FinishCause::Structure(
-                    StructureCause::ShellNotConnected { .. }
-                )))
+                Err(BuildError::Unfinished {
+                    cause: FinishCause::Structure(StructureCause::ShellNotConnected { .. }),
+                    ..
+                })
             ),
             "{name}: {:?}",
             r.map(|b| counts(&b))
@@ -6038,5 +6669,108 @@ fn a_shoulder_cone_reads_from_its_datum_with_a_true_bound_plain_or_mirrored() {
                 "{case}: {v}"
             );
         }
+    }
+}
+
+#[test]
+fn independent_step_builds_collect_in_file_order() {
+    use scx_algo::executor::{Scoped, Serial};
+    /// Runs the items listed alone, some twice.
+    struct Some3([usize; 3]);
+    impl scx_step::Executor for Some3 {
+        fn scope(&self, _: usize, f: &(dyn Fn(usize) + Sync)) {
+            self.0.iter().for_each(|&i| f(i));
+        }
+    }
+    /// Runs the first item and the last but one, then stops: what it left out is cancelled.
+    struct Stopping<'a>(&'a Stop);
+    impl scx_step::Executor for Stopping<'_> {
+        fn scope(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+            f(0);
+            f(n - 2);
+            self.0.set();
+            f(1);
+        }
+    }
+    let mut w = W::default();
+    let mut parts = Vec::new();
+    for size in 1..=4 {
+        let faces = box_faces(
+            &mut w,
+            [0.0; 3],
+            [f64::from(size); 3],
+            BoxStyle::default(),
+            &mut |_, _| Vec::new(),
+        );
+        let shell = closed_shell(&mut w, &faces);
+        parts.push(w.add(format!("MANIFOLD_SOLID_BREP('ok',#{shell})")));
+        parts.push(cone_with(&mut w, Some([4.0, 0.0, 5.0])));
+    }
+    let ex = w.part(&parts);
+    let doc = Document::default();
+    for limit in [1, u64::MAX] {
+        let run = |pool: Option<&dyn scx_step::Executor>| {
+            let (settings, stop) = (Settings::new().with_budget(limit), Stop::new());
+            let mut scratch = Scratch::default();
+            let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+            let opts = ReadOptions::default();
+            let result = match pool {
+                Some(pool) => scx_step::import_with_executor(&ex, &opts, &mut cx, pool),
+                None => import(&ex, &opts, &mut cx),
+            }
+            .unwrap();
+            let bodies: Vec<_> = result
+                .built
+                .iter()
+                .map(|b| (b.entity, vol(b).to_bits()))
+                .collect();
+            let refused: Vec<_> = result
+                .unbuilt
+                .iter()
+                .map(|b| (b.entity, b.why.name()))
+                .collect();
+            let counted = [scratch.charged(), scratch.unreported(), scratch.overruns()];
+            (bodies, refused, counted)
+        };
+        let expected = run(None);
+        // the caller tells its own budget running out from a limit inside a step by this count
+        assert_eq!(expected.2[2] > 0, limit == 1, "{:?}", expected.2);
+        if limit == u64::MAX {
+            assert_eq!(expected.0.len(), 4);
+        }
+        assert_eq!(run(Some(&Serial)), expected);
+        assert_eq!(run(Some(&Scoped::new(3.try_into().unwrap()))), expected);
+        // what an executor leaves out is built by the caller, and what it runs twice counts once
+        assert_eq!(run(Some(&Some3([2, 0, 2]))), expected);
+        assert_eq!(run(Some(&Some3([5, 5, 5]))), expected);
+    }
+    // A stop on the way: what was built before it stays, in file order and with its counts, and
+    // every other body is cancelled. The seventh body is there without the second to the sixth.
+    for limit in [1, u64::MAX] {
+        let settings = Settings::new().with_budget(limit);
+        let (stop, opts) = (Stop::new(), ReadOptions::default());
+        let mut scratch = Scratch::default();
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        let got = scx_step::import_with_executor(&ex, &opts, &mut cx, &Stopping(&stop)).unwrap();
+        let alone = |i: usize| {
+            let (mut scratch, stop) = (Scratch::default(), Stop::new());
+            let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+            let read = read(&ex, &opts).unwrap();
+            let made = scx_step::build_body(&ex, &read.bodies[i], &opts, &mut cx);
+            let id = read.bodies[i].entity;
+            (id, made.map(|b| vol(&b).to_bits()).ok(), scratch.overruns())
+        };
+        let done = [alone(0), alone(6)];
+        let built: Vec<_> = got
+            .built
+            .iter()
+            .map(|b| (b.entity, vol(b).to_bits()))
+            .collect();
+        let want: Vec<_> = done.iter().filter_map(|d| Some((d.0, d.1?))).collect();
+        assert_eq!(built, want, "{limit}");
+        let cancelled = |u: &&scx_step::Unbuilt| matches!(u.why, BuildError::Cancelled);
+        assert_eq!(got.unbuilt.iter().filter(cancelled).count(), 6, "{limit}");
+        assert_eq!(built.len() + got.unbuilt.len(), 8, "{limit}");
+        assert_eq!(scratch.overruns(), done[0].2 + done[1].2, "{limit}");
     }
 }

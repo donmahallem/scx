@@ -21,7 +21,10 @@ use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
 use scx_ssi::SsiError;
 use scx_surface::blend::{Section, Size};
-use scx_surface::{Definition, OffsetError as SurfaceOffsetError, Surface};
+use scx_surface::{
+    ApproximateError, Definition, OffsetError as SurfaceOffsetError, ProceduralError,
+    RevolvedError, ScrewedError, Surface,
+};
 
 use crate::sheets::OffsetSheetsError;
 
@@ -126,6 +129,32 @@ impl OffsetSurfaceError {
             Self::Stopped => "offset_surface_stopped",
             Self::Surface(_) => "offset_surface_failed",
         }
+    }
+}
+
+impl OffsetSurfaceError {
+    /// The stop, or the caller's budget spent, as the operation's own error. `None` for a refusal of the offset
+    /// itself: a fit past its aim and a check past its own halvings are such, though their kind is
+    /// [`ErrorKind::Exhausted`] too.
+    pub(crate) const fn halt(&self) -> Option<OffsetError> {
+        match self {
+            Self::Surface(SurfaceOffsetError::Definition(e)) => halt_of_definition(e),
+            Self::Surface(
+                SurfaceOffsetError::Revolved(RevolvedError::Exhausted)
+                | SurfaceOffsetError::Screwed(ScrewedError::Exhausted),
+            ) => Some(OffsetError::Exhausted),
+            e if matches!(e.kind(), ErrorKind::Cancelled) => Some(OffsetError::Stopped),
+            _ => None,
+        }
+    }
+}
+
+/// [`OffsetSurfaceError::halt`] of an offset by its definition.
+pub(crate) const fn halt_of_definition(e: &ProceduralError) -> Option<OffsetError> {
+    match e {
+        ProceduralError::Fit(ApproximateError::Exhausted(_)) => Some(OffsetError::Exhausted),
+        e if matches!(e.kind(), ErrorKind::Cancelled) => Some(OffsetError::Stopped),
+        _ => None,
     }
 }
 
@@ -568,6 +597,14 @@ pub enum BlendWhy {
     /// The round or chamfer round a boss's foot would be left hanging over the edge of the moved
     /// face or of a round that follows it (the pin's `hanging_feet`, row `PF10364`).
     Hanging,
+    /// Two rounds that run into each other in an S, with both their flats or both of them asked, would
+    /// have to shift sideways, and nothing says which of the two holds its place (#3771).
+    WhichHolds,
+    /// The round runs into the next one in an S, and would roll past the end of that one (#3771).
+    PastEnd,
+    /// The round runs into the next one in an S, and the body stands so far from the origin that rounding hides
+    /// whether a wall as high as the resolution opens between them (#3771).
+    InDoubt,
     /// A NURBS round's section across its rails is not read: the middle of a rail does not
     /// invert onto it to give its normal there (the pin's `BlendSectionNotFound`).
     NoSection,
@@ -674,6 +711,51 @@ pub enum ShellWhy {
         /// The piece.
         face: FaceId,
     },
+    /// The hollow would touch itself along a line: a wall put outside a body that touches itself along
+    /// this edge, as a plate whose round holes touch does (row `PF12294`). The body is the hollow there,
+    /// touch and all, and the walls either side of the line could not be made. A closed wall round it
+    /// may still build.
+    HollowTouches {
+        /// The body's edge it touches itself along.
+        edge: EdgeId,
+    },
+}
+
+/// Why the walls of three or more faces that meet in one edge are not joined there
+/// ([`SheetWhy::Shared`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SharedWhy {
+    /// No two of an even number of faces run on, and the two ways to pair neighbours into bends have
+    /// the same sum of angles, within half a degree: neither is taken.
+    PairsAlike,
+    /// Which faces run on into each other is not clear: one has more than one possible
+    /// continuation, or the proof leaves a pair open.
+    Unclear,
+    /// Faces that are one part elsewhere come back to the edge: the part would stand on itself.
+    OnItself,
+    /// The wall is not the same on both sides of the sheet, and which side each part grows to is
+    /// not said.
+    SideNotSaid,
+}
+
+impl SharedWhy {
+    /// The cause in words.
+    #[must_use]
+    pub const fn words(&self) -> &'static str {
+        match self {
+            Self::PairsAlike => {
+                "faces that meet in an edge pair into bends in two ways, and the angles of both add up to the same"
+            }
+            Self::Unclear => {
+                "three or more faces meet in an edge and it is not clear which of them run on through it"
+            }
+            Self::OnItself => "a part of the sheet comes back to an edge it stands on itself",
+            Self::SideNotSaid => {
+                "three or more faces meet in an edge and the wall is not the same on both sides: which side each part grows to must be said"
+            }
+        }
+    }
 }
 
 /// Why a sheet is not thickened or offset ([`OffsetUnsupported::Sheet`]).
@@ -692,12 +774,20 @@ pub enum SheetWhy {
         face: FaceId,
     },
     /// The edge is not a line or a circle, or the face uses it twice ([`crate::offset_sheet`]);
-    /// for [`crate::thicken`], an edge with no faces or more than two, or a rim or smooth
+    /// for [`crate::thicken`], an edge with no faces, or a rim or smooth
     /// edge whose image on the offset is not built: not a line or circle in closed form, nor
     /// on an iso line of a spline face.
     Edge {
         /// The edge.
         edge: EdgeId,
+    },
+    /// Three or more faces meet in the edge and [`crate::thicken`] does not join them there (row
+    /// `PF7243`).
+    Shared {
+        /// The edge.
+        edge: EdgeId,
+        /// Why.
+        why: SharedWhy,
     },
     /// The sheet falls into this many pieces (faces joined through edges): [`crate::thicken`]
     /// builds one piece, whose faces' natural normals give one side.
@@ -746,6 +836,9 @@ pub enum SheetWhy {
         /// The face.
         face: FaceId,
     },
+    /// The side of the sheet the point of [`Thicken::Toward`](crate::Thicken::Toward) lies on is not read: the
+    /// nearest point of a face or edge is not found.
+    Side(scx_bodyq::BodyqUnsupported),
 }
 
 /// A stage the shell or thicken builds through refused what it was given: the
@@ -793,7 +886,11 @@ impl fmt::Display for OffsetUnsupported {
             Self::Shell(ShellWhy::SplitBall { .. }) => {
                 "the open pieces of a ball could not be put on one ball"
             }
+            Self::Shell(ShellWhy::HollowTouches { .. }) => {
+                "the hollow would touch itself along a line, because the body does"
+            }
             Self::Shell(_) => "this shell is not built yet",
+            Self::Sheet(SheetWhy::Shared { why, .. }) => why.words(),
             Self::Sheet(_) => "this sheet is not built yet",
             Self::Blend {
                 why: BlendWhy::OtherPatch,
@@ -1151,6 +1248,19 @@ impl OffsetError {
             && matches!(self.kind(), ErrorKind::Exhausted | ErrorKind::Cancelled)
     }
 
+    /// Whether the grant ran out in it: [`Self::spent`], or faces left undecided because the caller's budget ended, not the
+    /// search's own limit. A route that declines on it would have a refusal stand that nothing shows.
+    pub(crate) const fn out_of_work(&self) -> bool {
+        self.spent()
+            || matches!(
+                self,
+                Self::FacesUndecided {
+                    why: Why::Exhausted,
+                    ..
+                }
+            )
+    }
+
     /// Whether this says of the input that it is not to be made this way: a named refusal, or a search
     /// that left faces undecided. Then another construction may be tried. After a stop, a spent budget
     /// or a defect none may.
@@ -1298,6 +1408,11 @@ impl OffsetError {
             )) => Self::NoSolid,
             e => Self::Local(e),
         }
+    }
+
+    /// [`Self::of_move`] of a step's error: a stop is this operation's stop, and a budget spent its own.
+    pub(crate) fn of_step(e: LocalError) -> Self {
+        Self::of_spent(e.kind()).unwrap_or_else(|| Self::of_move(e))
     }
 }
 
@@ -1510,6 +1625,9 @@ impl scx_brep::Located for BlendWhy {
             | Self::OtherPatch
             | Self::Chain
             | Self::WhichEdge
+            | Self::WhichHolds
+            | Self::PastEnd
+            | Self::InDoubt
             | Self::Supports
             | Self::Size
             | Self::NoEdge
@@ -1608,11 +1726,13 @@ impl scx_brep::Located for SheetWhy {
         match self {
             Self::NotPlane { face } | Self::Net { face } => face.loci(),
             Self::Edge { edge }
+            | Self::Shared { edge, .. }
             | Self::NotOrientable { edge }
             | Self::Crease { edge }
             | Self::Wall { edge } => edge.loci(),
             Self::FacingApart { faces } => faces.loci(),
             Self::Corner { vertex } => vertex.loci(),
+            Self::Side(why) => why.loci(),
             Self::Faces { .. } | Self::Pieces { .. } => Vec::new(),
         }
     }
@@ -1628,6 +1748,7 @@ impl scx_brep::Located for ShellWhy {
             | Self::WallInCap { face }
             | Self::SplitBall { face } => face.loci(),
             Self::OverhangsRound { vertex } => vertex.loci(),
+            Self::HollowTouches { edge } => edge.loci(),
             Self::Shells | Self::NoCavity => Vec::new(),
         }
     }

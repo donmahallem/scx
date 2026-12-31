@@ -53,6 +53,8 @@
 //! edge with the one it was joined to: the lower id holds what is left, which lies in the face
 //! beyond ([`crate::own_splits`] tells its merges the same way).
 
+use std::collections::BTreeMap;
+
 use scx_brep::op::{Cx, Done};
 use scx_brep::{Brep, Changes, Edge, EdgeId, EdgeShape, FaceId, Fin, UvSide, VertexId};
 use scx_curve::Curve;
@@ -62,7 +64,7 @@ use scx_surface::Surface;
 
 use crate::corner::BlendOptions;
 use crate::flat::line_of;
-use crate::insert::{blend_placed, reported};
+use crate::insert::{blend_placed, reported_again};
 use crate::plan::BlendAsk;
 use crate::retried::Retried;
 use crate::{Blended, InsertError, Size, TraceError};
@@ -372,6 +374,17 @@ pub(crate) fn merged(
     finished(draft, &took, asks, cx)
 }
 
+/// What each face of `took`, the one absorbed and the one that took it in, in the order of the merges, is part of
+/// after them all.
+pub(crate) fn survivors(took: &[(FaceId, FaceId)]) -> BTreeMap<FaceId, FaceId> {
+    let mut into = BTreeMap::new();
+    for &(absorbed, survivor) in took.iter().rev() {
+        let last = into.get(&survivor).copied().unwrap_or(survivor);
+        into.insert(absorbed, last);
+    }
+    into
+}
+
 /// [`Merged`] from `draft`, whose merges took each face of `took` into the one beside it, in
 /// order; `None` where it does not finish or nothing was merged.
 pub(crate) fn finished(
@@ -381,12 +394,8 @@ pub(crate) fn finished(
     cx: &Cx<'_>,
 ) -> Option<Merged> {
     let (body, changes) = draft.finish(cx.doc).ok()?;
-    let kept = |f: FaceId| {
-        took.iter().fold(
-            f,
-            |f, &(absorbed, survivor)| if f == absorbed { survivor } else { f },
-        )
-    };
+    let into = survivors(took);
+    let kept = |f: FaceId| into.get(&f).copied().unwrap_or(f);
     let face = kept(took.last()?.1);
     let asks = asks
         .iter()
@@ -476,7 +485,7 @@ pub(crate) fn blend_merged(
             cx,
         )
     })?;
-    let report = reported(&done.body, budget.used());
+    let report = reported_again(&done.body, &done.report, budget.used());
     let corners = crate::made_corner::traced(corners, &on.changes);
     let changes = on.changes.then(done.changes, &done.body, |o| o);
     Ok(Blended::new(

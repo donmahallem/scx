@@ -71,6 +71,7 @@ use crate::geom::{Operands, Side, accuracy_near, face_foot, recorded};
 use crate::guard::height_over;
 use crate::imprint::Imprint;
 use crate::plane_strip::{Between, plane_strip_class};
+use crate::seam_strip::BLOCK;
 
 #[cfg(test)]
 mod tests;
@@ -523,7 +524,13 @@ fn classify_pieces(
                 Side::A => pair_accuracy(ops, [(fm, pm), (ft, pt)], budget, stop)?,
                 Side::B => pair_accuracy(ops, [(ft, pt), (fm, pm)], budget, stop)?,
             };
-            let coincidence = ops.coincidence(acc_a, acc_b);
+            // PF12536: a line of a wall that runs along a plane is where the two cross, though the wall comes
+            // back through the plane before it is their coincidence off it: read as near as the line is known.
+            let coincidence =
+                match crate::flat_dip::is_ruling(ops, (side, fm, ft), s, budget, stop)? {
+                    Some(near) => near,
+                    None => ops.coincidence(acc_a, acc_b),
+                };
             let along = Along {
                 curve: &s.curve,
                 span: s.t,
@@ -606,12 +613,15 @@ fn classify_pieces(
             continue;
         };
         stop.check()?;
-        // PF4383: a band between the circles a cone and a ball centred on its axis cross in
+        // PF4383: a band between the circles a cone or a cylinder and a ball centred on its axis cross in
         // takes the class of the material just past it (`crate::band`, the pin's
         // `band_witness`, which `classify_remaining` reads before any point).
         let mut banded = None;
-        for &f in faces {
-            banded = band_class(&mut between, m, side, f, budget, stop)?;
+        for (i, &f) in faces.iter().enumerate() {
+            if i.is_multiple_of(BLOCK) {
+                stop.check()?;
+            }
+            banded = band_class(&mut between, m, &owner, side, f, budget, stop)?;
             if banded.is_some() {
                 break;
             }
@@ -2472,7 +2482,7 @@ fn from_point(l: &Line, t: f64, p: Point3) -> [Ivl; 3] {
 }
 
 /// The cells a bent piece is read over at most ([`bent_gap`]).
-const BENT_CELLS: usize = 256;
+pub(crate) const BENT_CELLS: usize = 256;
 
 /// `(su x sv) . n` of `s` over `uv`, enclosed: of one sign where `s` faces one way along `n` there.
 fn facing_over(s: &Surface, uv: Extent2d, n: Vec3) -> Option<Ivl> {
@@ -2509,7 +2519,7 @@ fn facing_over(s: &Surface, uv: Extent2d, n: Vec3) -> Option<Ivl> {
 /// reach that folds over covers part of the plane three times, and the way it faces at one point says
 /// nothing of the rest (PF6749).
 // perf: one partials box a cell, for a bent piece and a plane's bounded by the same edges.
-fn bent_gap(s: &Surface, uv: Extent2d, to: &Plane, reach: f64) -> Option<(f64, bool)> {
+pub(crate) fn bent_gap(s: &Surface, uv: Extent2d, to: &Plane, reach: f64) -> Option<(f64, bool)> {
     let plane = Surface::Plane(*to);
     let normal = to.frame().z();
     let mut cells = vec![uv];

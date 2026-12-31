@@ -27,12 +27,18 @@ use scx_curve::{Circle, Curve};
 use scx_local::{LocalCause, LocalError, LocalRefusal, TANGENT_ANGLE};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent3d::Extent3d;
+use scx_num::fmath;
 use scx_num::interval::Ivl;
 use scx_num::units::Length;
+use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
+use scx_nurbs::Approach;
 use scx_surface::Surface;
 
-use super::{Carried, at_an_angle, rail_normal, rules, unsupported};
+use super::{
+    Carried, PIN_TANGENCY_DEG, Route, at_an_angle, feet, middle_of, normal_at, parted, rules,
+    unsupported,
+};
 use crate::error::{BlendWhy, OffsetError};
 
 /// The two faces the cylinder or torus `f` of `radius` rolls on where cuts run along it too, one
@@ -55,7 +61,7 @@ use crate::error::{BlendWhy, OffsetError};
 /// that ends in a corner.
 ///
 /// **Cost.** Only a face just refused as a round for one of its rulings is read: up to two
-/// tangency proofs per ruling.
+/// tangency proofs per ruling, all on one budget.
 pub(super) fn read(
     body: &Brep,
     f: FaceId,
@@ -63,15 +69,64 @@ pub(super) fn read(
     asked: &BTreeMap<FaceId, Length>,
     cx: &mut Cx<'_>,
 ) -> Result<Option<[FaceId; 2]>, OffsetError> {
-    let Some(face) = body.face(f) else {
+    let mut balance = cx.budget();
+    let (mut on, unsure) = cx.metered(&mut balance, |cx| tangent(body, f, radius, cx))?;
+    on.extend(unsure.iter().map(|&(g, _)| g));
+    if on.len() < 2 || !on.iter().any(|g| asked.contains_key(g)) {
         return Ok(None);
+    }
+    if let Some(&(_, edge)) = unsure.last() {
+        return Err(unsupported(f, BlendWhy::NotTangent { edge }));
+    }
+    let mut it = on.iter().copied();
+    let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) else {
+        return Err(unsupported(f, BlendWhy::Supports));
+    };
+    match cx.metered(&mut balance, |cx| meet(body, f, &on, cx))? {
+        Meet::AtAnAngle => Ok(Some([a, b])),
+        Meet::Parallel => Ok(None),
+        Meet::Unread => Err(unsupported(f, BlendWhy::NoSection)),
+    }
+}
+
+/// The faces along a round's rulings proved tangent to it, and those not told ([`read`]), each with
+/// its edge.
+type Tangent = (BTreeSet<FaceId>, Vec<(FaceId, EdgeId)>);
+
+/// The faces tangent to `f`, a round of `radius`. All its proofs are on one budget, and noted on every
+/// way out.
+fn tangent(
+    body: &Brep,
+    f: FaceId,
+    radius: Length,
+    cx: &mut Cx<'_>,
+) -> Result<Tangent, OffsetError> {
+    let mut balance = cx.budget();
+    let read = tangent_on(body, f, radius, &mut balance, cx.stop);
+    cx.scratch.note_charged(balance.used());
+    read
+}
+
+fn tangent_on(
+    body: &Brep,
+    f: FaceId,
+    radius: Length,
+    balance: &mut Budget,
+    stop: &Stop,
+) -> Result<Tangent, OffsetError> {
+    let mut on: BTreeSet<FaceId> = BTreeSet::new();
+    let mut unsure: Vec<(FaceId, EdgeId)> = Vec::new();
+    let Some(face) = body.face(f) else {
+        return Ok((on, unsure));
     };
     let surface = face.surface();
     let most = body.resolution().zone().mm() / radius.mm();
-    let mut on: BTreeSet<FaceId> = BTreeSet::new();
-    let mut unsure: Option<EdgeId> = None;
-    for u in face.uses().filter(|u| rules(surface, u.edge().shape())) {
+    for u in face.uses() {
+        feet::pay((&mut *balance, stop))?;
         let e = u.edge();
+        if !rules(surface, e.shape()) {
+            continue;
+        }
         let mut across = e.fins().map(|n| n.face).filter(|g| *g != f);
         let (Some(g), None) = (across.next(), across.next()) else {
             continue;
@@ -79,48 +134,202 @@ pub(super) fn read(
         if body.face(g).is_none_or(|h| h.surface() == surface) {
             continue;
         }
-        if crate::standing::tangent(body, e.id(), cx)? {
+        if crate::standing::tangent_within(body, e.id(), balance, stop)? {
             on.insert(g);
             continue;
         }
-        match scx_bodyq::tangent_all_along(body, e.id(), most, &mut cx.budget(), cx.stop) {
+        match scx_bodyq::tangent_all_along(body, e.id(), most, balance, stop) {
             Ok(scx_bodyq::Tangency::NotTangent { .. }) => {}
             Err(scx_bodyq::BodyqError::Cancelled) => return Err(OffsetError::Stopped),
             Err(scx_bodyq::BodyqError::Exhausted { .. }) => return Err(OffsetError::Exhausted),
-            _ => {
-                on.insert(g);
-                unsure = Some(e.id());
-            }
+            _ => unsure.push((g, e.id())),
         }
     }
-    if on.len() < 2 || !on.iter().any(|g| asked.contains_key(g)) {
-        return Ok(None);
+    Ok((on, unsure))
+}
+
+/// Refuses the cylinder or torus `f` of `radius`, asked itself, where it rounds an edge that the
+/// round's own read did not follow, as where a cut's wall is `along` it ([`read`]): moved as a face,
+/// about its own axis, it would leave the faces it rolls on. Asked with all of them it moves so
+/// rightly.
+///
+/// # Errors
+///
+/// - [`BlendWhy::NotTangent`]: a rail a hair off tangent, as beside a piece of a support that leans.
+/// - [`BlendWhy::Cut`]: a round between two supports that a cut runs along.
+/// - [`BlendWhy::Supports`]: any other, as one with the faces beside a slot through its side.
+///
+/// **Cost.** That of [`read`], and a normal for each edge it rolls along.
+pub(super) fn picked(
+    body: &Brep,
+    f: FaceId,
+    radius: Length,
+    (along, asked): (&BTreeSet<FaceId>, &BTreeMap<FaceId, Length>),
+    cx: &mut Cx<'_>,
+) -> Result<(), OffsetError> {
+    let mut balance = cx.budget();
+    let (mut on, unsure) = cx.metered(&mut balance, |cx| tangent(body, f, radius, cx))?;
+    on.extend(unsure.iter().map(|&(g, _)| g));
+    let d = parted::by(asked, f);
+    if on.len() < 2 || on.iter().all(|&g| parted::by(asked, g) == d) {
+        return Ok(());
     }
-    if let Some(edge) = unsure {
+    if cx.metered(&mut balance, |cx| meet(body, f, &on, cx))? == Meet::Parallel {
+        return Ok(());
+    }
+    if let Some(&(_, edge)) = unsure.last() {
         return Err(unsupported(f, BlendWhy::NotTangent { edge }));
     }
-    let mut it = on.into_iter();
-    let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) else {
-        return Err(unsupported(f, BlendWhy::Supports));
+    let mut walls = along.difference(&on).copied();
+    let why = match cx.metered(&mut balance, |cx| parted::supports(body, &on, asked, cx))? {
+        Some(_) if on.len() < along.len() => BlendWhy::Cut {
+            by: walls.next().filter(|_| walls.next().is_none()),
+        },
+        _ => BlendWhy::Supports,
     };
-    Ok(at_an_angle([rail_normal(body, f, a, cx)?, rail_normal(body, f, b, cx)?]).then_some([a, b]))
+    Err(unsupported(f, why))
+}
+
+/// How the faces on the sides of a round stand to each other ([`meet`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Meet {
+    /// Two of them at an angle ([`at_an_angle`]): the round rounds an edge.
+    AtAnAngle,
+    /// All of them parallel: the end of a slot, or the top of a ring rounded over whole.
+    Parallel,
+    /// One of them was not read and no two of the others are at an angle. That is no evidence that they
+    /// are parallel.
+    Unread,
+}
+
+/// How the faces `on` the sides of `f` stand to each other, in however many pieces they are.
+///
+/// The normals are compared in one section of `f`, that at the middle of the first edge: where the round
+/// turns, two pieces of a wall have their middles at two places round it, and the wall's normals there
+/// differ though the wall is one; those of two walls can agree there though they are at an angle, half a
+/// turn apart. A round's parameters run along it and across it, so another edge's place in that section
+/// has the first's parameter along and its own across.
+///
+/// In a section the directions, either way round, are angles from the first. Two of them are at an angle
+/// where the least and the greatest are, whichever comes first.
+///
+/// **Cost.** A step for each use of the edges of `f`; no search.
+pub(super) fn meet(
+    body: &Brep,
+    f: FaceId,
+    on: &BTreeSet<FaceId>,
+    cx: &mut Cx<'_>,
+) -> Result<Meet, OffsetError> {
+    let Some(face) = body.face(f) else {
+        return Ok(Meet::Unread);
+    };
+    let surface = face.surface();
+    let ruled = matches!(surface, Surface::Cylinder(_) | Surface::Torus(_));
+    // the first edge's place, its normal, the way across the round there, and whether the round runs
+    // along its first parameter
+    let mut first: Option<(Point2, Vec3, Vec3, bool)> = None;
+    let mut read: BTreeSet<FaceId> = BTreeSet::new();
+    let (mut least, mut most) = (0.0_f64, 0.0_f64);
+    let limit = PIN_TANGENCY_DEG.to_radians();
+    let mut balance = cx.budget();
+    for u in face.uses() {
+        feet::pay((&mut balance, cx.stop))?;
+        cx.scratch.note_charged(1);
+        if ruled && !rules(surface, u.edge().shape()) {
+            continue;
+        }
+        let Some(other) = u.edge().fins().map(|n| n.face).find(|g| on.contains(g)) else {
+            continue;
+        };
+        let Some((at, along)) = middle_of(u) else {
+            continue;
+        };
+        let Some((place, normal, across, runs_u)) = first else {
+            let jet = surface.jet::<1>(at, [Approach::Above; 2]);
+            if let (Some(n), Some(du), Some(dv)) =
+                (normal_at(face, at), jet.get(1, 0), jet.get(0, 1))
+            {
+                let turn = |d: Vec3| along.dot(d).abs() / d.length();
+                first = Some((at, n, along.cross(n), turn(du) > turn(dv)));
+                read.insert(other);
+            }
+            continue;
+        };
+        let there = if runs_u {
+            Point2::new(place.x, at.y)
+        } else {
+            Point2::new(at.x, place.y)
+        };
+        let Some(n) = normal_at(face, there) else {
+            continue;
+        };
+        if at_an_angle([normal, n]) {
+            return Ok(Meet::AtAnAngle);
+        }
+        let turned = fmath::asin((n.dot(across) * n.dot(normal).signum()).clamp(-1.0, 1.0));
+        (least, most) = (least.min(turned), most.max(turned));
+        if most - least > limit {
+            return Ok(Meet::AtAnAngle);
+        }
+        read.insert(other);
+    }
+    Ok(if read.len() == on.len() {
+        Meet::Parallel
+    } else {
+        Meet::Unread
+    })
+}
+
+/// The uses of the round `c` that run along its rulings, where [`walls_along`] may find the walls of
+/// cuts. None for a round of a chain, whose others are along it, and for a stored or a net one.
+fn uses_along<'a>(body: &'a Brep, c: &Carried) -> impl Iterator<Item = Option<scx_brep::Use<'a>>> {
+    body.face(c.face)
+        .filter(|_| !c.linked && !matches!(c.route, Route::Stays(_)))
+        .filter(|f| matches!(f.surface(), Surface::Cylinder(_) | Surface::Torus(_)))
+        .into_iter()
+        .flat_map(|f| {
+            f.uses()
+                .map(move |u| rules(f.surface(), u.edge().shape()).then_some(u))
+        })
+}
+
+/// The faces at the use `u` of the round `c` that it does not roll on and that are not more of it:
+/// the test of a wall that cuts the round along it.
+fn walls_along<'a>(
+    body: &'a Brep,
+    c: &'a Carried,
+    u: scx_brep::Use<'a>,
+) -> impl Iterator<Item = FaceId> + 'a {
+    let round = body.face(c.face).map(Face::surface);
+    let fins: Vec<FaceId> = u.edge().fins().map(|n| n.face).collect();
+    fins.into_iter()
+        .filter(move |g| *g != c.face && !c.supports.contains(g))
+        .filter(move |g| body.face(*g).is_some_and(|h| Some(h.surface()) != round))
 }
 
 /// The faces along the rulings of the round `c` that it does not roll on: the walls of cuts that run
-/// along it. None for a round of a chain, whose others are along it, and for a stored or a net one.
+/// along it. Where it only matters whether there is one, [`is_cut`] tells.
 pub(super) fn walls(body: &Brep, c: &Carried) -> BTreeSet<FaceId> {
-    let Some(face) = body
-        .face(c.face)
-        .filter(|f| !c.linked && matches!(f.surface(), Surface::Cylinder(_) | Surface::Torus(_)))
-    else {
-        return BTreeSet::new();
-    };
-    face.uses()
-        .filter(|u| rules(face.surface(), u.edge().shape()))
-        .flat_map(|u| u.edge().fins().map(|n| n.face).collect::<Vec<_>>())
-        .filter(|g| *g != c.face && !c.supports.contains(g))
-        .filter(|g| body.face(*g).is_some_and(|h| h.surface() != face.surface()))
+    uses_along(body, c)
+        .flatten()
+        .flat_map(|u| walls_along(body, c, u))
         .collect()
+}
+
+/// Whether the round `c` has [`walls`], read no further than the first. `step` is asked before each
+/// use of the round is read, and its refusal ends the walk.
+pub(super) fn is_cut(
+    body: &Brep,
+    c: &Carried,
+    mut step: impl FnMut() -> Result<(), OffsetError>,
+) -> Result<bool, OffsetError> {
+    for u in uses_along(body, c) {
+        step()?;
+        if u.is_some_and(|u| walls_along(body, c, u).next().is_some()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The refusal `e` of the rounds `carried` made again, named after the one it is of where that one is
@@ -438,7 +647,9 @@ mod tests {
     use scx_curve::{Ellipse, Line};
     use scx_num::extent1d::Extent1d;
     use scx_num::frame::{Frame, Sense};
+    use scx_surface::blend::Section;
 
+    use super::super::AskSize;
     use super::*;
 
     const ZONE: f64 = 1e-5;
@@ -459,6 +670,87 @@ mod tests {
             panic!("not one face");
         };
         f.id()
+    }
+
+    /// A round with `bars` bars through its lower rail, and the round read of it: a block of 20
+    /// about the origin, the edge of its lid towards -Y rounded by 2.5.
+    fn barred(bars: u32, cx: &mut Cx<'_>) -> (Brep, Carried) {
+        let b = block([-10.0; 3], [20.0; 3], cx);
+        let on = |p: Point3| (p.y + 10.0).abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9;
+        let edge = b
+            .edges()
+            .find(|e| on(e.start().point()) && on(e.end().point()))
+            .unwrap()
+            .id();
+        let r = Length::from_mm(2.5);
+        let ask = scx_blend::BlendAsk {
+            edges: vec![edge],
+            size: scx_blend::Size::Radius(r),
+            section: Section::Circle,
+        };
+        let mut b = scx_blend::blend(&b, &[ask], cx).unwrap().done.body;
+        for k in 0..bars {
+            let x = -8.0 + 3.0 * f64::from(k);
+            let bar = block([x, -10.4, 7.35], [0.8, 1.4, 0.25], cx);
+            b = boolean(&b, &bar, BooleanOp::Union, cx).unwrap().body;
+        }
+        let of = |on: &dyn Fn(&Surface) -> bool| {
+            let mut it = b.faces().filter(|f| on(f.surface()));
+            it.next().unwrap().id()
+        };
+        let flat = |n: Vec3| {
+            let on = |p: Point3| (p.to_vec().dot(n) - 10.0).abs() < 1e-9;
+            face(&b, on)
+        };
+        let c = Carried {
+            face: of(&|s| matches!(s, Surface::Cylinder(_))),
+            supports: [flat(Vec3::Z), flat(-Vec3::Y)],
+            size: AskSize::Radius(r),
+            section: Section::Circle,
+            route: Route::Reblend,
+            linked: false,
+            picked: false,
+            stretches: None,
+        };
+        (b, c)
+    }
+
+    /// Whether a round is cut is told at its first wall, and as [`walls`] has it; the whole round
+    /// is read only where nothing cuts it. A stop ends the walk where it is asked, and a round that
+    /// is not read for cuts asks for none.
+    #[test]
+    fn a_cut_round_is_told_at_its_first_wall() {
+        let doc = Document::default();
+        let mut plain = PlainCx::new();
+        let cx = &mut plain.cx(&doc);
+        let told = |b: &Brep, c: &Carried, most: usize| {
+            let mut steps = 0;
+            let cut = is_cut(b, c, || {
+                if steps == most {
+                    return Err(OffsetError::Stopped);
+                }
+                steps += 1;
+                Ok(())
+            });
+            (cut, steps)
+        };
+        for bars in [0, 1, 4] {
+            let (b, mut c) = barred(bars, cx);
+            let uses = b.face(c.face).unwrap().uses().count();
+            assert_eq!(walls(&b, &c).is_empty(), bars == 0, "{bars}");
+            let (cut, steps) = told(&b, &c, usize::MAX);
+            assert_eq!(cut.unwrap(), bars > 0, "{bars}");
+            if bars == 0 {
+                assert_eq!(steps, uses);
+            } else {
+                assert!(steps < uses, "{bars}: {steps} of {uses}");
+            }
+            assert!(matches!(told(&b, &c, 0), (Err(OffsetError::Stopped), 0)));
+            let last = told(&b, &c, steps - 1);
+            assert!(matches!(last, (Err(OffsetError::Stopped), _)), "{bars}");
+            c.linked = true;
+            assert!(matches!(told(&b, &c, 0), (Ok(false), 0)), "{bars}");
+        }
     }
 
     /// A round's low end taken in by 3 or 2 steps of 2^-18: over the resolution and under it, and

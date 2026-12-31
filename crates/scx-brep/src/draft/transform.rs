@@ -50,6 +50,16 @@
 //!   whose definition's frames this does not reach, is kept as `Unproven`. Under any other
 //!   map, and for a pcurve made again, the certificate read other geometry, so it is kept
 //!   as `Unproven`, scaled.
+//! - **A gap as wide as its record (row PF12855).** A record that is no certificate of the image,
+//!   one that was none or whose pcurve the map rounded or made again, is the source's scaled, and
+//!   the images are rounded besides. Where a hole just touches a side face the gap is the whole
+//!   record, and the image's gap passed the scaled one by its last digits. So under a similarity a
+//!   use whose record, or whose edge's, is such a length is read again on the images, at the
+//!   points `finish` reads ([`seen_gap`]), and where the gap comes within the rounding of the
+//!   use's or the edge's own length, scaled, that record takes the rounding ([`Bounds::seen`]).
+//!   Those points only choose; they prove nothing between them, and the basis stays. A vertex needs none:
+//!   its reach is only ever read with its edge's added, a resolution or more. No record on both
+//!   the use and the edge is not read again: a gap there is one no operation recorded.
 //! - **What a kept certificate reads (row PF4190).** Every claim is a distance between two
 //!   images the map rounds on its own: a use's curve and surface, a vertex's point and its
 //!   edges' curve ends, and an edge's curve and each of its faces' surfaces. So the rounding
@@ -82,6 +92,11 @@
 //!   - **none**: what the map makes of the resolution (none, or [`Bounds::widened_zone`]), and
 //!     no less than the image's gap, measured. A use always gets that; an edge or a vertex with
 //!     none keeps none where the gap is within the resolution, which none says.
+//! - **A crossing's run (#652).** A vertex's [`CrossingRun`]s move with it under a similarity: the
+//!   point and the walls by the arithmetic that moves the vertex and the faces, so they still equal
+//!   them, and the length as a certificate's bound. Two pairs of walls a rounding apart whose images
+//!   are equal become one run, the longer. Any other map leaves them out. A map of a part
+//!   of the body that moves the vertex or a wall without the other leaves a run that matches nothing.
 //! - **Refit (04 row 128, FT6).** A cylinder, cone, sphere or torus under a map that is not
 //!   a similarity has no image of its kind. Its face becomes the exact NURBS image
 //!   `to_nurbs(box)` mapped by its control points, over the box of the face's uses (their
@@ -102,6 +117,7 @@
 //! all are, through the draft's writes, so each face's and edge's cells are reset and
 //! [`Draft::finish`] reports every moved record as `replaced` with `Touch::Geometry`.
 
+use core::cell::OnceCell;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -117,6 +133,7 @@ use scx_num::domain::{ParamDomain, UvDomain};
 use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
+use scx_num::fmath;
 use scx_num::frame::{Frame2, Sense};
 use scx_num::interval::Ivl;
 use scx_num::math::{Affine, square_and_even, square_range};
@@ -129,12 +146,15 @@ use scx_surface::{
 };
 
 use super::Draft;
+use crate::check::geometry::{SEGMENTS, params};
 use crate::document::Document;
 use crate::id::{EdgeId, Entity, FaceId, VertexId};
 use crate::line_piece::LinePiece;
 use crate::op::Removed;
 use crate::pcurve::{certified_gap, gap_budget};
-use crate::record::{EdgeShape, EdgeUse, FaceRecord, LoopRecord, MadeOver, UseGeom};
+use crate::record::{
+    CrossingRun, CrossingRuns, EdgeShape, EdgeUse, FaceRecord, LoopRecord, MadeOver, UseGeom,
+};
 use crate::table::{Id, Table};
 use crate::tables::{Along, Stood, surfaces_at};
 
@@ -481,6 +501,43 @@ fn curve_reach(curve: &Curve, over: Extent1d) -> f64 {
     (far + origin) * (1.0 + gamma(4.0))
 }
 
+/// How far a use's pcurve is seen to reach from its uv's origin, at the points `finish` reads: a
+/// plane's and a cylinder's uv are lengths, so a number of theirs the map rounds moves the lift by
+/// at most its own rounding. 0 for a pcurve through a chart, which stores no uv to round. Points and
+/// no enclosure: a box round a curve that meets a cone's apex has no finite uv.
+fn trim_reach(geom: &UseGeom) -> f64 {
+    match geom {
+        UseGeom::Pcurve { curve, interval } if !matches!(curve, Curve2::OnChart(_)) => {
+            let mut uvs = [Point2::ORIGIN; SEGMENTS + 1];
+            curve.eval_many(&params(*interval), &mut uvs);
+            uvs.iter().map(|p| p.to_vec().length()).fold(0.0, f64::max)
+        }
+        UseGeom::Pcurve { .. } | UseGeom::Point(_) => 0.0,
+    }
+}
+
+/// How far a use's lift is seen from its edge's curve (mm), at the points `finish` reads both;
+/// 0 for a pole's use, whose point `finish` holds to the sum of three reaches.
+fn seen_gap(surface: &Surface, geom: &UseGeom, edge: &EdgeShape) -> f64 {
+    let (
+        UseGeom::Pcurve {
+            curve: on,
+            interval,
+        },
+        EdgeShape::Curve { curve, .. },
+    ) = (geom, edge)
+    else {
+        return 0.0;
+    };
+    let ts = params(*interval);
+    let mut uvs = [Point2::ORIGIN; SEGMENTS + 1];
+    on.eval_many(&ts, &mut uvs);
+    let mut lifts = [Point3::ORIGIN; SEGMENTS + 1];
+    surface.eval_many(&uvs, &mut lifts);
+    let far = |(&t, p): (&f64, &Point3)| (*p - curve.point(t)).length();
+    ts.iter().zip(&lifts).map(far).fold(0.0, f64::max)
+}
+
 /// How far the geometry a surface's image is built from reaches about points `near` from the
 /// origin: `near` plus the origin of an analytic kind's frame, or a NURBS surface's farthest
 /// control point; `near` for a path sweep, whose own error is apart ([`surface_own`]). `None`
@@ -622,9 +679,26 @@ fn on_surfaces(rec: Arc<Recorded>) -> Arc<Recorded> {
     }
 }
 
-/// The sign of the linear part's determinant, for a map proved regular.
+/// Whether the linear part's determinant is negative, for a map proved regular.
+///
+/// The products of its entries leave the range of `f64` where the entries do not: at a scale below
+/// about 1e-108 all are 0, and above about 1e103 the difference of two can be of infinities, no
+/// number at all (#1460). So the image of each axis is first scaled by the power of two that takes
+/// its largest entry to 1 or more and below 2: exact but for entries far below that one, and no
+/// change of the sign.
+///
+/// The products are then no smaller than those of [`Affine::is_regular`], which scales all three
+/// images by one power of two, and round by no more than it allows for. So where the sign could
+/// be lost still, one row of the map so far above the others that the products vanish or the
+/// images nearly in one plane, the map isn't proved regular and never comes here.
 fn mirrors(a: &Affine) -> bool {
-    let (x, y, z): (Vec3, Vec3, Vec3) = (a.x_axis(), a.y_axis(), a.z_axis());
+    let [x, y, z] = [a.x_axis(), a.y_axis(), a.z_axis()].map(|v| {
+        let largest = v.to_array().iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+        // The exponent as stored, up to 2046. A subnormal's is 0: it is taken to 2^-51 or more.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // 11 bits
+        let stored = (largest.to_bits() >> 52) as i32;
+        v * fmath::powi(2.0, 1023 - stored)
+    });
     x.dot(y.cross(z)) < 0.0
 }
 
@@ -763,6 +837,75 @@ impl Bounds {
             rec: Some(charged(scaled, mended.unwrap_or(0.0), entity)?),
             covers: mended.is_none() || kept_at.is_some(),
         })
+    }
+
+    /// The image of a crossing's run at a vertex whose image is `at` (#652): the images of its
+    /// two walls, as a face on one gets it, and its length as a certificate's bound is kept
+    /// ([`Rounding::kept`]) at the reach of the points and of the walls' frames. `None` under a
+    /// map that is not a similarity, whose images are no cylinders, and where an image or the
+    /// length is refused: the run is left out, which claims nothing.
+    fn run(&self, r: &CrossingRun, a: &Affine) -> Option<CrossingRun> {
+        if !self.similar {
+            return None;
+        }
+        let walls = r.walls().map(Surface::Cylinder);
+        let near = (r.at().to_vec().length() + r.length().mm()) * (1.0 + gamma(5.0));
+        let [p, q] = [&walls[0], &walls[1]].map(|w| {
+            let Ok((Surface::Cylinder(image), _)) = w.transformed(a) else {
+                return None;
+            };
+            Some((image, surface_reach(w, near)?))
+        });
+        let ((p, near_p), (q, near_q)) = (p?, q?);
+        let reach = Reach {
+            at: near_p.max(near_q),
+            own: 0.0,
+        };
+        let length = Length::from_mm(self.rounding.kept(r.length().mm(), reach));
+        CrossingRun::new(a.apply(r.at()), [p, q], length)
+    }
+
+    /// The length a source's record `rec` states, scaled, and that with the images' rounding: its
+    /// own length however small, not floored at the resolution as [`Bounds::reach`] is. Of a record
+    /// that states none, or none, the resolution's.
+    fn rounded(&self, rec: Option<&Arc<Recorded>>, r: Reach) -> [f64; 2] {
+        let stated = rec.and_then(|r| r.stated());
+        let from = stated.map_or(self.zone, Accuracy::length).mm();
+        [from * self.grow, self.rounding.kept(from, r)]
+    }
+
+    /// `image`, the image of the record `source`, where the gap it stands for was `seen` on the
+    /// images (row PF12855): the length scaled covers the exact image of the gap, and the images
+    /// are rounded. Where what is seen comes within that rounding of the scaled length, as where a
+    /// hole just touches a side face and the gap is the whole record, the record takes the rounding
+    /// too ([`Bounds::rounded`]) and keeps its basis. Any other stays as it is, so a body scaled up
+    /// and back holds the resolution again and not a last digit more. So does a record the gap
+    /// passes by more than the rounding: the map did not do that, and `finish` judges it as before.
+    /// A certificate has the rounding already, and a zero stays one: the rounding alone is nowhere
+    /// near the resolution `finish` allows, and an operation may read whether there is a length.
+    ///
+    /// The points `seen` was read at only choose whether the rounding is added. They prove nothing
+    /// of the gap between them.
+    fn seen(
+        &self,
+        image: Option<Arc<Recorded>>,
+        source: Option<&Arc<Recorded>>,
+        (seen, r): (f64, Reach),
+        entity: Entity,
+    ) -> Result<Option<Arc<Recorded>>> {
+        let proved = |i: &Arc<Recorded>| matches!(i.basis, Basis::Certified(_));
+        let [scaled, full] = self.rounded(source, r);
+        // no record is read as the resolution, however far down the map scales
+        let least = if source.is_some_and(|s| s.stated().is_some()) {
+            scaled
+        } else {
+            scaled.max(self.zone.mm())
+        };
+        let settled = scaled == 0.0 || image.as_ref().is_some_and(proved);
+        if settled || seen <= least - (full - scaled) || seen > full {
+            return Ok(image);
+        }
+        raised(image, full, entity).map(Some)
     }
 
     /// How far an image that was not measured can be off, from its source's record `rec`: the
@@ -1263,7 +1406,10 @@ impl Draft {
                 if !image.covers {
                     open.push(id);
                 }
-                Ok((id, point, image.rec))
+                let runs = (v.crossing_runs().iter())
+                    .filter_map(|r| bounds.run(r, a))
+                    .collect::<CrossingRuns>();
+                Ok((id, point, image.rec, runs))
             })
             .collect::<Result<Vec<_>>>()?;
         let edge_image = |id: EdgeId| {
@@ -1274,6 +1420,8 @@ impl Draft {
         };
         // The least gap of a use's lift from an open edge's image, on each face.
         let mut lifts = BTreeMap::<(EdgeId, FaceId), f64>::new();
+        // What the uses show of an edge's gap, each with the reach it was read at.
+        let mut seen = BTreeMap::<EdgeId, Vec<(f64, Reach)>>::new();
         let faces = records(&self.t.faces, patch.map(|p| &p.faces))
             .map(|(id, f)| {
                 // A surface of revolution under a map that is not a similarity: its exact
@@ -1287,6 +1435,15 @@ impl Draft {
                 };
                 let [[p, q], [r, s]] = uv.matrix();
                 let swap = mirror != (p * s - q * r < 0.0);
+                // perf: a NURBS face's points are walked once, not once a use.
+                let hull = OnceCell::new();
+                let reach_of = |near: f64| match &f.surface {
+                    Surface::Nurbs(_) => {
+                        let far = *hull.get_or_init(|| surface_reach(&f.surface, 0.0));
+                        far.map(|far| far.max(near * (1.0 + gamma(4.0))))
+                    }
+                    other => surface_reach(other, near),
+                };
                 let loops = f
                     .loops
                     .iter()
@@ -1310,7 +1467,63 @@ impl Draft {
                                     image.mended(),
                                     || None,
                                 )?;
-                                let written = written_reach(&remade, image);
+                                // The use's claim reads the edge's curve and the face's
+                                // surface near it: both images' reach. A pole's use reads
+                                // the surface at its point.
+                                let near = || {
+                                    let near = match &u.geom {
+                                        UseGeom::Point(p) => f.surface.point(*p).to_vec().length(),
+                                        UseGeom::Pcurve { .. } => {
+                                            edge_reach(self.t.edges.get(u.edge)?)?
+                                        }
+                                    };
+                                    // The surface's points at the use lie within the use's
+                                    // bound of the curve.
+                                    let off =
+                                        u.bound.as_deref().map_or(0.0, |r| r.acc.length().mm());
+                                    Some((near + off) * (1.0 + gamma(1.0)))
+                                };
+                                // A length that is no certificate on the image is held to what
+                                // the images show ([`Bounds::seen`]); a mended curve's is
+                                // measured below.
+                                let states = |r: Option<&Arc<Recorded>>| {
+                                    r.is_some_and(|r| r.stated().is_some())
+                                };
+                                let of_edge =
+                                    self.t.edges.get(u.edge).and_then(|g| g.accuracy.as_ref());
+                                // perf: nine points of the pcurve, the face and the edge a use,
+                                // only where a record was made: a part of 9 faces that was
+                                // scaled before takes about 8 us more for the next map, of
+                                // some 45 us with `finish`.
+                                let looked = if bounds.similar
+                                    && image.mended().is_none()
+                                    && (states(u.bound.as_ref()) || states(of_edge))
+                                {
+                                    near().map(|near| {
+                                        // a rigid motion keeps the uv
+                                        let near = if near_identity(&uv) {
+                                            near
+                                        } else {
+                                            near.max(trim_reach(&u.geom))
+                                        };
+                                        // A procedural surface whose frames are not read is
+                                        // taken at the points alone.
+                                        Reach {
+                                            at: reach_of(near).unwrap_or(near),
+                                            own: surface_own(&f.surface, a, near).unwrap_or(0.0),
+                                        }
+                                    })
+                                } else {
+                                    None
+                                };
+                                let mut written = written_reach(&remade, image);
+                                if let Some(r) = looked {
+                                    // each source's own length and its images' rounding
+                                    let [_, of_use] = bounds.rounded(u.bound.as_ref(), r);
+                                    let [_, of_edge] = bounds.rounded(of_edge, r);
+                                    let most = of_use.max(of_edge);
+                                    written = written.max(Length::from_mm(most));
+                                }
                                 // `pcurve_of` reads the approximation tolerance, half the zone.
                                 // A reach is at least the zone, so the fallback to the document's
                                 // resolution never fires.
@@ -1324,27 +1537,10 @@ impl Draft {
                                 let entity = u.edge.into();
                                 let kept = match carried {
                                     Carried::Exact => {
-                                        // The use's claim reads the edge's curve and the
-                                        // face's surface near it: both images' reach.
-                                        // A pole's use reads the surface at its point.
                                         let reach = || {
-                                            let near = match &u.geom {
-                                                UseGeom::Point(p) => {
-                                                    f.surface.point(*p).to_vec().length()
-                                                }
-                                                UseGeom::Pcurve { .. } => {
-                                                    edge_reach(self.t.edges.get(u.edge)?)?
-                                                }
-                                            };
-                                            // The surface's points at the use lie within
-                                            // the use's bound of the curve.
-                                            let off = u
-                                                .bound
-                                                .as_deref()
-                                                .map_or(0.0, |r| r.acc.length().mm());
-                                            let points = (near + off) * (1.0 + gamma(1.0));
+                                            let points = near()?;
                                             Some(Reach {
-                                                at: surface_reach(&f.surface, points)?,
+                                                at: reach_of(points)?,
                                                 own: surface_own(&f.surface, a, points)?,
                                             })
                                         };
@@ -1367,6 +1563,19 @@ impl Draft {
                                     if !kept.covers {
                                         bound = Some(raised(bound, gap, entity)?);
                                     }
+                                }
+                                let open = |r: Option<&Arc<Recorded>>| {
+                                    states(r)
+                                        && r.is_some_and(|r| {
+                                            !matches!(r.basis, Basis::Certified(_))
+                                        })
+                                };
+                                if let Some(r) = looked
+                                    && (open(bound.as_ref()) || open(image.accuracy.as_ref()))
+                                {
+                                    let gap = (seen_gap(&surface, &geom, &image.shape), r);
+                                    bound = bounds.seen(bound, u.bound.as_ref(), gap, entity)?;
+                                    seen.entry(u.edge).or_default().push(gap);
                                 }
                                 let mut out = EdgeUse::new(u.edge, u.sense, geom);
                                 out.bound = bound;
@@ -1421,7 +1630,7 @@ impl Draft {
             for (v, t) in g.ends.into_iter().zip([interval.min(), interval.max()]) {
                 let found = vertices.binary_search_by_key(&v, |x| x.0).ok();
                 if open.binary_search(&v).is_ok()
-                    && let Some((_, point, _)) = found.and_then(|i| vertices.get(i))
+                    && let Some((_, point, ..)) = found.and_then(|i| vertices.get(i))
                 {
                     let gap = vertex_curve_gap(*point, curve, t)
                         .map_err(|_| TransformError::Overflow { entity: v.into() })?;
@@ -1430,7 +1639,7 @@ impl Draft {
                 }
             }
         }
-        for (id, _, accuracy) in &mut vertices {
+        for (id, _, accuracy, _) in &mut vertices {
             if let Some(&gap) = gaps.get(id)
                 && (accuracy.is_some() || gap > zone.mm())
             {
@@ -1457,6 +1666,16 @@ impl Draft {
             }
         }
 
+        // An edge's record is its curve's distance from its faces, which a lift is no nearer than. It
+        // takes the rounding of its own length alone, whatever its uses record, and gets no first
+        // record from a use.
+        for e in edges.iter_mut().filter(|e| e.accuracy.is_some()) {
+            for &gap in seen.get(&e.id).into_iter().flatten() {
+                let was = self.t.edges.get(e.id).and_then(|g| g.accuracy.as_ref());
+                e.accuracy = bounds.seen(e.accuracy.take(), was, gap, e.id.into())?;
+            }
+        }
+
         // The figures of what was left out, of the whole body.
         let removed = match &self.t.left_out {
             Some(left) if patch.is_none() => (left.removed.iter().enumerate())
@@ -1471,11 +1690,25 @@ impl Draft {
         // What the draft did to the shape at each contact before this map, read before it is written.
         let edits = self.contact_edits(zone.mm());
 
+        // How large the numbers are that the images are made of, and which edges were too short with them.
+        let [x, y, z] = crate::check::farthest_vertex(&self.t);
+        let axes =
+            [(x, Vec3::X), (y, Vec3::Y), (z, Vec3::Z)].map(|(most, n)| a.apply_vec(n) * most);
+        // on each axis, the largest of the four terms an image's coordinate is the sum of
+        let terms = axes
+            .into_iter()
+            .chain([a.apply(Point3::ORIGIN).to_vec()])
+            .fold([0.0_f64; 3], |[x, y, z], v| {
+                [x.max(v.x.abs()), y.max(v.y.abs()), z.max(v.z.abs())]
+            });
+        let before = self.short_before(doc.resolution());
+
         // Write them, through the writes that log each record and reset its cells.
-        for (id, point, accuracy) in vertices {
+        for (id, point, accuracy, runs) in vertices {
             if let Some(v) = self.vertex_mut(id) {
                 v.point = point;
                 v.accuracy = accuracy;
+                v.set_crossing_runs(runs);
             }
         }
         for e in edges {
@@ -1494,6 +1727,7 @@ impl Draft {
             self.put_face(id, record);
         }
         self.move_left_out(a, removed, &bounds, &edits, patch);
+        self.record_rounding_of_map(&before, terms, doc.resolution());
         Ok(())
     }
 
@@ -1743,7 +1977,7 @@ pub(super) fn use_image(
 /// `pcurve_of`) where the map shifts the 3-D curve's parameter, the image surface has no
 /// chart, `uv` has a shear or an offset (a plane under a map that is not a similarity), or a
 /// plane's pcurve is held in another frame than the face's, as a placement before this one that
-/// kept the pcurve leaves it (row PF7850).
+/// kept the pcurve leaves it, and the map is not a similarity (rows PF7850, PF12856).
 fn on_chart_image(
     on: &OnChart,
     surface: &Surface,
@@ -1765,10 +1999,15 @@ fn on_chart_image(
     let Some((frame, handedness)) = on.chart().frame().transformed(a) else {
         return Ok(None);
     };
-    if matches!(surface, Surface::Plane(_)) && frame != *chart.frame() {
+    let even = || square_and_even(&[a.x_axis(), a.y_axis(), a.z_axis()]);
+    if matches!(surface, Surface::Plane(_)) && frame != *chart.frame() && !even() {
         // Even equal scales in the image plane say nothing about
         // a shear along its normal acting on the earlier frame.
         // Rebuild on the placed plane from the actual moved edge.
+        // A similarity scales every plane alike, so the curve and its
+        // frame go together. Rebuilt it could be refused: an arc that
+        // stands off the plane within the edge's bound, as where a hole
+        // touches a side, has no closed form there.
         return Ok(None);
     }
     let sense = match handedness {
@@ -1902,11 +2141,46 @@ fn mapped(curve: &Curve2, uv: &UvMap, domain: &UvDomain) -> Option<Curve2> {
         // homogeneous points are multiplied as they are (`NurbsCurve::scaled`), so the image
         // is the old pcurve's to one rounding of each coefficient, and exact, bit for bit,
         // where the scales are signed powers of two ([`exact_uv`]).
-        Curve2::Nurbs(n) if [cu, cv] == [0.0; 2] => {
-            n.scaled([p, s]).map(Arc::new).map(Curve2::Nurbs)
-        }
+        Curve2::Nurbs(n) if [cu, cv] == [0.0; 2] => scaled_trim(n, [p, s], exact_uv(uv))
+            .map(Arc::new)
+            .map(Curve2::Nurbs),
         _ => None,
     }
+}
+
+/// A rounded change of parameter can scale Cartesian points and homogeneous
+/// numerators to a pair that neither of the two record encodings represents.
+/// Preserve the evaluated rational polynomial (all numerators and weights)
+/// and derive the Cartesian cache only if neither encoding is exact.
+fn scaled_trim(
+    net: &scx_nurbs::NurbsCurve<2>,
+    factors: [f64; 2],
+    exact: bool,
+) -> Option<scx_nurbs::NurbsCurve<2>> {
+    let image = net.scaled(factors)?;
+    if !exact && let (Some(w), Some(h)) = (image.weights(), image.weighted_points()) {
+        let pairs = h.iter().zip(w).zip(image.points());
+        let cartesian = pairs.clone().all(|((q, t), a)| {
+            a.iter()
+                .zip(q)
+                .all(|(x, y)| (x * t).to_bits() == y.to_bits())
+        });
+        if !cartesian
+            && !pairs.clone().all(|((q, t), a)| {
+                a.iter()
+                    .zip(q)
+                    .all(|(x, y)| (y / t).to_bits() == x.to_bits())
+            })
+        {
+            return scx_nurbs::NurbsCurve::from_homogeneous(
+                image.knot_vector().clone(),
+                h.to_vec(),
+                w.to_vec(),
+            )
+            .ok();
+        }
+    }
+    Some(image)
 }
 
 /// The arcs of the new surface's angle direction, where the map scales that coordinate by
@@ -2195,6 +2469,39 @@ mod turned_over {
     use scx_num::frame::Frame;
     use scx_nurbs_surface::ParamAxis;
     use scx_surface::Plane;
+
+    #[test]
+    fn rounded_trim_preserves_numerators_and_recovers_a_single_encoding() {
+        use scx_nurbs::{KnotVector, NurbsCurve};
+        let net = NurbsCurve::new(
+            KnotVector::new(1, vec![0., 0., 1., 1.]).unwrap(),
+            vec![[0.9, 0.1], [1.1, 0.7]],
+            Some(vec![0.3, 0.7]),
+        )
+        .unwrap();
+        let scale = [1.25, 0.75];
+        let raw = net.scaled(scale).unwrap();
+        let a = raw.points()[0][0];
+        let q = raw.weighted_points().unwrap()[0][0];
+        assert_ne!((a * 0.3).to_bits(), q.to_bits());
+        assert_ne!((q / 0.3).to_bits(), a.to_bits());
+        let mapped = scaled_trim(&net, scale, false).unwrap();
+        assert_eq!(mapped.knot_vector(), net.knot_vector());
+        assert_eq!(mapped.weights(), raw.weights());
+        assert_eq!(mapped.weighted_points(), raw.weighted_points());
+        for ((h, w), point) in mapped
+            .weighted_points()
+            .unwrap()
+            .iter()
+            .zip(mapped.weights().unwrap())
+            .zip(mapped.points())
+        {
+            assert_eq!(h.map(|q| (q / w).to_bits()), point.map(f64::to_bits));
+        }
+        let mirror = [-2., 0.5];
+        assert_eq!(scaled_trim(&net, mirror, true), net.scaled(mirror));
+        assert_eq!(scaled_trim(&net, [1., 1.], false).unwrap(), net);
+    }
 
     /// A face turned over along `v`: `(u, v) -> (u, -v)`, the map a reversed plane gives.
     fn turned() -> UvMap {
@@ -2535,5 +2842,109 @@ mod tests {
                 r.lin
             );
         }
+    }
+
+    /// Whether a map turns a body inside out is told at every size (#1460): diag(-k, k, k) does,
+    /// diag(k, k, k) doesn't, nor with both turned off the axes.
+    #[test]
+    fn a_mirror_is_one_at_any_size() {
+        let turn = Affine::rotation(Point3::ORIGIN, Vec3::new(0.3, -0.5, 0.8), 0.74)
+            .unwrap_or(Affine::IDENTITY);
+        assert_ne!(turn, Affine::IDENTITY);
+        let map = |x: f64, k: f64| {
+            Affine::from_axes(
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(0.0, k, 0.0),
+                Vec3::new(0.0, 0.0, k),
+                Point3::ORIGIN,
+            )
+        };
+        let mut wrong = Vec::new();
+        for e in -150..=150 {
+            let k = fmath::powi(10.0, e);
+            for (what, x) in [("mirror", -k), ("scale", k)] {
+                let a = map(x, k);
+                for (how, a) in [("", a), (" turned", turn * a)] {
+                    if mirrors(&a) != (x < 0.0) {
+                        wrong.push(format!("{what}{how} 1e{e}"));
+                    }
+                }
+            }
+            // two that lean, of determinant -3 and 3 times the size's cube
+            for (x, y, want) in [
+                ([1.0, 2.0], [2.0, 1.0], true),
+                ([2.0, 1.0], [1.0, 2.0], false),
+            ] {
+                let [x, y] = [x, y].map(|[a, b]| Vec3::new(a, b, 0.0) * k);
+                let a = Affine::from_axes(x, y, Vec3::Z * k, Point3::ORIGIN);
+                for (how, a) in [("", a), (" turned", turn * a)] {
+                    if mirrors(&a) != want {
+                        wrong.push(format!("leaning, {want}{how} 1e{e}"));
+                    }
+                }
+            }
+        }
+        // each axis at a size of its own, the axes' images square to each other
+        let sizes = [1e-150, 1e-75, 1.0, 1e75, 1e150];
+        for x in sizes {
+            for y in sizes {
+                for z in sizes {
+                    for sign in [-1.0, 1.0] {
+                        let [p, q, r] = [turn.x_axis(), turn.y_axis(), turn.z_axis()];
+                        let even = Affine::from_axes(
+                            Vec3::X * (sign * x),
+                            Vec3::Y * y,
+                            Vec3::Z * z,
+                            Point3::ORIGIN,
+                        );
+                        let turned =
+                            Affine::from_axes(p * (sign * x), q * y, r * z, Point3::ORIGIN);
+                        for (how, a) in [("", even), (" turned", turned)] {
+                            if mirrors(&a) != (sign < 0.0) {
+                                wrong.push(format!("{sign} {x:e} {y:e} {z:e}{how}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:?}", wrong.len());
+    }
+
+    /// Scales that differ after a turn: every image has its large entry in one row, and the
+    /// products vanish where the other two rows are small enough. Each such map is refused as not
+    /// proved regular before a mirror is asked for, and of those that pass each is told right.
+    #[test]
+    fn a_mirror_that_stretches_after_a_turn_is_told_or_refused() {
+        let turn = Affine::rotation(Point3::ORIGIN, Vec3::new(0.3, -0.5, 0.8), 0.74)
+            .unwrap_or(Affine::IDENTITY);
+        assert_ne!(turn, Affine::IDENTITY);
+        let after = |[x, y, z]: [f64; 3]| {
+            Affine::from_axes(Vec3::X * x, Vec3::Y * y, Vec3::Z * z, Point3::ORIGIN) * turn
+        };
+        assert!(!after([-1e150, 1e-150, 1e-150]).is_regular(0.0).is_yes());
+        let (mut told, mut refused) = (0, 0);
+        for i in 0..=165 {
+            for j in 0..=165 {
+                // the small rows down to 1e-330 of the large one
+                let small = [i, j].map(|e| fmath::powi(10.0, 150 - 2 * e));
+                for large in 0..3 {
+                    for sign in [-1.0, 1.0] {
+                        let mut rows = [0.0; 3];
+                        rows[(large + 1) % 3] = small[1];
+                        rows[(large + 2) % 3] = small[0];
+                        rows[large] = sign * 1e150;
+                        let a = after(rows);
+                        if a.is_regular(0.0).is_yes() {
+                            told += 1;
+                            assert_eq!(mirrors(&a), sign < 0.0, "{rows:?}");
+                        } else {
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(told > 50_000 && refused > 50_000, "{told} {refused}");
     }
 }

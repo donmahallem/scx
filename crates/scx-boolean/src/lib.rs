@@ -48,6 +48,7 @@
 
 mod analytics;
 mod ball_ring;
+mod ball_wall;
 mod band;
 mod boolean;
 mod build;
@@ -58,6 +59,7 @@ mod clearance;
 mod contact;
 mod coplanar_circles;
 mod corner_crossing;
+mod corner_strip;
 mod covered;
 mod crescent;
 pub mod curve_sweep;
@@ -66,6 +68,8 @@ mod error;
 mod faceface;
 mod filled;
 mod film;
+mod fitted_touch;
+mod flat_dip;
 mod foot_along;
 mod footprint;
 mod geom;
@@ -85,12 +89,17 @@ mod merge;
 mod mouth;
 mod nary;
 mod near_touch;
+mod net_contact;
+mod node_runs;
 mod one_crossing;
 mod one_sphere;
 mod one_touch;
 mod over_seam;
 mod own_crossing;
 mod pairs;
+mod passing_edge;
+mod past_rim;
+mod pieces;
 mod pinch;
 mod planar;
 mod plane_lens;
@@ -106,7 +115,9 @@ mod rejoin;
 mod removed;
 mod returning;
 mod rim_crossings;
+mod rim_section;
 mod rim_touch;
+mod round_start;
 mod sampled;
 mod seam_strip;
 mod section;
@@ -118,7 +129,9 @@ mod strip_crossing;
 mod tangent_along;
 mod tangent_ball;
 mod tangent_wall;
+mod three_spindles;
 mod together;
+mod touch_place;
 mod trim;
 mod trim_dropped;
 mod twin_faces;
@@ -128,7 +141,7 @@ mod witness;
 
 pub use analytics::{
     ReadRepaired, Repair, analytic_reading, poles_stay, repaired, with_analytics,
-    with_analytics_repaired,
+    with_analytics_repaired, with_flat_nets, with_nets, with_rounds,
 };
 pub use boolean::{
     BooleanOp, Failed, NoItems, boolean, boolean_marked, boolean_proved, boolean_with, combine,
@@ -150,7 +163,7 @@ pub use planar::{PlanarFaceOn, PlanarOp, planar, planar_faces_on};
 pub use section::{
     SectionRefusal, SectionUnsupported, face_section, plane_section_regions, section,
 };
-pub use split::{Sides, SplitRefusal, SplitUnsupported, Tool, split};
+pub use split::{Sides, SplitRefusal, SplitUnsupported, Tool, split, split_carried};
 pub use split_faces::split_faces;
 pub use trim::{TrimRefusal, split_sheet, trim, trim_by, trim_to};
 pub use trim_dropped::{DroppedRefusal, DroppedUnsupported, Source, trim_by_dropped_curves};

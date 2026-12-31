@@ -41,7 +41,8 @@
 //!    opposite senses about their normals; a walk from the shell's first face turns the
 //!    faces that disagree (an odd cycle is [`BuildError::NotOrientable`]). A solid's shell
 //!    then needs a positive certified volume sign for the region it bounds; a negative one
-//!    turns the whole shell ([`Note::TurnedShell`]). Sheets take parity alone.
+//!    turns the whole shell ([`Note::TurnedShell`]), but where it is the hollow of another closed
+//!    shell of a surface model (module `hollows`). Sheets take parity alone.
 //!
 //! The import check (`scx_check::check` under `Scope::Import`) is the caller's last step, after
 //! [`sew`] where the body was assembled face by face.
@@ -52,8 +53,9 @@ use std::sync::Arc;
 use scx_brep::op::{Cx, Scratch};
 use scx_brep::{
     Brep, Document, Draft, EdgeGeom, EdgeId, EdgeShape, Entity, EntityChanges, FaceId, FaceRecord,
-    FaceSide, Fin, FitCause, Given, OnSurface, Origin, PcurveWriteError, RegionId, ShellId,
-    ShellRecord, Tracked, UseProof, VertexId, VertexRecord, Written, pcurve,
+    FaceSide, Fin, FinishCause, FitCause, Given, Located, Locus, OnSurface, Origin,
+    PcurveWriteError, RegionId, ShellId, ShellRecord, Tracked, UseProof, VertexId, VertexRecord,
+    Written, pcurve,
 };
 use scx_curve::{Curve, Curve2, Line, Line2};
 use scx_mass::{Sign, resolved_sign};
@@ -78,8 +80,10 @@ use scx_surface::{
 };
 
 use crate::import::{BuildError, GeomCause, Note, Recognition, Waits};
+use crate::places::{FaceOrigin, Made};
 use crate::{GapKind, ProvedTo, Raise, ShellRole, SolidOrSheet, Uncertainty};
 mod extend;
+mod hollows;
 mod ids;
 mod onto_seam;
 mod passes;
@@ -179,6 +183,7 @@ pub(crate) use seam::{one_ball, pole_points, seam_has_room};
 mod tests;
 mod touching;
 mod walls;
+mod wide;
 
 type Result<T> = core::result::Result<T, BuildError>;
 
@@ -469,6 +474,10 @@ pub struct Assembled {
     /// Each edge kept though its gap is past the body's size and the file's uncertainty, its
     /// faces being on one surface (row PF9173): the body's refusal if its check is not clean.
     pub kept_on_one: Vec<BuildError>,
+    /// Each edge of a solid kept though its gap is past a thousandth of the body's size and the
+    /// file's uncertainty (#3236, [`wide`], [`Note::WideGap`]): the body's refusal if its check is
+    /// not clean.
+    pub kept_wide: Vec<BuildError>,
     /// Each solid shell of the source written in pieces that touch along a line and built as
     /// a lump each (row PF2514): its key and a face of each piece. The build joins the
     /// pieces' copies of the line and refuses the shell (`ShellNotConnected`) unless that
@@ -478,6 +487,12 @@ pub struct Assembled {
     /// ([`Owed::StepEdgeGap`], [`Assembler::under`]): a build so made that is refused, or
     /// whose check finds a fault, is made again with every gap proved.
     pub left_to_fit: bool,
+    /// Where each face left out with its number kept was listed ([`Assembler::number_unused`]):
+    /// the face before it, `None` where it was the first. In the order of the ids.
+    pub unused_numbers: Vec<Option<FaceId>>,
+    /// Which of the faces given each face of the body came of: one for each it has a share of. A
+    /// piece or wall is told from the face itself, which [`faces`](Self::faces) does not say.
+    pub origins: Vec<FaceOrigin>,
 }
 
 /// An edge as the build holds it.
@@ -497,6 +512,8 @@ struct EdgeIn {
 /// A face as the build holds it.
 struct FaceIn {
     entity: u64,
+    /// The face given that it came of, by its place among them, and how.
+    of: (usize, Made),
     /// Its shell, by index in the body's shells.
     shell: usize,
     surface: Surface,
@@ -538,6 +555,12 @@ pub struct Assembler<'a> {
     against: BTreeSet<usize>,
     /// The faces the seam pass turned over ([`seam`]): none is turned a second time.
     turned_over: BTreeSet<usize>,
+    /// The faces whose sphere the seam pass turned to put a pole inside one of their loops
+    /// ([`seam`]), each with its sphere before: none is turned so a second time.
+    seated: BTreeMap<usize, Surface>,
+    /// Whether the body is a surface model's whose closed shells may be hollows of each other
+    /// ([`hollows`]).
+    of_model: bool,
     shells: Vec<ShellSpec>,
     draft: Draft,
     vertices: ids::Vertices,
@@ -575,6 +598,8 @@ pub struct Assembler<'a> {
     kept_past: Option<BuildError>,
     /// The edges kept as their faces are on one surface ([`Assembled::kept_on_one`]).
     kept_on_one: Vec<BuildError>,
+    /// The edges of a solid kept with a wide gap ([`Assembled::kept_wide`]).
+    kept_wide: Vec<BuildError>,
     /// Each solid shell built as pieces ([`pieces`]): its entity and the index in `faces` of
     /// a face of each piece.
     split: Vec<(u64, Vec<usize>)>,
@@ -591,6 +616,10 @@ pub struct Assembler<'a> {
     neighbours: seam::Neighbours,
     /// The faces whose one rim the seam pass turned, by index: each is turned once.
     turned_rims: BTreeSet<usize>,
+    /// How many faces were given before each one left out ([`Self::number_unused`]).
+    unused_numbers: Vec<usize>,
+    /// How many faces were given.
+    given: usize,
 }
 
 /// A piece of an edge split at a pole it passes off it, on a sphere face: the sphere's
@@ -622,6 +651,7 @@ struct Fit<'a> {
 
 /// The shells of each plan shell: the shell on the side its faces point out to, and the one
 /// on the other side.
+#[derive(Clone, Copy)]
 struct ShellPair {
     out: ShellId,
     inside: ShellId,
@@ -659,6 +689,8 @@ impl<'a> Assembler<'a> {
             reoriented: BTreeSet::new(),
             against: BTreeSet::new(),
             turned_over: BTreeSet::new(),
+            seated: BTreeMap::new(),
+            of_model: false,
             shells,
             draft: Draft::new(),
             vertices: ids::Vertices::default(),
@@ -682,8 +714,11 @@ impl<'a> Assembler<'a> {
             meridians: Vec::new(),
             neighbours: seam::Neighbours::default(),
             turned_rims: BTreeSet::new(),
+            unused_numbers: Vec::new(),
+            given: 0,
             kept_past: None,
             kept_on_one: Vec::new(),
+            kept_wide: Vec::new(),
             split: Vec::new(),
             body: None,
         }
@@ -691,10 +726,39 @@ impl<'a> Assembler<'a> {
 
     /// This assembly with its forked sites under `proofs` (row SD147): under Defer and
     /// Sample an edge's gap from a spline or procedural face (row PF5824) is left to its
-    /// fitted pcurve ([`Owed::StepEdgeGap`], [`Self::gaps`]), whose bound is deferred too
-    /// (row PF2830).
+    /// fitted pcurve ([`Owed::StepEdgeGap`]), whose bound is deferred too
+    /// (row PF2830). The record of each such edge says so ([`scx_brep::op::deferred`]). An
+    /// assembly is made under [`Proofs::Prove`] until this is asked.
+    ///
+    /// **Under Sample or Defer the fit and the import check can both miss a gap.** An edge may stand
+    /// off its face by more than the zone along a stretch neither looks at: the assembly is then made
+    /// and the check ([`scx_check::check_proved`] at `Scope::Import`, with [`Assembled::proofs`])
+    /// has an empty list. Keep the recorded debts and the check's `unchecked` and `undecided` with
+    /// the body. Where proof is needed, check under [`Proofs::Prove`] and ask for
+    /// [`is_proved`](scx_check::Findings::is_proved), and assemble again under Prove where that
+    /// finds a gap.
+    ///
+    /// To do as [`build`](crate::build) does: where [`finish`](Self::finish) fails for any cause but
+    /// a stop, or the check's list is not empty, and a face is a spline's or a procedural surface's
+    /// ([`Self::has_spline_face`], asked before `finish` takes the assembly), give the same
+    /// vertices, edges and faces once to a new assembly under Prove and take what that gives. This
+    /// catches many edges that stand off their faces; it does not certify the body. For both tries:
+    /// - a stop already set ends it, and no second try begins;
+    /// - both draw on one budget ([`Self::finish_on`]), the second on what the first left;
+    /// - a mark of the scratch ([`scx_brep::op::Scratch::owed_mark`]) is taken before each, the
+    ///   notes of a try that is dropped are taken out ([`scx_brep::op::Scratch::take_owed`]), and
+    ///   those of the body kept are settled on it ([`scx_brep::op::settle`]).
+    ///
+    /// Under Sample a solid's shell, with or without such a face, also keeps the sides it was given
+    /// on an estimate of its volume, and where the sign of the volume stays undecided (row PF4357);
+    /// under Prove that sign is certified. The debt, [`Owed::SolidFacesOut`], is noted in the
+    /// scratch of the context given to [`finish`](Self::finish), not yet on the body:
+    /// [`scx_brep::op::settle`] puts it there and gives its warning. Under
+    /// Defer it is certified too, unless the context given to [`finish`](Self::finish) is itself
+    /// under Sample: give the context's own proofs here, or Prove. A caller who does not know which
+    /// way its faces point, or asks it of [`Note::TurnedShell`], assembles under Prove.
     #[must_use]
-    pub(crate) const fn under(mut self, proofs: Proofs) -> Self {
+    pub const fn under(mut self, proofs: Proofs) -> Self {
         self.mode = proofs;
         self
     }
@@ -713,8 +777,11 @@ impl<'a> Assembler<'a> {
     }
 
     /// Whether a face of the body is a spline's or a procedural surface's (where
-    /// [`Self::gaps`] leaves an edge's gap to the fit under Defer and Sample, row PF5824).
-    pub(crate) fn has_spline_face(&self) -> bool {
+    /// [`Self::under`] Defer and Sample leaves an edge's gap to the fit, row PF5824). It asks the
+    /// kinds of the faces alone. Whether a gap was left so is [`Assembled::left_to_fit`], which only
+    /// a body made can say.
+    #[must_use]
+    pub fn has_spline_face(&self) -> bool {
         self.faces
             .iter()
             .any(|f| matches!(f.surface, Surface::Nurbs(_) | Surface::Procedural(_)))
@@ -1191,6 +1258,51 @@ impl<'a> Assembler<'a> {
         }
     }
 
+    /// Takes back the shells `gone`, by index, whose every face the caller has left out: a shell
+    /// without a face bounds nothing. The faces given keep their shells.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::Exhausted`] and [`BuildError::Cancelled`]: every shell and every face is
+    /// charged first. Without a shell to take back nothing is.
+    pub(crate) fn leave_out_shells(
+        &mut self,
+        gone: &BTreeSet<usize>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<()> {
+        if gone.is_empty() {
+            return Ok(());
+        }
+        stop.check().map_err(|_| BuildError::Cancelled)?;
+        let work = self.shells.len().saturating_add(self.faces.len());
+        budget.charge(work as u64).map_err(BuildError::Exhausted)?;
+        // Each shell's place among those that stay, by its place now.
+        let mut places = Vec::with_capacity(self.shells.len());
+        let mut kept = Vec::with_capacity(self.shells.len());
+        for (k, shell) in core::mem::take(&mut self.shells).into_iter().enumerate() {
+            crate::geom::poll(k, stop).map_err(|_| BuildError::Cancelled)?;
+            places.push(kept.len());
+            if !gone.contains(&k) {
+                kept.push(shell);
+            }
+        }
+        self.shells = kept;
+        for (k, f) in self.faces.iter_mut().enumerate() {
+            crate::geom::poll(k, stop).map_err(|_| BuildError::Cancelled)?;
+            if let Some(&place) = places.get(f.shell) {
+                f.shell = place;
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts a face the caller leaves out here, so that the faces given after it keep the
+    /// numbers they have with it ([`Built::face_numbers`](crate::Built::face_numbers)).
+    pub fn number_unused(&mut self) {
+        self.unused_numbers.push(self.faces.len());
+    }
+
     /// The face `spec` gives: its outer bound first where the source marks one. Face by face,
     /// this closes the face: the next face's vertices and edges are its own.
     pub fn add_face(&mut self, spec: FaceSpec) {
@@ -1234,6 +1346,7 @@ impl<'a> Assembler<'a> {
         }
         self.faces.push(FaceIn {
             entity,
+            of: (self.given, Made::Itself),
             shell,
             surface,
             natural,
@@ -1243,6 +1356,7 @@ impl<'a> Assembler<'a> {
             given,
             id: None,
         });
+        self.given += 1;
         if self.join.is_some() {
             // A face of its own: nothing of the others' edges and vertices is shared.
             self.vertex_at.clear();
@@ -1364,6 +1478,9 @@ impl<'a> Assembler<'a> {
         if let Some(e) = self.held.take() {
             return Err(e);
         }
+        // The list of where each face came of.
+        cx.stop.check().map_err(|_| BuildError::Cancelled)?;
+        (budget.charge(self.faces.len() as u64)).map_err(BuildError::Exhausted)?;
         let parts = Assembled {
             recognized: self.recognized,
             raised: self.raised,
@@ -1388,6 +1505,7 @@ impl<'a> Assembler<'a> {
             proofs: self.proofs,
             kept_past: self.kept_past,
             kept_on_one: self.kept_on_one,
+            kept_wide: self.kept_wide,
             pieces: self
                 .split
                 .iter()
@@ -1400,6 +1518,17 @@ impl<'a> Assembler<'a> {
                 })
                 .collect(),
             left_to_fit: self.left_to_fit,
+            unused_numbers: self
+                .unused_numbers
+                .iter()
+                .map(|&n| self.faces.get(n.checked_sub(1)?)?.id)
+                .collect(),
+            origins: (self.faces.iter())
+                .filter_map(|f| {
+                    let (place, made) = f.of;
+                    f.id.map(|face| FaceOrigin { place, made, face })
+                })
+                .collect(),
         };
         Ok((body, parts))
     }
@@ -1684,6 +1813,8 @@ impl<'a> Assembler<'a> {
         let size = self.size();
         // Each edge whose gap past the zone is now its accuracy, with that accuracy.
         let mut recorded: Vec<(EdgeId, f64)> = Vec::new();
+        // The shortest edge of each face at an edge with a wide gap ([`wide`]).
+        let mut shortest = BTreeMap::new();
         for (((entity, id, curve, interval, owed), per), owe) in
             edges.into_iter().zip(found).zip(owes)
         {
@@ -1694,7 +1825,8 @@ impl<'a> Assembler<'a> {
             // Only a raise: a gap within the file's stated uncertainty is the accuracy the file
             // asserts of every entity, not a hidden one (row PF2029). Such a gap is kept, and
             // refuses the body only if its edges then coincide (row PF2063). So is a raise between
-            // faces on one surface, which covers no band (row PF9173).
+            // faces on one surface, which covers no band (row PF9173), and one up to a fiftieth of
+            // a solid's size between faces that come together there (#3236, [`wide`]).
             if let (Some(gap), Some(size)) = (worst, size)
                 && gap * MAX_ACCURACY_RATIO > size
             {
@@ -1710,6 +1842,21 @@ impl<'a> Assembler<'a> {
                     && self.meet_on_one_surface(faces, (&curve, interval), gap)
                 {
                     self.kept_on_one.push(past);
+                } else if gap > allowance
+                    && self.keeps_wide(
+                        &per,
+                        (&curve, interval),
+                        [gap, size],
+                        &mut shortest,
+                        (&mut *budget, stop),
+                    )?
+                {
+                    self.kept_wide.push(past);
+                    self.notes.push(Note::WideGap {
+                        edge: entity,
+                        gap,
+                        size,
+                    });
                 } else if gap > allowance {
                     self.held.get_or_insert(past);
                 } else {
@@ -2656,6 +2803,7 @@ impl<'a> Assembler<'a> {
         if !self.shells.iter().any(counted) {
             return;
         }
+        self.of_model = self.shells.iter().any(|s| s.role == ShellRole::Model);
         // perf: each surface model's build pays this pass (one count over its faces' uses),
         // measured in 88 "PF3605 + PF3606 as built".
         let mut open = vec![false; self.shells.len()];
@@ -3046,6 +3194,19 @@ impl<'a> Assembler<'a> {
         Ok(())
     }
 
+    /// A finish's refusal with the file's face it is at: the first face `cause` names that one of
+    /// the file's was made as (the pin's `name_record_face`).
+    fn unfinished(&self, cause: FinishCause) -> BuildError {
+        let named = cause.loci().into_iter().find_map(|l| match l {
+            Locus::Entity(Entity::Face(id)) => {
+                let f = self.faces.iter().find(|f| f.id == Some(id))?;
+                Some(f.entity)
+            }
+            _ => None,
+        });
+        BuildError::Unfinished { face: named, cause }
+    }
+
     fn finish_draft(
         &mut self,
         shells: &[ShellPair],
@@ -3059,7 +3220,7 @@ impl<'a> Assembler<'a> {
         // second finish checks the result.
         let (body, _) = draft
             .finish_unoriented(self.doc)
-            .map_err(|u| BuildError::Unfinished(u.cause))?;
+            .map_err(|u| self.unfinished(u.cause))?;
         let mut turn = Vec::new();
         let premised: BTreeSet<usize> = self
             .neighbours
@@ -3119,7 +3280,44 @@ impl<'a> Assembler<'a> {
         if let Some((rim, beside)) = unsettled {
             return Err(self.contradicted(rim, beside));
         }
-        if turn.is_empty() {
+        // A surface model's closed shells are placed by the way the file has them face, and a
+        // hollow faces the right way as it is.
+        let closed: Vec<hollows::Closed> = if self.of_model {
+            let of_model = |k: usize| {
+                let role = self.shells.get(k).map(|s| s.role);
+                matches!(role, Some(ShellRole::Outer | ShellRole::Model))
+            };
+            let closed = shells.iter().enumerate().filter(|&(k, _)| of_model(k));
+            closed
+                .map(|(plan, &pair)| hollows::Closed {
+                    plan,
+                    pair,
+                    inward: turn.binary_search(&plan).is_ok(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let places = hollows::places(&body, &closed, budget, cx)?;
+        let entity = |i: usize| closed.get(i).map(|s| self.shell_entity(s.plan));
+        let mut hollow = BTreeSet::new();
+        let mut within = Vec::new();
+        for (s, &place) in closed.iter().zip(&places) {
+            match place {
+                hollows::Place::HollowOf(_) => {
+                    hollow.insert(s.plan);
+                }
+                hollows::Place::Untold(around, why) => within.push(Note::ClosedShellWithin {
+                    shell: self.shell_entity(s.plan),
+                    around: around.and_then(entity),
+                    why,
+                }),
+                hollows::Place::Apart | hollows::Place::LooseIn(_) => {}
+            }
+        }
+        self.notes.extend(within);
+        turn.retain(|k| !hollow.contains(k));
+        if turn.is_empty() && hollow.is_empty() {
             return Ok(body);
         }
         let mut draft = body.into_draft();
@@ -3149,9 +3347,11 @@ impl<'a> Assembler<'a> {
                 }
             }
         }
+        let faces = self.faces.iter().filter_map(|f| Some((f.shell, f.id?)));
+        hollows::write(&mut draft, &closed, &places, faces);
         let (body, _) = draft
             .finish(self.doc)
-            .map_err(|u| BuildError::Unfinished(u.cause))?;
+            .map_err(|u| self.unfinished(u.cause))?;
         Ok(body)
     }
 }
@@ -3542,6 +3742,9 @@ pub fn sew_on(
             sheet_face.get(&from).map(|&e| (e, id))
         })
         .collect();
+    crate::places::pay_followed(&sewn.done.changes.faces, &parts.origins, cx.stop, work)?;
+    parts.origins = crate::places::followed(&sewn.done.changes.faces, &parts.origins);
+    (parts.origins).retain(|o| sewn.done.body.face(o.face).is_some());
     // Each face made its own edges and vertices (a source entity once per face that uses it),
     // which the stitch joined, cut and kept: each is followed to the result's.
     parts.edges = through(

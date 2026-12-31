@@ -49,12 +49,16 @@
 //! read from turns there too, by the rail's share of its turn from section to section
 //! ([`turned_sections`], [`rails`](super::rails)). Asked of the sections, before any
 //! skin is measured, and only of a loft with free ends that is written as several faces: an open
-//! sheet, one face, runs smooth. A smooth rail drawn as a polyline turns at every vertex, so a turn
+//! sheet, one face, runs smooth. Where it goes round with its one rail its rows turn the corner all the
+//! same, and stations beside it keep the face as near to it as the tolerance ([`rounds_off`]): a rail in a
+//! flat sheet lies on it however far the sheet bows aside. A smooth rail drawn as a polyline turns at every vertex, so a turn
 //! that the bend of the chords beside it explains, or that is too slight for the tolerance to show, is
 //! run through smooth ([`drawn_corner`]). A corner cut by a step that the tolerance hides is the whole
 //! corner, not one part at each joint ([`walked`]); a section on a step it shows is refused by name
 //! ([`wide_step`]), as neither of the step's corners has a section across it (PF11335). Where the chords
 //! may be a bend's or a corner's, the loft runs smooth and says so ([`smooth_corners`]).
+//! Where the rail turns between two sections, sections are laid in first
+//! ([`rail_turns`](super::rail_turns)).
 //!
 //! **Beside a rail's corner elsewhere.** The skin runs smooth through a station where a rail turns
 //! a corner, and bows off the rail on both sides of it by about the turn times
@@ -102,9 +106,12 @@ use super::build::{
 use super::error::{LoftDefect, LoftError, LoftRefusal};
 use super::free::GAUSS_8;
 use super::grid::Flat;
+use super::parted::parted;
 use super::passes::passes;
+use super::rail_turns::Rows;
 use super::rolled::Corner;
 use super::section::Section;
+use super::slab::chord_lengths;
 use crate::Made;
 use crate::error::MakeError;
 
@@ -159,6 +166,22 @@ pub trait Guides {
     /// The guide's own: a rail that does not reach the wire.
     fn nodes(&self, wire: &Wire<'_>) -> Result<Vec<RailNode>, LoftError>;
 
+    /// [`Guides::nodes`], paid for from `budget`, `stop` polled: what the loop asks. By default they
+    /// cost it nothing; a guide that looks for a rail's place on the wire charges its search.
+    ///
+    /// # Errors
+    ///
+    /// [`Guides::nodes`]'s, the budget's and the stop's.
+    fn nodes_paid(
+        &self,
+        wire: &Wire<'_>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Vec<RailNode>, LoftError> {
+        let _ = (budget, stop);
+        self.nodes(wire)
+    }
+
     /// The station between sections `span` and `span + 1` at the share `f` of the step, from
     /// `skin`, the skin's row there: a curve of `skin`'s form (its degree and knots), with
     /// segment `j` on `[j, j + 1]` as every wire's.
@@ -173,11 +196,30 @@ pub trait Guides {
         skin: &NurbsCurve<3>,
     ) -> Result<NurbsCurve<3>, LoftError>;
 
+    /// Whether every station is the plain loft's own row. The loop then keeps the plain loft as the skin,
+    /// at its own parameters: its wires are only where the rails are held to it.
+    fn plainly(&self) -> bool {
+        false
+    }
+
+    /// The sections the skin turns a corner at, each with how much of one it turns, where the guide has
+    /// settled them; by default they are read off the rails.
+    fn turned(&self) -> Option<Vec<(usize, f64)>> {
+        None
+    }
+
     /// Whether two wires `f` of the step between sections `span` and `span + 1` apart are too far
     /// apart for the skin to follow what the guide makes between them, the rails held or not; the loop
     /// then puts a station there. Never by default: a station is where a rail asks for one.
     fn wide(&self, _span: usize, _f: f64) -> bool {
         false
+    }
+
+    /// The resolution, where the stations between sections `span` and `span + 1` can come out of any
+    /// width, so that the skin's corners are to be proved apart by it between the wires too
+    /// (`loft::parted`); the loop puts a station where they are not. None by default.
+    fn thinned(&self, _span: usize) -> Option<f64> {
+        None
     }
 
     /// Refuses a loft that the guide does not make between the wires at `places`, in order, each the
@@ -214,7 +256,27 @@ struct Held {
 
 /// The angle (radians) a rail's tangent turns by at a corner, at least: the pin's
 /// `EFF_ZERO_DEG`, `1e-4` degrees, as [`slab`](super::slab)'s planes.
-const CORNER: f64 = 1e-4 * core::f64::consts::PI / 180.0;
+pub(super) const CORNER: f64 = 1e-4 * core::f64::consts::PI / 180.0;
+
+/// The control points of each of `curves`.
+fn compatible_rows(curves: &CompatibleCurves<3>) -> Vec<&[[f64; 3]]> {
+    let columns = curves.points().len() / curves.count().max(1);
+    curves.points().chunks(columns.max(1)).collect()
+}
+
+/// About how far (mm) at most a smooth curve through three wires, by their control points `a`, `b` and `c`,
+/// rounds a corner at the middle one off: with the tangent halfway between its two chords there, and
+/// straight at the other end, it stands off the longer one by up to a quarter of that by the tangent of half
+/// the turn.
+fn rounds_off(a: &[[f64; 3]], b: &[[f64; 3]], c: &[[f64; 3]]) -> f64 {
+    a.iter().zip(b).zip(c).fold(0.0, |most, ((a, b), c)| {
+        let [a, b, c] = [a, b, c].map(|&p| Point3::from_array(p));
+        let (into, on) = (b - a, c - b);
+        let half = 0.5 * fmath::atan2(into.cross(on).length(), into.dot(on));
+        let long = into.length().max(on.length());
+        most.max(0.25 * long * fmath::tan(half.min(1.0)))
+    })
+}
 
 /// Adds to `failing`, spans by their first wire, those across a wire a rail turns a corner at
 /// from one of them (the [module](self), "Beside a rail's corner").
@@ -280,6 +342,7 @@ fn turns_at(
 // perf: a rail point per rail and section beside a corner, and what `corner_at` reads.
 pub(super) fn turned_sections(
     rails: &[NurbsCurve<3>],
+    rows: Option<&Rows>,
     count: usize,
     met: impl Fn(usize, usize) -> Option<f64>,
     tol: f64,
@@ -292,9 +355,14 @@ pub(super) fn turned_sections(
         for (i, rail) in rails.iter().enumerate() {
             let t = met(i, k).ok_or(LoftError::Defect(LoftDefect::Matching))?;
             let beside = [k - 1, k + 1].map(|k| met(i, k).unwrap_or_else(|| rail.domain().max()));
-            let Some(Drawn { turn, .. }) = drawn_corner(rail, t, beside, tol, budget, stop)? else {
+            let drawn = corner_of(rail, rows, (k, t), beside, tol, budget, stop)?;
+            let Some(Drawn { turn, level, .. }) = drawn else {
                 continue;
             };
+            if level.is_some() {
+                share = Some(1.0);
+                continue;
+            }
             let mut at = [Point3::ORIGIN; 3];
             for (q, t) in at.iter_mut().zip([beside[0], t, beside[1]]) {
                 read(budget, stop)?;
@@ -338,6 +406,7 @@ pub(super) fn turned_skin(
 // perf: `turned_sections`', and the control points of the rail beside each corner.
 pub(super) fn rail_corners(
     rail: &NurbsCurve<3>,
+    rows: Option<&Rows>,
     met: &[f64],
     tol: f64,
     budget: &mut Budget,
@@ -346,8 +415,13 @@ pub(super) fn rail_corners(
     let mut out = Vec::new();
     for (k, w) in met.windows(3).enumerate() {
         let &[before, t, after] = w else { continue };
-        let Some(Drawn { from, to, turn }) =
-            drawn_corner(rail, t, [before, after], tol, budget, stop)?
+        let drawn = corner_of(rail, rows, (k + 1, t), [before, after], tol, budget, stop)?;
+        let Some(Drawn {
+            from,
+            to,
+            turn,
+            level,
+        }) = drawn
         else {
             continue;
         };
@@ -366,15 +440,9 @@ pub(super) fn rail_corners(
         for (s, (at, end)) in straight.iter_mut().zip([(below, before), (above, after)]) {
             *s = runs_straight(rail, at, end, tol, budget, stop)?;
         }
-        out.push((
-            k + 1,
-            Corner {
-                into: -back,
-                on,
-                straight,
-            },
-            turn,
-        ));
+        let [into, on] = level.map_or([-back, on], |way| [way; 2]);
+        let [into, on] = [into, on].map(|way| rows.map_or(way, |rows| rows.round(way)));
+        out.push((k + 1, Corner { into, on, straight }, turn));
     }
     Ok(out)
 }
@@ -385,7 +453,7 @@ pub(super) fn rail_corners(
 /// Only the control points over that stretch are read, however long the rail is beside it: each is paid
 /// for as it is taken out, and again before the cut at either end, the copy it is made on and the look
 /// along the line.
-fn runs_straight(
+pub(super) fn runs_straight(
     rail: &NurbsCurve<3>,
     a: f64,
     b: f64,
@@ -433,21 +501,79 @@ fn corner_at(
     Ok(found)
 }
 
+/// The joint of `rail` within `tol` of its point at `t`, with all the rail turns there; `None` where there
+/// is none.
+// perf: what `corner_at` reads.
+pub(super) fn joint_at(
+    rail: &NurbsCurve<3>,
+    t: f64,
+    tol: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Drawn>, LoftError> {
+    let mut found = None;
+    joints(rail, t, tol, budget, stop, |k, turn, _, _| {
+        found = Some(Drawn {
+            from: k,
+            to: k,
+            turn,
+            level: None,
+        });
+        Ok(true)
+    })?;
+    Ok(found)
+}
+
+/// The corner the one rail turns at row `k` of `rows`, those of a loft with sections laid in
+/// ([`rail_turns`](super::rail_turns)), or without at a section it meets at `t`, `beside` those either side
+/// ([`drawn_corner`]).
+fn corner_of(
+    rail: &NurbsCurve<3>,
+    rows: Option<&Rows>,
+    (k, t): (usize, f64),
+    beside: [f64; 2],
+    tol: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Drawn>, LoftError> {
+    match rows {
+        Some(rows) => Ok(rows.corner(k)),
+        None => drawn_corner(rail, t, beside, tol, budget, stop),
+    }
+}
+
 /// A corner of a rail as it is drawn.
 #[derive(Clone, Copy, Debug)]
-struct Drawn {
+pub(super) struct Drawn {
     /// The joints it begins and ends at, up the rail: one, or those of a short step across it.
-    from: f64,
-    to: f64,
+    pub(super) from: f64,
+    pub(super) to: f64,
     /// How far (radians) the rail turns there, more than the bend it is drawn along does.
     turn: f64,
+    /// The one way the loft comes in and leaves, where it turns no corner and only has a leg end there
+    /// ([`Drawn::level`]).
+    level: Option<Vec3>,
+}
+
+impl Drawn {
+    /// Where a leg ends at `t` that the loft leaves as at a corner, though it goes on the same `way`: its
+    /// points have not come equally far, and would not go on equally fast.
+    pub(super) fn level(t: f64, way: Vec3) -> Self {
+        Self {
+            from: t,
+            to: t,
+            turn: 0.0,
+            level: Some(way),
+        }
+    }
 }
 
 /// The corner `rail` turns at its point at `t`, a section's, within `tol` of it or in the step the
 /// point is on; `None` where it turns none. `beside` are the parameters it meets the sections before
 /// and after at.
 ///
-/// - **A short step across a corner is that corner** ([`walked`]).
+/// - **A short step across a corner is that corner** ([`walked`]), and so is a round there as short
+///   ([`rounded`]).
 /// - **A corner turns more than the bend beside it.** The bend is estimated from the neighbouring turns. A
 ///   curve of curvature `c` drawn in short chords turns by about `c (a + b) / 2` where chords `a` and
 ///   `b` long meet, and one way. So the next joint on either side says how the rail bends there: the
@@ -461,6 +587,8 @@ struct Drawn {
 ///   corner. So it is at an arc's first and last joint, and beside the joint where its radius changes.
 ///   Short of that, a side that says nothing bends by nothing. Joints at the sections alone all
 ///   count: no side says anything there.
+/// - **Nor is a part of a bend's chords a step across a corner**, where either side's circle over that part
+///   and half the next chord explains the turn: the step hides in the tolerance, the bend does not.
 /// - **And by enough to show.** That angle `a` between legs of which the shorter is `l` long has
 ///   `a l / 8` over `tol`: about how far a circle through the ends of equal chords stands off them.
 ///
@@ -475,7 +603,7 @@ struct Drawn {
 /// straight leg, the degree the rail is stored at and how fast it is run through change nothing, as
 /// long as the stored points keep the directions it leaves its corners in ([`way_out`]).
 // perf: what `corner_at` and `walked` read, and two legs and a joint either side of a joint that turns.
-fn drawn_corner(
+pub(super) fn drawn_corner(
     rail: &NurbsCurve<3>,
     t: f64,
     beside: [f64; 2],
@@ -494,10 +622,87 @@ fn drawn_corner(
             from: k,
             to: k,
             turn,
+            level: None,
         });
         Ok(found.is_some())
     })?;
+    if found.is_none() {
+        return rounded(rail, t, ends, tol, budget, stop);
+    }
     Ok(found)
+}
+
+/// The corner of `rail` that a bend too tight for `tol` to show rounds, where its point at `t` is on the
+/// bend; `None` where there is none. What [`walked`] is for a step of chords, by the same rule: the bend is
+/// proved within `tol` of the two legs drawn on, and the rail runs on for a good while either way.
+///
+/// The bend is the rail between two of its full knots, on over those it passes smooth, as an arc in two
+/// pieces, for as long as `tol` hides it.
+// perf: for each full knot of the bend its turn and its length, and what `drawn_corner` reads for a joint.
+fn rounded(
+    rail: &NurbsCurve<3>,
+    t: f64,
+    ends: [f64; 2],
+    tol: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Drawn>, LoftError> {
+    let inside = |&k: &f64| ends[0] < k && k < ends[1];
+    let next = |t: f64, up: bool, budget: &mut Budget| {
+        let mut knots = breakpoints(rail, t, up).skip_while(|&(x, _)| x == t);
+        next_full(&mut knots, rail.degree(), || read(budget, stop)).map(|k| k.filter(inside))
+    };
+    // (`run`, of which the part `more` was not measured yet, and the rest is `known` long)
+    let hidden = |run: [f64; 2], more: [f64; 2], known: f64, budget: &mut Budget| {
+        let turn = turn_between(rail, run[0], run[1], budget, stop)?;
+        if turn <= CORNER || turn >= core::f64::consts::PI {
+            return Ok::<_, LoftError>(None);
+        }
+        let long = known + way_by(rail, more[0], more[1], || pay(GAUSS_8.len(), budget, stop))?;
+        if setback(long, turn) > tol {
+            return Ok(None);
+        }
+        let step = Step::between(rail, run, long, 0.0, budget, stop)?;
+        Ok(Some((step, turn)))
+    };
+    let below = next(t, false, budget)?;
+    let above = next(t, true, budget)?;
+    let tried = if rail.knot_vector().multiplicity(t) >= rail.degree() {
+        [below.map(|a| [a, t]), above.map(|b| [t, b])]
+    } else {
+        [below.zip(above).map(|(a, b)| [a, b]), None]
+    };
+    let mut found = None;
+    for run in tried.into_iter().flatten() {
+        found = hidden(run, run, 0.0, budget)?;
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some(mut bend) = found else {
+        return Ok(None);
+    };
+    loop {
+        let [a, b] = bend.0.run;
+        let wider = [
+            next(a, false, budget)?.map(|to| ([to, b], [to, a])),
+            next(b, true, budget)?.map(|to| ([a, to], [b, to])),
+        ];
+        let mut more = None;
+        for (run, part) in wider.into_iter().flatten() {
+            more =
+                hidden(run, part, bend.0.long, budget)?.filter(|(_, turn)| *turn > bend.1 + CORNER);
+            if more.is_some() {
+                break;
+            }
+        }
+        let Some(on) = more else { break };
+        bend = on;
+    }
+    let (step, turn) = bend;
+    let corner = step.corner(rail, turn, ends, tol, budget, stop)?;
+    let off = Setback::of(rail, step.run, budget, stop)?;
+    Ok(corner.filter(|_| off.is_some_and(|o| o.most <= tol)))
 }
 
 /// By how much of its `turn` between the joints `run`, `long` apart, `rail` turns more than the bends
@@ -528,8 +733,15 @@ fn past_the_bend(
         .flatten()
         .filter(|_| alike(a, b));
     let circles = one.map(|c| c * (0.5 * (a + b) + long));
+    // Either side's circle over the run: chords of a bend that is not hidden whole are no corner in part.
+    let whole = [(before, a), (after, b)]
+        .into_iter()
+        .filter_map(|(c, chord)| {
+            let c = c.filter(|_| long > 0.0)?;
+            Some(c * (long + 0.5 * chord))
+        });
     let mut left = None;
-    for bend in core::iter::once(own).chain(circles) {
+    for bend in core::iter::once(own).chain(circles).chain(whole) {
         let over = (here - bend).length().min(turn);
         if over <= CORNER {
             return Ok(None);
@@ -667,6 +879,7 @@ impl Step {
             from: self.run[0],
             to: self.run[1],
             turn,
+            level: None,
         }))
     }
 }
@@ -676,7 +889,7 @@ impl Step {
 ///
 /// The path is in the triangle of its ends and that corner. Over the side between the ends, `long` at most,
 /// the corner is highest where the other two are equal.
-fn setback(long: f64, turn: f64) -> f64 {
+pub(super) fn setback(long: f64, turn: f64) -> f64 {
     0.5 * long * fmath::tan(0.5 * turn)
 }
 
@@ -1090,9 +1303,11 @@ pub(super) fn wide_step(
 /// - the rail turns on either side of the section, between the longest straight stretches there up to the
 ///   sections beside ([`straight_beside`]);
 /// - both of those are too long for a bend: one that turns as much over its length as the rail does
-///   between them would stand off a chord that long by more than `tol`, `turn / long * chord^2 / 8`. The
-///   chords of a bend that `tol` hides are not. This is an estimate, by the bend's mean over a length found
-///   by quadrature: a bend that turns much faster in one place than another may be named or missed;
+///   between them would stand off a chord that long by more than `shown`, `turn / long * chord^2 / 8`. The
+///   chords of a bend that `shown` hides are not. It is `tol`, or in a loft with sections laid in as much
+///   as that takes for a bend's ([`COARSE`](super::rail_turns::COARSE)). This is an estimate, by the bend's
+///   mean over a length found by quadrature: a bend that turns much faster in one place than another may be
+///   named or missed;
 /// - the loft goes round there with the rail ([`goes_round`]).
 ///
 /// With a section at each end of the turn neither has it on both sides.
@@ -1107,6 +1322,7 @@ pub(super) fn smooth_corners(
     middles: &[Point3],
     turned: &[usize],
     tol: f64,
+    shown: f64,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Vec<usize>, LoftError> {
@@ -1142,7 +1358,7 @@ pub(super) fn smooth_corners(
         let turn = fmath::atan2(into.cross(on).length(), into.dot(on));
         let off = |chord: f64, long: f64| turn / long * chord * chord / 8.0;
         let long = way_by(rail, from, to, || pay(GAUSS_8.len(), budget, stop))?;
-        if long > 0.0 && off(first, long) > tol && off(last, long) > tol {
+        if long > 0.0 && off(first, long) > shown && off(last, long) > shown {
             out.push(k + 1);
         }
     }
@@ -1357,7 +1573,11 @@ fn joints(
 }
 
 /// The breakpoints of `rail` from `t` on, the one at `t` first if there is one, `up` or down.
-fn breakpoints(rail: &NurbsCurve<3>, t: f64, up: bool) -> impl Iterator<Item = (f64, usize)> + '_ {
+pub(super) fn breakpoints(
+    rail: &NurbsCurve<3>,
+    t: f64,
+    up: bool,
+) -> impl Iterator<Item = (f64, usize)> + '_ {
     let knots = rail.knot_vector();
     let above = up.then(|| knots.breakpoints_from(t));
     let below = (!up).then(|| knots.breakpoints_down_from(t));
@@ -1412,7 +1632,7 @@ pub(super) fn paid<T>(
 }
 
 /// One place looked at on a rail or a wire: a unit of `budget`, and `stop` polled.
-fn read(budget: &mut Budget, stop: &Stop) -> Result<(), LoftError> {
+pub(super) fn read(budget: &mut Budget, stop: &Stop) -> Result<(), LoftError> {
     budget.charge(1).map_err(LoftError::Exhausted)?;
     stop.check().map_err(LoftError::Stopped)
 }
@@ -1502,7 +1722,7 @@ fn control_at(curve: &NurbsCurve<3>, k: f64, up: bool) -> Option<usize> {
 /// take one away, so the turn is the same only for drawings that keep the directions the line leaves
 /// its corner in.
 // perf: one control point at a knot the curve passes at speed; each read is charged.
-fn way_out(
+pub(super) fn way_out(
     curve: &NurbsCurve<3>,
     k: f64,
     up: bool,
@@ -1662,7 +1882,7 @@ fn way(rail: &NurbsCurve<3>, a: f64, b: f64) -> Result<f64, LoftError> {
 }
 
 /// [`way`], with `each` before the points of every knot span.
-fn way_by(
+pub(super) fn way_by(
     rail: &NurbsCurve<3>,
     a: f64,
     b: f64,
@@ -1708,6 +1928,7 @@ pub fn loft_guided(
     tolerance: Accuracy,
     cx: &mut Cx<'_>,
 ) -> Result<Made<LoftFaces>, MakeError> {
+    how.rules.check()?;
     let mark = cx.scratch.owed_mark();
     let mut budget = cx.budget();
     let made = loft_guided_within(sections, how, guides, tolerance, cx, &mut budget);
@@ -1781,6 +2002,7 @@ pub(super) fn guided(
         }
         plan.skin(wires, v, corners)
     };
+    let spacing = |wires: &CompatibleCurves<3>| chord_lengths(wires, true, plan.rules, stop);
     let done = rounds(
         start,
         plan.walls() as f64,
@@ -1790,6 +2012,7 @@ pub(super) fn guided(
         Around::Closed {
             creases: plan.ends.iter().all(LoftEnd::is_free),
         },
+        plan.rules.weighted_spacing.then_some(&spacing),
         budget,
         stop,
     )?;
@@ -1870,8 +2093,12 @@ pub(super) type SkinOf<'a> = dyn Fn(
     ) -> Result<Skinned<3>, LoftError>
     + 'a;
 
+/// The parameters of the wires given, in order; `rounds` has paid for their control points.
+pub(super) type Spacing<'a> = dyn Fn(&CompatibleCurves<3>) -> Result<Vec<f64>, LoftError> + 'a;
+
 /// The [module](self)'s loop from the wires `start` (on `u` in `[0, n]`), each round's skin
-/// made by `skin`, on sections that run `around`.
+/// made by `skin`, on sections that run `around`. After the first round the wires are where they are
+/// along the rails ([`Ways`]), or, with a `spacing`, where it puts all of a round's.
 #[allow(clippy::too_many_arguments)] // the wires, what they are held to and the run's
 pub(super) fn rounds(
     start: Vec<Start>,
@@ -1880,6 +2107,7 @@ pub(super) fn rounds(
     tolerance: Accuracy,
     skin: &SkinOf<'_>,
     around: Around,
+    spacing: Option<&Spacing<'_>>,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Rounds, LoftError> {
@@ -1887,7 +2115,16 @@ pub(super) fn rounds(
     let rails = guides.rails();
     let mut wires: Vec<Held> = Vec::with_capacity(start.len());
     for (k, s) in start.into_iter().enumerate() {
-        let nodes = checked(guides, rails, &s.curve, WireAt::Section(k), k, n)?;
+        let nodes = checked(
+            guides,
+            rails,
+            &s.curve,
+            WireAt::Section(k),
+            k,
+            n,
+            budget,
+            stop,
+        )?;
         wires.push(Held {
             curve: s.curve,
             place: s.place,
@@ -1915,14 +2152,28 @@ pub(super) fn rounds(
     }
     let turned = if around == (Around::Closed { creases: true }) {
         let met = |rail: usize, k: usize| Some(wires.get(k)?.nodes.get(rail)?.t);
-        turned_sections(rails, wires.len(), met, tol, budget, stop)?
+        match guides.turned() {
+            Some(turned) => turned,
+            None => turned_sections(rails, None, wires.len(), met, tol, budget, stop)?,
+        }
     } else {
         Vec::new()
     };
+    // The sections a sheet's one face runs smooth through though its rows turn a corner there.
+    let smoothed = guides.turned().filter(|_| turned.is_empty());
+    let smoothed = smoothed.unwrap_or_default();
     let mut ways: Option<Ways> = None;
+    // The plain loft, where every station is its row: made through them again it is the same but for
+    // rounding, which shows as bends where wires lie close together.
+    let plainly = guides.plainly();
+    let mut plain = None;
+    // The wires of the round to come in one form, where their spacing has needed it already.
+    let mut ready = None;
     loop {
-        let curves: Vec<NurbsCurve<3>> = wires.iter().map(|w| w.curve.clone()).collect();
-        let compatible = CompatibleCurves::from_curves(&curves)?;
+        let compatible = match ready.take() {
+            Some(compatible) => compatible,
+            None => together(&wires)?,
+        };
         let v: Vec<f64> = wires.iter().map(|w| w.v).collect();
         let corners: Vec<usize> = (1..wires.len().saturating_sub(1))
             .filter(|&i| {
@@ -1932,7 +2183,10 @@ pub(super) fn rounds(
             })
             .collect();
         let places: Vec<(usize, f64)> = wires.iter().map(|w| w.place).collect();
-        let skinned = skin(&compatible, &v, &corners, &places, budget, stop)?;
+        let skinned = match plain.take() {
+            Some(plain) => plain,
+            None => skin(&compatible, &v, &corners, &places, budget, stop)?,
+        };
         let spans = certify(
             &skinned.surface,
             rails,
@@ -1960,9 +2214,35 @@ pub(super) fn rounds(
                 wide = wide.or(Some(a.place.0));
             }
         }
+        for (i, w) in compatible_rows(&compatible).windows(3).enumerate() {
+            let (&[a, b, c], Some(at)) = (w, wires.get(i + 1)) else {
+                continue;
+            };
+            let turns = |&(k, _): &(usize, f64)| at.place == (k, 0.0);
+            if smoothed.iter().any(turns)
+                && paid(a.len(), budget, stop, || rounds_off(a, b, c) > tol)?
+            {
+                failing.extend([i, i + 1]);
+                wide = wide.or_else(|| at.place.0.checked_sub(1));
+            }
+        }
         failing.sort_unstable();
         failing.dedup();
+        let mut lost = None;
+        if failing.is_empty() {
+            let corners = n as usize + usize::from(around == Around::Open);
+            let asked = |span: usize| guides.thinned(span);
+            let wires = (v.as_slice(), places.as_slice());
+            failing = parted(&skinned.surface, corners, wires, &asked, budget, stop)?;
+            lost = failing.first().and_then(|&i| Some(places.get(i)?.0));
+        }
         beside_corners(&mut failing, rails, &wires, &corners, tol, budget, stop)?;
+        if let Some(span) = lost
+            && wires.len() >= MAX_WIRES
+        {
+            let wires = wires.len();
+            return Err(LoftError::Refused(LoftRefusal::WidthLost { span, wires }));
+        }
         if !failing.is_empty() && wires.len() >= MAX_WIRES {
             return Err(past_cap(&spans, wide, tol, wires.len()));
         }
@@ -1986,7 +2266,7 @@ pub(super) fn rounds(
         }
         failing.truncate(MAX_WIRES - wires.len());
         let first = wires.iter().all(|w| w.place.1 == 0.0 || w.place.1 == 1.0);
-        if first {
+        if first && spacing.is_none() && !plainly {
             ways = Ways::new(rails, &wires)?;
         }
         let mut added = Vec::with_capacity(failing.len());
@@ -2005,7 +2285,7 @@ pub(super) fn rounds(
                 return Err(LoftError::Refused(LoftRefusal::Guide { wire }));
             }
             let at = WireAt::Station { span, f };
-            let nodes = checked(guides, rails, &curve, at, wire, n)?;
+            let nodes = checked(guides, rails, &curve, at, wire, n, budget, stop)?;
             // On the first round the sections still are at the plain loft's parameters, which a
             // station's row is read at; they move to the rails' below.
             let v = match &ways {
@@ -2027,15 +2307,61 @@ pub(super) fn rounds(
         wires.extend(added);
         let place = |w: &Held| w.place;
         wires.sort_by(|x, y| (place(x).0.cmp(&place(y).0)).then(place(x).1.total_cmp(&place(y).1)));
+        if plainly {
+            plain = Some(skinned);
+        } else if let Some(spacing) = spacing {
+            // The stations are of the skin's form, which the sections had already.
+            let columns = compatible.knot_vector().point_count();
+            pay(wires.len().saturating_mul(columns), budget, stop)?;
+            let next = together(&wires)?;
+            for (w, v) in wires.iter_mut().zip(spacing(&next)?) {
+                w.v = v;
+            }
+            if let Some(k) = standing(&wires) {
+                return Err(stations_together(&spans, tol, places.len(), k));
+            }
+            ready = Some(next);
+        }
         // A station no way past the wire before it along the rails (they run back between two
         // sections, or stand still).
-        if let Some(k) = wires
-            .windows(2)
-            .position(|w| !matches!(w, [a, b] if a.v < b.v))
-        {
-            return Err(LoftError::Refused(LoftRefusal::Guide { wire: k + 1 }));
+        if let Some(wire) = standing(&wires) {
+            return Err(LoftError::Refused(LoftRefusal::Guide { wire }));
         }
     }
+}
+
+/// `wires` in one form, in order.
+fn together(wires: &[Held]) -> Result<CompatibleCurves<3>, LoftError> {
+    let curves: Vec<NurbsCurve<3>> = wires.iter().map(|w| w.curve.clone()).collect();
+    Ok(CompatibleCurves::from_curves(&curves)?)
+}
+
+/// The first of `wires` whose parameter is no way past the one before it.
+fn standing(wires: &[Held]) -> Option<usize> {
+    let still = |w: &[Held]| !matches!(w, [a, b] if a.v < b.v);
+    wires.windows(2).position(still).map(|k| k + 1)
+}
+
+/// [`LoftRefusal::StationsTogether`] at `wire`, after a skin through `wires` wires whose `spans` are
+/// proved as they say.
+fn stations_together(spans: &[RailSpan], tol: f64, wires: usize, wire: usize) -> LoftError {
+    let bound = |s: &RailSpan| match s.bound {
+        SpanBound::Bounded(x) => x.mm(),
+        SpanBound::Unbounded => f64::INFINITY,
+    };
+    let (mut rail, mut reached) = (0, 0.0);
+    for s in spans {
+        if bound(s) > reached {
+            (rail, reached) = (s.rail, bound(s));
+        }
+    }
+    LoftError::Refused(LoftRefusal::StationsTogether {
+        wire,
+        wires,
+        rail,
+        asked: tol,
+        reached: reached.is_finite().then_some(reached),
+    })
 }
 
 /// The refusal of a loop at [`MAX_WIRES`] `wires` with a span of `spans` still not proved
@@ -2081,6 +2407,7 @@ fn within(bound: SpanBound, tol: f64) -> bool {
 
 /// The guide's nodes on a wire, one per rail, each inside its rail's domain and `u` in
 /// `[0, n]`.
+#[allow(clippy::too_many_arguments)] // the wire's, the skin's form and the run's
 fn checked(
     guides: &dyn Guides,
     rails: &[NurbsCurve<3>],
@@ -2088,8 +2415,10 @@ fn checked(
     at: WireAt,
     wire: usize,
     n: f64,
+    budget: &mut Budget,
+    stop: &Stop,
 ) -> Result<Vec<RailNode>, LoftError> {
-    let nodes = guides.nodes(&Wire { curve, at })?;
+    let nodes = guides.nodes_paid(&Wire { curve, at }, budget, stop)?;
     if nodes.len() != rails.len() {
         return Err(LoftError::Refused(LoftRefusal::Guide { wire }));
     }
@@ -2257,7 +2586,7 @@ mod tests {
 
     use super::{
         Around, CORNER, Held, LoftError, LoftRefusal, RailNode, corner_at, drawn_corner,
-        edges_along, goes_round, runs_straight, smooth_corners, turn_at, wide_step,
+        edges_along, goes_round, rounds_off, runs_straight, smooth_corners, turn_at, wide_step,
     };
     use scx_num::vector3d::{Point3, Vec3};
 
@@ -2494,6 +2823,132 @@ mod tests {
         let points = legs(&[(30.0, 0.0), (0.0173, 30.0), (30.0, 60.0)]);
         assert!(ask(&points, 1.5, 5.1e-3) > 1.0);
         assert_eq!(ask(&points, 1.5, 4.9e-3), 0.0);
+    }
+
+    // Through (-l, 0), (0, 0) and l on again at 0.6 to that, a curve that leaves the middle halfway between the
+    // two chords and the ends along them, as a parabola or a cubic does, is l tan(0.3) / 4 off a chord at
+    // most. The longer chord counts, and so does the column that turns most. In line there is nothing.
+    #[test]
+    fn a_corner_is_rounded_off_by_the_longer_leg() {
+        let on = |l: f64, a: f64| [l * scx_num::fmath::cos(a), l * scx_num::fmath::sin(a), 0.0];
+        let off = |a: f64, b: f64, turn: f64| {
+            let still = [[0.0; 3]; 3];
+            let rows = [[-a, 0.0, 0.0], [0.0; 3], on(b, turn)];
+            let [a, b, c] = [0, 1, 2].map(|i| [rows[i], still[i]]);
+            rounds_off(&a, &b, &c)
+        };
+        let quarter = 0.25 * scx_num::fmath::tan(0.3);
+        for (a, b, right) in [
+            (1.0, 1.0, quarter),
+            (8.0, 1.0, 8.0 * quarter),
+            (1.0, 8.0, 8.0 * quarter),
+        ] {
+            assert!((off(a, b, 0.6) - right).abs() < 1e-12, "{a} {b}");
+        }
+        assert_eq!(off(3.0, 5.0, 0.0), 0.0);
+        // (more than a half turn back is no less)
+        assert!(off(1.0, 1.0, core::f64::consts::PI).is_finite() && off(1.0, 1.0, 3.0) > quarter);
+    }
+
+    // Two legs of 20 at 0.6 to each other, their corner rounded by an arc in one piece and in two. At 1e-3 an
+    // arc of radius 0.005 is that corner, whole, seen from either end and from its middle: it stands 2.4e-4
+    // off. One of radius 1, 0.05 off, is a bend. Paid for by a unit less, or stopped, it says so.
+    #[test]
+    fn a_corner_rounded_by_a_hidden_arc_is_whole() {
+        let turn: f64 = 0.6;
+        let way = |a: f64| [-scx_num::fmath::sin(a), scx_num::fmath::cos(a)];
+        let rail = |r: f64, pieces: u32| {
+            let part = turn / f64::from(pieces);
+            let mut at = [0.0, 0.0];
+            let mut points = vec![[0.0, -20.0], [0.0, -10.0], at];
+            let mut weights = vec![1.0; 3];
+            for i in 0..pieces {
+                for (k, w) in [(0, scx_num::fmath::cos(0.5 * part)), (1, 1.0)] {
+                    let u = way(part * f64::from(i + k));
+                    let on = r * scx_num::fmath::tan(0.5 * part);
+                    at = [at[0] + on * u[0], at[1] + on * u[1]];
+                    points.push(at);
+                    weights.push(w);
+                }
+            }
+            let u = way(turn);
+            points.extend([10.0, 20.0].map(|on| [at[0] + on * u[0], at[1] + on * u[1]]));
+            weights.extend([1.0; 2]);
+            let last = f64::from(pieces + 2);
+            let mut knots = vec![0.0; 3];
+            knots.extend((1..pieces + 2).flat_map(|k| [f64::from(k); 2]));
+            knots.extend([last; 3]);
+            let knots = KnotVector::new(2, knots).expect("knots");
+            let points = points.into_iter().map(|[x, y]| [x, y, 0.0]).collect();
+            (
+                NurbsCurve::new(knots, points, Some(weights)).expect("rail"),
+                last,
+            )
+        };
+        for pieces in [1, 2] {
+            let end = f64::from(pieces + 1);
+            for (r, corner) in [(0.005, true), (1.0, false)] {
+                let (rail, last) = rail(r, pieces);
+                for t in [1.0, 0.5 * (1.0 + end), 1.3, end] {
+                    let what = format!("{pieces} pieces of radius {r}, from {t}");
+                    let read = |budget: &mut Budget, stop: &Stop| {
+                        drawn_corner(&rail, t, [0.0, last], 1e-3, budget, stop)
+                    };
+                    let mut budget = Budget::new(1 << 20);
+                    let found = read(&mut budget, &Stop::new()).expect("read");
+                    assert_eq!(found.is_some(), corner, "{what}: {found:?}");
+                    if let Some(found) = found {
+                        assert_eq!([found.from, found.to], [1.0, end], "{what}");
+                        assert!((found.turn - turn).abs() < 1e-9, "{what}: {}", found.turn);
+                    }
+                    let short = read(&mut Budget::new(budget.used() - 1), &Stop::new());
+                    assert!(matches!(short, Err(LoftError::Exhausted(_))), "{what}");
+                    let stop = Stop::new();
+                    stop.set();
+                    let stopped = read(&mut Budget::new(1 << 20), &stop);
+                    assert!(matches!(stopped, Err(LoftError::Stopped(_))), "{what}");
+                }
+            }
+        }
+    }
+
+    // A joint of a circle of radius 100 in fine chords: the tolerance hides a stretch of about 1.3 of it, 126
+    // chords of 0.01 or 1,260 of 0.001. With ten times the chords there is ten times the work to see that it is
+    // no corner, and not a hundred times, as when each longer stretch was measured from its beginning.
+    #[test]
+    fn a_joint_of_a_fine_bend_costs_what_the_tolerance_hides() {
+        let cost = |chord: f64| {
+            let count = (3.0 / chord) as u32;
+            let angles: Vec<f64> = (0..=count).map(|i| f64::from(i) * chord / 100.0).collect();
+            let rail = polyline(&on_circle(100.0, &angles)).expect("a polyline");
+            let budget = &mut Budget::unlimited();
+            let (at, ends) = (f64::from(count / 2), [0.0, f64::from(count)]);
+            let found = drawn_corner(&rail, at, ends, 4e-3, budget, &Stop::new()).expect("read");
+            assert!(found.is_none(), "{chord}: {found:?}");
+            budget.used()
+        };
+        let [coarse, fine] = [0.01, 0.001].map(cost);
+        assert!(coarse > 1_000, "{coarse}");
+        assert!(fine < 15 * coarse, "{coarse}, {fine}");
+    }
+
+    // A circle of radius 60 in chords of 3, one of them 0.4 long: over that and half a chord on, the circle on
+    // either side turns as much as the rail does there, so it is no step across a corner, whichever of its two
+    // joints is asked.
+    #[test]
+    fn a_short_chord_of_a_bend_is_no_step_across_a_corner() {
+        let mut angles = vec![0.0];
+        for k in 0..20 {
+            let long = if k == 9 { 0.4 } else { 3.0 };
+            angles.push(angles[angles.len() - 1] + long / 60.0);
+        }
+        let points = on_circle(60.0, &angles);
+        for (k, beside) in [(9, [0, 20]), (10, [0, 20]), (9, [5, 14]), (10, [5, 14])] {
+            for tol in [4e-3, 1e-2, 2e-2] {
+                let found = corner_each_way(&points, k, beside, tol);
+                assert_eq!(found, None, "{k}, {beside:?}, {tol}");
+            }
+        }
     }
 
     /// `points` in the plane `y = 0`.
@@ -2902,7 +3357,9 @@ mod tests {
                 }
                 assert!(met.iter().all(|&t| t <= last), "{what}");
                 let ask = |budget: &mut Budget, stop: &Stop| {
-                    smooth_corners(&rail, &met, &normals, &middles, &turned, 4e-3, budget, stop)
+                    smooth_corners(
+                        &rail, &met, &normals, &middles, &turned, 4e-3, 4e-3, budget, stop,
+                    )
                 };
                 let budget = &mut Budget::new(1 << 20);
                 assert_eq!(ask(budget, &Stop::new()), Ok(want), "{what}, back {back}");
@@ -2983,7 +3440,17 @@ mod tests {
         ];
         let named = |budget: &mut Budget| {
             let stop = &Stop::new();
-            smooth_corners(&bend, &met, &normals, &middles, &[], 4e-3, budget, stop)
+            smooth_corners(
+                &bend,
+                &met,
+                &normals,
+                &middles,
+                &[],
+                4e-3,
+                4e-3,
+                budget,
+                stop,
+            )
         };
         let mut budget = Budget::new(1 << 20);
         assert_eq!(named(&mut budget), Ok(vec![1]));
@@ -3283,5 +3750,156 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// The [loop](rounds) with a spacing of its own.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod spacings {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use scx_num::units::Length;
+    use scx_nurbs_surface::fit::Edge;
+    use scx_nurbs_surface::skin::{Skin, skin};
+
+    use super::*;
+
+    /// One rail, a parabola 4 off its chord, along the start of two lines 10 apart; a station is the
+    /// skin's row moved to it. `halt` is set as soon as a station is asked for.
+    struct Bowed<'a> {
+        rail: [NurbsCurve<3>; 1],
+        halt: Option<&'a Stop>,
+    }
+
+    fn curve(points: &[[f64; 3]]) -> NurbsCurve<3> {
+        let p = points.len() - 1;
+        let knots = [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+        NurbsCurve::new(KnotVector::new(p, knots).unwrap(), points.to_vec(), None).unwrap()
+    }
+
+    fn start_of(curve: &NurbsCurve<3>) -> [f64; 3] {
+        *curve.points().first().unwrap()
+    }
+
+    impl Guides for Bowed<'_> {
+        fn rails(&self) -> &[NurbsCurve<3>] {
+            &self.rail
+        }
+
+        fn nodes(&self, wire: &Wire<'_>) -> Result<Vec<RailNode>, LoftError> {
+            let [_, _, z] = start_of(wire.curve);
+            let t = z / 10.0;
+            Ok(vec![RailNode { t, u: 0.0 }])
+        }
+
+        fn station(
+            &self,
+            _: usize,
+            f: f64,
+            row: &NurbsCurve<3>,
+        ) -> Result<NurbsCurve<3>, LoftError> {
+            if let Some(halt) = self.halt {
+                halt.set();
+            }
+            let [rail] = &self.rail;
+            let to = rail.point(f, Approach::Above)?;
+            let from = start_of(row);
+            let moved = row.points().iter();
+            let moved = moved.map(|p| core::array::from_fn(|i| p[i] + to[i] - from[i]));
+            let knots = row.knot_vector().clone();
+            Ok(NurbsCurve::new(knots, moved.collect(), None)?)
+        }
+    }
+
+    /// The loop's answer with the stations at `at` of the way, or without a spacing, and how often the
+    /// spacing was asked.
+    fn run(at: Option<f64>, budget: &mut Budget, halt: bool) -> (Result<Rounds, LoftError>, usize) {
+        let stop = Stop::new();
+        let rail = [curve(&[[0.0; 3], [8.0, 0.0, 5.0], [0.0, 0.0, 10.0]])];
+        let halt = halt.then_some(&stop);
+        let guides = Bowed { rail, halt };
+        let start = [(0.0, (0, 0.0)), (1.0, (0, 1.0))].map(|(v, place)| {
+            let z = 10.0 * v;
+            let curve = curve(&[[0.0, 0.0, z], [10.0, 0.0, z]]);
+            Start { curve, place, v }
+        });
+        let through = |wires: &CompatibleCurves<3>,
+                       v: &[f64],
+                       _: &[usize],
+                       _: &[(usize, f64)],
+                       _: &mut Budget,
+                       _: &Stop| {
+            let ends = Skin::Open {
+                start: Edge::Point,
+                end: Edge::Point,
+            };
+            Ok(skin(wires, v, (v.len() - 1).min(3), &ends)?)
+        };
+        let asked = AtomicUsize::new(0);
+        let spaced = |wires: &CompatibleCurves<3>| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(wires.count(), 3);
+            Ok(vec![0.0, at.unwrap(), 1.0])
+        };
+        let tolerance = Accuracy::new(Length::from_mm(1e-4)).unwrap();
+        let spacing: Option<&Spacing<'_>> = if at.is_some() { Some(&spaced) } else { None };
+        let (around, start) = (Around::Open, Vec::from(start));
+        let got = rounds(
+            start, 1.0, &guides, tolerance, &through, around, spacing, budget, &stop,
+        );
+        (got, asked.into_inner())
+    }
+
+    /// Halfway along, the one station gives the parabola. On its neighbour's parameter there is no skin
+    /// through it: the bound is the one two wires had, and so is their count.
+    #[test]
+    fn stations_put_together_are_refused_by_the_last_skin_measured() {
+        let budget = &mut Budget::unlimited();
+        let (done, asked) = run(Some(0.5), budget, false);
+        assert_eq!((done.unwrap().wires, asked), (3, 1));
+        for (at, first) in [(0.0, 1), (1.0, 2)] {
+            let (stuck, asked) = run(Some(at), budget, false);
+            assert_eq!(asked, 1);
+            let Err(LoftError::Refused(LoftRefusal::StationsTogether {
+                wire,
+                wires,
+                rail,
+                asked,
+                reached: Some(reached),
+            })) = stuck.map(|_| ())
+            else {
+                panic!("stations at {at} are together")
+            };
+            assert_eq!((wire, wires, rail, asked), (first, 2, 0, 1e-4));
+            // The parabola is 4 off the two wires' flat skin, and the bound proved no more than half
+            // as much again.
+            assert!((4.0..6.0).contains(&reached), "{reached}");
+        }
+    }
+
+    /// The three wires of two points are paid for before their spacing is asked: with a unit less, or
+    /// stopped while a station is made, it is not.
+    #[test]
+    fn a_spacing_is_paid_for_before_it_is_asked() {
+        let used = |at| {
+            let mut budget = Budget::new(1 << 40);
+            assert!(run(at, &mut budget, false).0.is_ok());
+            budget.used()
+        };
+        assert_eq!(used(Some(0.5)), used(None) + 6);
+        let mut budget = Budget::new(1 << 40);
+        // The first round and the payment alone.
+        assert!(run(Some(0.0), &mut budget, false).0.is_err());
+        let paid = budget.used();
+        let (enough, asked) = run(Some(0.0), &mut Budget::new(paid), false);
+        assert!(matches!(enough, Err(LoftError::Refused(_))));
+        assert_eq!(asked, 1);
+        let (short, asked) = run(Some(0.0), &mut Budget::new(paid - 1), false);
+        assert!(matches!(short, Err(LoftError::Exhausted(_))));
+        assert_eq!(asked, 0);
+        let (stopped, asked) = run(Some(0.5), &mut budget, true);
+        assert!(matches!(stopped, Err(LoftError::Stopped(_))));
+        assert_eq!(asked, 0);
     }
 }

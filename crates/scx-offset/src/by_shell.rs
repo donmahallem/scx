@@ -56,7 +56,7 @@ use scx_brep::{
     Brep, Changes, EdgeId, EdgeShape, Entity, FaceId, Fin, Origin, RegionId, ShellId, VertexId,
 };
 use scx_curve::Curve;
-use scx_num::budget::Budget;
+use scx_num::budget::{Budget, Stop};
 use scx_num::certified::gamma;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
@@ -75,9 +75,27 @@ pub(crate) struct Cavity {
     pub(crate) faces: BTreeSet<FaceId>,
 }
 
+/// [`cavities_on`] a budget of the settings' limit, its reads noted in the scratch.
+pub(crate) fn cavities(body: &Brep, cx: &mut Cx<'_>) -> Result<Vec<Cavity>, OffsetError> {
+    let mut budget = cx.budget();
+    let found = cavities_on(body, &mut budget, cx.stop);
+    cx.scratch.note_charged(budget.used());
+    found
+}
+
 /// The cavities of `body` when it is one lump with voids this takes (module docs); empty
-/// otherwise.
-pub(crate) fn cavities(body: &Brep) -> Vec<Cavity> {
+/// otherwise. A body with no void pays nothing for one look at its regions; any other a unit for each void,
+/// shell and face, before it is listed, and the stop is polled at each.
+///
+/// # Errors
+///
+/// [`OffsetError::Exhausted`]; [`OffsetError::Stopped`].
+pub(crate) fn cavities_on(
+    body: &Brep,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Vec<Cavity>, OffsetError> {
+    use crate::between::read;
     let mut material = 0_usize;
     let mut voids = Vec::new();
     for r in body.regions() {
@@ -87,50 +105,59 @@ pub(crate) fn cavities(body: &Brep) -> Vec<Cavity> {
         if r.is_solid() {
             material += 1;
         } else {
+            read(budget, 1, stop)?;
             voids.push(r.id());
         }
     }
     if material != 1 || voids.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    if body
-        .shells()
-        .any(|s| !s.record().wires.is_empty() || !s.record().lone_vertices.is_empty())
-    {
-        return Vec::new();
+    // the shells of each void, and which void a shell is of
+    let mut shells: BTreeMap<RegionId, Vec<ShellId>> = BTreeMap::new();
+    for s in body.shells() {
+        read(budget, 1, stop)?;
+        if !s.record().wires.is_empty() || !s.record().lone_vertices.is_empty() {
+            return Ok(Vec::new());
+        }
+        shells.entry(s.region().id()).or_default().push(s.id());
     }
-    let mut found = Vec::new();
-    for v in voids {
-        let Some(region) = body.region(v) else {
-            return Vec::new();
+    let mut walls: BTreeMap<ShellId, (BTreeSet<FaceId>, BTreeSet<ShellId>)> = BTreeMap::new();
+    for v in &voids {
+        match shells.get(v).map(Vec::as_slice) {
+            Some(&[shell]) => walls.insert(shell, Default::default()),
+            _ => return Ok(Vec::new()),
         };
-        let shells: Vec<ShellId> = region.shells().map(scx_brep::Shell::id).collect();
-        let [shell] = shells[..] else {
-            return Vec::new();
-        };
-        let mut faces = BTreeSet::new();
-        let mut inner = BTreeSet::new();
-        for f in body.faces() {
-            let sides = f.record().sides;
-            if sides.contains(&shell) {
-                if sides == [shell, shell] {
-                    return Vec::new();
+    }
+    for f in body.faces() {
+        read(budget, 1, stop)?;
+        let [front, back] = f.record().sides;
+        for (own, other) in [(front, back), (back, front)] {
+            if let Some((faces, inner)) = walls.get_mut(&own) {
+                if own == other {
+                    return Ok(Vec::new());
                 }
                 faces.insert(f.id());
-                inner.extend(sides.iter().copied().filter(|&s| s != shell));
+                inner.insert(other);
             }
         }
+    }
+    let mut found = Vec::new();
+    for region in voids {
+        let shell = shells.get(&region).and_then(|s| s.first()).copied();
+        let Some((shell, (faces, inner))) = shell.and_then(|s| walls.remove_entry(&s)) else {
+            return Ok(Vec::new());
+        };
         let [inner] = inner.into_iter().collect::<Vec<_>>()[..] else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         found.push(Cavity {
-            region: v,
+            region,
             shell,
             inner,
             faces,
         });
     }
-    found
+    Ok(found)
 }
 
 /// Removes from `draft` every edge no face of `faces` (the faces kept) uses, and every vertex
@@ -395,7 +422,7 @@ pub(crate) fn offset_faces_by_shell(
     cx: &mut Cx<'_>,
 ) -> Result<Done<Offset>, OffsetError> {
     let whole = one_distance(body, asks);
-    let found = cavities(body);
+    let found = cavities(body, cx)?;
     if whole.is_none() && !touch_where_moved(body, &found, asks) {
         return offset_faces_by(body, asks, join, cx);
     }
@@ -644,25 +671,56 @@ fn piece_of(body: &Brep, made: &Brep, changes: &Changes, e: EdgeId, old: EdgeId)
 /// is no piece ([`piece_of`]) of one `body` touches itself along (the pin's `Expect::touching`,
 /// #38821, takes any). A cavity that touches a pocket along an edge still does once the walls are
 /// there.
-fn touches_as_before(body: &Brep, made: &Brep, changes: &Changes) -> Result<(), OffsetError> {
-    let touch = |e: EdgeId| body.edge(e).is_some_and(|e| e.fins().len() > 2);
-    let kept = |e: EdgeId, old: EdgeId| touch(old) && piece_of(body, made, changes, e, old);
-    let new = made.edges().filter(|e| e.fins().len() > 2).find(|e| {
-        !changes.edges.origins(e.id()).map_or_else(
-            || kept(e.id(), e.id()),
+///
+/// Paid out of `look`: the ids of `made`'s edges, and for each edge it touches itself along the edges it
+/// came from, with their walls matched against its own.
+///
+/// # Errors
+///
+/// The contact, and [`OffsetError::Stopped`] and [`OffsetError::Exhausted`], which are none.
+pub(crate) fn touches_as_before(
+    body: &Brep,
+    made: &Brep,
+    changes: &Changes,
+    look: &mut Budget,
+    stop: &Stop,
+) -> Result<(), OffsetError> {
+    let lines = scx_local::touching_edges(made, look, stop).map_err(OffsetError::of_read)?;
+    for e in lines {
+        let from: Vec<EdgeId> = changes.edges.origins(e).map_or_else(
+            || vec![e],
             |from| {
-                from.iter()
-                    .any(|o| matches!(o, Origin::Edge(b) if kept(e.id(), *b)))
+                (from.iter())
+                    .filter_map(|o| match o {
+                        Origin::Edge(b) => Some(*b),
+                        _ => None,
+                    })
+                    .collect()
             },
-        )
-    });
-    new.map_or(Ok(()), |e| {
-        Err(OffsetError::Boolean(BooleanError::Unsupported(
-            BooleanUnsupported::NonManifold {
-                at: Entity::Edge(e.id()),
-            },
-        )))
-    })
+        );
+        let walls = |b: &Brep, e: EdgeId| b.edge(e).map_or(0, |e| e.fins().len());
+        let mut kept = false;
+        for old in from {
+            stop.check().map_err(|_| OffsetError::Stopped)?;
+            let held = walls(body, old);
+            // the two curves are compared over all they store
+            let stored = |b: &Brep, e: EdgeId| match b.edge(e).map(scx_brep::Edge::shape) {
+                Some(EdgeShape::Curve { curve, .. }) => curve.stored_len(),
+                _ => 0,
+            };
+            let units = 1 + held * walls(made, e) + stored(body, old) + stored(made, e);
+            let units = u64::try_from(units).unwrap_or(u64::MAX);
+            look.charge(units).map_err(|_| OffsetError::Exhausted)?;
+            kept = held > 2 && piece_of(body, made, changes, e, old);
+            if kept {
+                break;
+            }
+        }
+        if !kept {
+            return Err(crate::features::contact(e));
+        }
+    }
+    Ok(())
 }
 
 /// `body` shelled with a wall inward (`thickness` < 0) shell by shell, `open` its faces left
@@ -695,7 +753,7 @@ pub(crate) fn shell_by_shell(
     if wall.mm() <= 0.0 {
         return Ok(None);
     }
-    let found = cavities(body);
+    let found = cavities(body, cx)?;
     if found.is_empty()
         || open
             .iter()
@@ -740,7 +798,11 @@ pub(crate) fn shell_by_shell(
         let own = operands_as(done.changes, |x| Origin::of(x).into_iter().collect());
         changes = changes.then(own, &done.body, |o| o);
         made = done.body;
-        touches_as_before(body, &made, &changes)?;
+        let looked = cx.own_budget(|look, cx| {
+            touches_as_before(body, &made, &changes, look, cx.stop)?;
+            Ok::<_, OffsetError>(look.used())
+        })?;
+        report.extend(Report::empty(looked));
     }
     Ok(Some(Done::new(made, changes, report)))
 }
@@ -756,6 +818,12 @@ mod tests {
     use scx_num::math::Affine;
 
     use super::*;
+
+    /// [`super::touches_as_before`] on a budget of its own.
+    fn touches_as_before(b: &Brep, made: &Brep, changes: &Changes) -> Result<(), OffsetError> {
+        let look = &mut Budget::unlimited();
+        super::touches_as_before(b, made, changes, look, &Stop::new())
+    }
 
     fn with_cx<T>(f: impl FnOnce(&mut Cx<'_>) -> T) -> T {
         let doc = Document::default();

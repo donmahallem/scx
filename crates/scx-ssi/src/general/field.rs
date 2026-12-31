@@ -233,7 +233,7 @@ use super::feet::{Feet, Meter, as_net};
 use super::flat::FlatEdges;
 use super::form_runs::FormRun;
 use super::implicit::Implicit;
-use super::lens::{Around, Lenses, open_lens, seam_loops, seams, shallow};
+use super::lens::{Around, Lenses, open_lens, rim_loops, seam_loops, seams, shallow};
 use super::march::Rule;
 use super::net::{Net, up};
 use super::pieces::{Candidates, Keep, boxes_apart, kept_plane};
@@ -630,14 +630,6 @@ pub(super) fn field_side_kept(
 ) -> Option<(usize, Implicit)> {
     let [a, b] = s;
     let [ae, be] = e;
-    let cost = |form: Option<Implicit>, other: &Surface, ext: &Extent2d| {
-        form.map(|f| {
-            let degrees = other.to_nurbs(ext).map_or(usize::MAX / 8, |n| {
-                n.degree(ParamAxis::U) + n.degree(ParamAxis::V)
-            });
-            (f.degree().saturating_mul(degrees), f)
-        })
-    };
     // A planar NURBS patch's plane, proved (row PF2114), is a form only where neither side
     // has an analytic one: as the pin fits forms to a pair of NURBS patches alone
     // (`patches::algebraic`), and an analytic side's form is exact.
@@ -645,15 +637,25 @@ pub(super) fn field_side_kept(
         (None, None) => (kept_plane(keep, 0, a, ae), kept_plane(keep, 1, b, be)),
         forms => forms,
     };
-    match (cost(fa, b, be), cost(fb, a, ae)) {
-        (Some((x, f)), Some((y, g))) => {
+    match (fa, fb) {
+        (Some(f), Some(g)) => {
+            // Only competing forms need ranking. Restricting the other
+            // surface to a box just to read its degrees can split a
+            // dense net several times per cell of a traced intersection.
+            let cost = |form: &Implicit, other: &Surface, ext: &Extent2d| {
+                let degrees = other.to_nurbs(ext).map_or(usize::MAX / 8, |n| {
+                    n.degree(ParamAxis::U) + n.degree(ParamAxis::V)
+                });
+                form.degree().saturating_mul(degrees)
+            };
+            let (x, y) = (cost(&f, b, be), cost(&g, a, ae));
             let order = (y, g.degree()).cmp(&(x, f.degree()));
             let second = order == Ordering::Less
                 || (order == Ordering::Equal && net_before((a, ae), (b, be), zone));
             Some(if second { (1, g) } else { (0, f) })
         }
-        (Some((_, f)), None) => Some((0, f)),
-        (None, Some((_, g))) => Some((1, g)),
+        (Some(f), None) => Some((0, f)),
+        (None, Some(g)) => Some((1, g)),
         (None, None) => None,
     }
 }
@@ -1113,7 +1115,7 @@ impl Rules for FieldRules<'_> {
             let f = self.fold(uv.mid(), bbox);
             return Ok(f.filter(|f| f.neck <= NECK * self.tol).map(|f| {
                 let at = cell.uv.clamp_point(f.uv);
-                (at, up(outside(bbox, self.ns.point(at))))
+                (at, up(bbox.min_distance_to_point(self.ns.point(at))))
             }));
         }
         let found = self.crossing(bbox, budget, stop)?;
@@ -1394,17 +1396,6 @@ pub(super) const NODE: f64 = 0.125;
 /// coincidence sooner. Either way the trace is refused, never read without a branch
 /// ([`node_arms`]).
 const NECKS: f64 = 4.0;
-
-/// How far `p` lies outside `b`.
-fn outside(b: &Extent3d, p: Point3) -> f64 {
-    let past = |x: f64, lo: f64, hi: f64| (lo - x).max(x - hi).max(0.0);
-    Vec3::new(
-        past(p.x, b.x_min(), b.x_max()),
-        past(p.y, b.y_min(), b.y_max()),
-        past(p.z, b.z_min(), b.z_max()),
-    )
-    .length()
-}
 
 impl FieldRules<'_> {
     /// The saddle of a difference form by the box `bbox` of the net side, from the uv `from`:
@@ -7717,6 +7708,7 @@ pub(crate) fn trace(
         (floor, bar),
         crossings,
         Rule::CERTIFIED,
+        None,
         budget,
         stop,
     )
@@ -7733,6 +7725,7 @@ pub(crate) fn trace_by(
     (floor, bar): (f64, f64),
     crossings: &[super::RimCrossing],
     rule: Rule,
+    keep: Keep<'_>,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Option<Traced>, SsiError> {
@@ -7747,7 +7740,12 @@ pub(crate) fn trace_by(
     } else {
         (sb, sa, eb, ea)
     };
-    if coincide::routed([ns, fs], ne, &form, tol, budget, stop)?
+    let keep = if nside == 0 {
+        keep
+    } else {
+        super::pieces::turned(keep)
+    };
+    if coincide::routed([ns, fs], ne, &form, tol, keep, budget, stop)?
         && let Some(at) = coincide::region([ns, fs], [ne, fe], &form, tol, budget, stop)?
     {
         let region = SharedRegion::InBothFaces(at);
@@ -7809,6 +7807,65 @@ pub(super) fn trace_spindles(
         stop,
     )
     .map(Some)
+}
+
+/// Leaves out each of `chains` that is proved to run on the field side's other part the whole way
+/// ([`super::difference::Difference::runs_on_other_part`]): the form vanishes on both parts of a
+/// spindle torus, and the face is on one. The screen drops such a curve square by square
+/// ([`FieldRules::drops`]) only where a square is small beside the parts' distance, so what the
+/// larger squares read of it was left as a piece with an open end, and the pair refused there.
+/// A chain not proved so stays as it is.
+// perf: each chain of two spindles' crossing pays to find the vertex it is known best at, a unit for
+// 64 of them; one that place tells to be on the other part pays for its chords.
+fn off_other_part(
+    chains: &mut Vec<Chain>,
+    d: &super::difference::Difference,
+    [ox, oy, oz]: [f64; 3],
+    ns: &Surface,
+    tol: f64,
+    work: &mut Meter<'_>,
+) -> Result<(), SsiError> {
+    // The points are evaluated, and moved to the form's origin, to the rounding of their size.
+    let round = |pts: &[Point3]| gamma(64) * largest(pts).max(ox.abs()).max(oy.abs()).max(oz.abs());
+    let place = |p: &Point3| [p.x - ox, p.y - oy, p.z - oz];
+    let mut kept = Vec::with_capacity(chains.len());
+    for c in chains.drain(..) {
+        work.pay(1 + c.verts.len() / 64)?;
+        // The curve passes within each vertex's own bound of it, so the best known one tells its part.
+        let Some(&(uv, by)) = c.verts.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+            kept.push(c);
+            continue;
+        };
+        let p = ns.point(uv);
+        let r = round(&[p]);
+        let known = (place(&p), up(by + r));
+        if !d.passes_other_part(known, tol, r) {
+            kept.push(c);
+            continue;
+        }
+        work.pay(c.verts.len())?;
+        let at: Vec<Point3> = c.verts.iter().map(|v| ns.point(v.0)).collect();
+        let r = round(&at);
+        let err = c.verts.iter().fold(0.0_f64, |m, v| m.max(v.1));
+        // The curve is within the sag and the vertices' own bounds of the chords.
+        let reach = up(c.sag + up(err + r));
+        let y: Vec<[f64; 3]> = at.iter().map(place).collect();
+        // Pieces are linked by place, so two of the two parts could be in one chain: it stays.
+        let own = y.iter().zip(&c.verts).any(|(y, v)| {
+            let e = up(v.1 + r);
+            d.on_field_part(y.map(|x| Ivl::from(x) + Ivl::new(-e, e)))
+        });
+        let closing = c.ends.is_none().then(|| y.last().zip(y.first())).flatten();
+        let line: Vec<[[f64; 3]; 2]> = (y.iter().zip(y.iter().skip(1)))
+            .chain(closing)
+            .map(|(p, q)| [*p, *q])
+            .collect();
+        if own || !d.runs_on_other_part(known, &line, reach, tol, r) {
+            kept.push(c);
+        }
+    }
+    *chains = kept;
+    Ok(())
 }
 
 /// The nodes read on a difference form, each at its saddle with the radius of its ball ([`ball`]),
@@ -9083,6 +9140,14 @@ pub(super) fn traced(
     let mut chains = if let Some(d) = form.divided() {
         let mut chains = link(ne, &arcs, &ports, &boxes, true)
             .map_err(|s| unresolved_at(ns.point(s.uv), s.size))?;
+        off_other_part(
+            &mut chains,
+            d,
+            form.origin(),
+            ns,
+            tol,
+            &mut Meter { budget, stop },
+        )?;
         balls = node_arms(d, form.origin(), (ns, ne), &ports, &joins, &mut chains, tol)?;
         // A chain that stays in one node's ball lies inside that node: it is no branch.
         chains.retain(|c| {
@@ -9134,13 +9199,16 @@ pub(super) fn traced(
     // and so is one the net side's periodic seams cut into chains (MR1p), or the seam of a
     // NURBS net whose end rows close within the coincidence (PF3943, [`seams`]).
     let seams = seams(ns, ne, tol);
-    let loops = seam_loops(&chains, ne, seams, |uv| {
-        ports
-            .values()
-            .filter(|(p, _, _)| p.x.to_bits() == uv.x.to_bits() && p.y.to_bits() == uv.y.to_bits())
-            .map(|(_, s, _)| *s)
-            .reduce(f64::max)
-    });
+    let slack = || ports.values().map(|(p, s, _)| (*p, *s));
+    let meter = &mut Meter { budget, stop };
+    let mut loops = seam_loops(&chains, ne, seams, slack(), meter)?;
+    // And so is one a rim of the net side's extent cuts, where the caller's operation leaves it out
+    // (PF11532). perf: the proof of the closed loops, for each chain with both ends on one rim; a
+    // deep one is settled by its first point.
+    if crossings.contains(&super::RimCrossing::Gone) {
+        let cut = rim_loops(&chains, &loops, ne, seams, slack(), meter)?;
+        loops.extend(cut);
+    }
     let lenses = if chains.iter().any(|c| c.ends.is_none()) || !loops.is_empty() {
         let around = Around {
             ns,

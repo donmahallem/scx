@@ -45,7 +45,7 @@ use scx_num::vector2d::{Point2, Vec2};
 use scx_nurbs::Approach;
 
 use crate::cells::parts;
-use crate::paying::{Counted, Free, Parts, Payer, READ_PER_UNIT, paid};
+use crate::paying::{Counted, Free, Parts, Payer, READ_PER_UNIT, paid, paid_whole};
 use crate::record::{EdgeUse, FaceRecord, LoopRecord, UseGeom};
 
 /// Where a uv point lies against a face's region, as far as the enclosures prove.
@@ -72,31 +72,29 @@ const PARTS: usize = 4;
 const SPLITS: u32 = 40;
 /// The most halvings of one part ([`SPLITS`]).
 const SPLIT_BUDGET: u32 = 1023;
-/// The further cuts of each part, in turn, until the signed area's sign shows (up to 256
-/// parts per use), and whether a smooth part takes the second-order form too
-/// ([`part_area`]): a loop whose sign shows at once does no more work than the mean value
-/// form's, and a thin one between curved edges gains the form whose width falls as the
-/// part's length cubed. The last two cuts are for a small loop of fitted NURBS pcurves,
-/// whose knots keep the first-order form (a sliver on a torus that the 64th parts leave
-/// at `[-1.8e-4, 1.7e-3]`). Research 80, EC2.
-const AREA_REFINE: [(usize, bool); 8] = [
-    (1, false),
-    (1, true),
-    (2, true),
-    (4, true),
-    (8, true),
-    (16, true),
-    (32, true),
-    (64, true),
-];
-/// The rounds of halving past the last cut ([`Tree::adapt_sign`]), and the most curved
-/// parts they may add to it: a part beside a pole of the surface (a curve passing `1e-5`
+/// The further cuts of each part, in turn, until the signed area's sign shows, and whether a
+/// smooth part takes the second-order form too ([`part_area`]): a loop whose sign shows at once
+/// does no more work than the mean value form's, and a thin one between curved edges gains the
+/// form whose width falls as the part's length cubed. Research 80, EC2.
+const AREA_REFINE: [(usize, bool); 3] = [(1, false), (1, true), (2, true)];
+/// The cuts of each part the rounds of halving begin from ([`Tree::adapt_sign`]). In a loop whose
+/// parts are evenly wide the rounds halve them all, as further even cuts would.
+// perf: even cuts up to the 64th went before the rounds. Where a curve passes beside a pole a few
+// parts hold all the width, and the other cuts were four fifths of a Boolean's work (issue #3734).
+const ADAPT_FROM: usize = 4;
+/// The most a part is cut before the rounds' own allowance ([`ADAPT_PARTS`]) counts: for a small
+/// loop of fitted NURBS pcurves, whose knots keep the first-order form (a sliver on a torus that
+/// the 64th parts leave at `[-1.8e-4, 1.7e-3]`).
+const ADAPT_EVEN: usize = 64;
+/// The rounds of halving ([`Tree::adapt_sign`]), and the most curved parts they may add past
+/// [`ADAPT_EVEN`] cuts of each: a part beside a pole of the surface (a curve passing `1e-5`
 /// from a sphere's pole) has a `v'` enclosure of its length over that distance, which only
-/// parts of about that length tame, and those are few. Counted as added, not with the last
-/// cut's own: a loop of many pieces (a ball less a cylinder passing `2e-5` from both its
-/// poles, 67 curved pieces cut 64 times each, PF5274) is halved where it is wide, not
-/// refused before its first round.
-const ADAPT_ROUNDS: u32 = 24;
+/// parts of about that length tame, and those are few. Counted past the even cuts: a loop of
+/// many pieces (a ball less a cylinder passing `2e-5` from both its poles, 67 curved pieces cut
+/// 64 times each, PF5274) is halved where it is wide, not refused before its first round.
+/// 24 rounds for the parts beside a pole, some of which halve nothing else, and four for each of
+/// the four halvings from [`ADAPT_FROM`] to [`ADAPT_EVEN`].
+const ADAPT_ROUNDS: u32 = 40;
 const ADAPT_PARTS: usize = 4096;
 /// Poles read between two payments.
 const BLOCK: usize = 4096;
@@ -173,6 +171,19 @@ impl PaidRegion {
         (self.boundary.is_decided()).then(|| self.boundary.is_bounded_region())
     }
 
+    /// [`FaceRecord::contains_uv`].
+    ///
+    /// # Errors
+    ///
+    /// The first error of `pay`, which is not asked again.
+    pub fn side<E>(
+        &self,
+        p: Point2,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Option<UvSide>, E> {
+        paid(pay, |pay| self.boundary.side_paid(&self.rec, p, None, pay))
+    }
+
     /// The uv box of every loop as it is drawn, no whole turn taken off: past it, and past its copies
     /// whole turns away, the loops wind round nothing. `None` where one has no enclosure, and of a
     /// record with no loop.
@@ -226,8 +237,8 @@ struct Tree {
     pieces: Vec<Piece>,
     nodes: Vec<Node>,
     runs: Vec<Run>,
-    /// Each run's part of the signed area about the hull's centre, refinement by
-    /// refinement as they were tried (in order): part `at * runs.len() + r` is run `r`'s at
+    /// Each run's part of the signed area, about its own middle ([`Tree::middle`]), refinement
+    /// by refinement as they were tried (in order): part `at * runs.len() + r` is run `r`'s at
     /// refinement `at`, with what its enclosures came to.
     areas: Vec<(Ivl, usize)>,
     /// The hull of every piece; `None` with no piece.
@@ -279,13 +290,11 @@ struct Node {
 
 /// What an edit kept of a face's boundary, for the edited face's first read: for each loop
 /// equal to one of the face before the edit, that loop's pieces, its part of the signed
-/// area about the centre `c`, and its part of the surface box where the surface is the
-/// same. Making one copies and evaluates nothing it would not have kept; a read fills the
-/// face's cells from it and finds only the new loops.
+/// area, and its part of the surface box where the surface is the same. Making one copies
+/// and evaluates nothing it would not have kept; a read fills the face's cells from it and
+/// finds only the new loops.
 #[derive(Debug, Clone)]
 pub(crate) struct Seed {
-    /// The bits of the centre the area parts are about.
-    c: Option<u64>,
     /// By loop of the edited face. Trailing forgotten loops can be omitted.
     loops: Vec<Option<Kept>>,
     /// The whole UV rectangle mapped on the same surface. A read
@@ -311,6 +320,12 @@ struct Kept {
 pub(crate) struct RunBox(pub(crate) Option<Extent3d>);
 
 impl Seed {
+    /// [`Boundary::loop_box`] of a loop the edit kept.
+    pub(crate) fn loop_box(&self, lp: usize) -> Option<Extent2d> {
+        let kept = self.loops.get(lp)?.as_ref()?;
+        kept.pieces.iter().map(|p| p.bx).reduce(Extent2d::union)
+    }
+
     /// The seed of `rec`, a write of `was` whose boundary is `b`; `bx` the run parts of
     /// `was`'s surface box, where `rec` has the same surface. `None` when no loop is kept.
     pub(crate) fn of_boundary(
@@ -320,7 +335,7 @@ impl Seed {
         rec: &FaceRecord,
     ) -> Option<Self> {
         let t = b.tree.as_ref()?;
-        Self::matched(was, rec, centre(t.hull), |j| {
+        Self::matched(was, rec, |j| {
             let i = t.runs.binary_search_by_key(&j, |r| r.lp as usize).ok()?;
             let run = t.runs.get(i)?;
             Some(Kept {
@@ -346,7 +361,7 @@ impl Seed {
         same_surface: bool,
         rec: &FaceRecord,
     ) -> Option<Self> {
-        Self::matched(was, rec, s.c, |j| {
+        Self::matched(was, rec, |j| {
             let k = s.loops.get(j)?.as_ref()?;
             Some(Kept {
                 bx: k.bx.filter(|_| same_surface),
@@ -359,7 +374,6 @@ impl Seed {
     fn matched(
         was: &FaceRecord,
         rec: &FaceRecord,
-        c: Option<u64>,
         take: impl Fn(usize) -> Option<Kept>,
     ) -> Option<Self> {
         // perf: a cut takes the seed before editing the face. Every
@@ -392,11 +406,10 @@ impl Seed {
                 .map(|lp| take(was.loops.iter().position(|l| l == lp)?))
                 .collect()
         };
-        loops.iter().any(Option::is_some).then_some(Self {
-            c,
-            loops,
-            whole: None,
-        })
+        loops
+            .iter()
+            .any(Option::is_some)
+            .then_some(Self { loops, whole: None })
     }
 
     /// Invalidate a loop without disturbing the indices of its neighbours.
@@ -417,11 +430,6 @@ impl Seed {
     pub(crate) fn bx(&self, lp: usize) -> Option<RunBox> {
         self.loops.get(lp)?.as_ref()?.bx
     }
-}
-
-/// The bits of the centre of `hull` that the area parts are about.
-fn centre(hull: Option<Extent2d>) -> Option<u64> {
-    hull.map(|h| h.mid().x.to_bits())
 }
 
 /// The sign of the signed area in `rec`'s uv of each of `loops` alone (on `rec`'s surface),
@@ -513,7 +521,7 @@ impl Boundary {
     }
 
     /// The boundary of `rec`, the same bits as [`Boundary::build`], each loop `seed` kept
-    /// taking its pieces (and its part of the area, where the centre is the same) from it.
+    /// taking its pieces and its part of the area from it.
     pub(crate) fn made(rec: &FaceRecord, seed: Option<&Seed>) -> Self {
         Self::made_paid(rec, seed, None, &mut Free)
     }
@@ -540,7 +548,6 @@ impl Boundary {
         let sign = if tree.runs.is_empty() {
             Some(Ordering::Less)
         } else {
-            let seed = seed.filter(|s| s.c == centre(tree.hull));
             tree.area_sign(rec, seed, &mut pay)
         };
         if sign == Some(Ordering::Greater) {
@@ -589,6 +596,13 @@ impl Boundary {
         uncut(self.tree.as_ref()?, self.decided, window(&rec.surface))
     }
 
+    /// A box holding every pcurve of loop `lp`, as drawn; `None` for one of points alone.
+    pub(crate) fn loop_box(&self, lp: usize) -> Option<Extent2d> {
+        let t = self.tree.as_ref()?;
+        let i = t.runs.binary_search_by_key(&lp, |r| r.lp as usize).ok()?;
+        Some(t.nodes.get(t.runs.get(i)?.root as usize)?.bx)
+    }
+
     /// Each run's loop index and its pieces' boxes, the runs in loop order.
     pub(crate) fn run_boxes(
         &self,
@@ -624,13 +638,14 @@ impl Boundary {
         self.decided && self.tree.as_ref().is_some_and(|t| t.w_in == 1)
     }
 
-    /// For an outer region, the unclipped box the winding test uses. A point
-    /// strictly outside gives zero crossings on the first or second ray.
-    pub(crate) fn outer_hull(&self) -> Option<Extent2d> {
-        self.tree
-            .as_ref()
-            .filter(|t| self.decided && t.w_in == 1)?
-            .hull
+    /// The hull of all pieces used by `winding_of_lifts`, before domain clipping.
+    pub(crate) fn winding_hull(&self) -> Option<Extent2d> {
+        self.tree.as_ref().filter(|_| self.decided)?.hull
+    }
+
+    /// How many pieces the uses are cut into.
+    pub(crate) fn pieces(&self) -> usize {
+        self.tree.as_ref().map_or(0, |t| t.pieces.len())
     }
 
     /// How many pieces, and how many bytes the cell holds on the heap.
@@ -662,6 +677,28 @@ impl Boundary {
         p: Point2,
         kept: Option<&mut Enclosed>,
     ) -> Option<UvSide> {
+        self.side_paid(rec, p, kept, &mut Free)
+    }
+
+    /// [`Boundary::side`] with `pay` asked before each step, however large.
+    pub(crate) fn side_by<E>(
+        &self,
+        rec: &FaceRecord,
+        p: Point2,
+        kept: Option<&mut Enclosed>,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Option<UvSide>, E> {
+        paid_whole(pay, |pay| self.side_paid(rec, p, kept, pay))
+    }
+
+    /// [`Boundary::side_kept`], each step paid for first; `None` too where `pay` ends it.
+    fn side_paid(
+        &self,
+        rec: &FaceRecord,
+        p: Point2,
+        kept: Option<&mut Enclosed>,
+        pay: &mut impl Payer,
+    ) -> Option<UvSide> {
         let tree = self.tree.as_ref().filter(|_| self.decided)?;
         if !(p.x.is_finite() && p.y.is_finite()) {
             return None;
@@ -681,9 +718,13 @@ impl Boundary {
             // No loop: the whole domain.
             return Some(if edge { UvSide::Near } else { UvSide::Inside });
         };
-        let us = lifts(dom.u, p.x, hull.min().x, hull.max().x)?;
-        let vs = lifts(dom.v, p.y, hull.min().y, hull.max().y)?;
-        match tree.winding_of_lifts(rec, &us, &vs, kept, &mut Free) {
+        let us = Lifts::over(dom.u, [p.x, p.x], [hull.min().x, hull.max().x])?;
+        let vs = Lifts::over(dom.v, [p.y, p.y], [hull.min().y, hull.max().y])?;
+        if !pay.stores(|| 1 + (us.len() + vs.len()) / READ_PER_UNIT) {
+            return None;
+        }
+        let (us, vs) = (us.list(), vs.list());
+        match tree.winding_of_lifts(rec, &us, &vs, kept, pay) {
             Step::Near => Some(UvSide::Near),
             Step::Undecided | Step::Unpaid => None,
             Step::Count(w) if w != tree.w_in => Some(UvSide::Outside),
@@ -711,6 +752,17 @@ impl Boundary {
         kept: Option<&mut Enclosed>,
     ) -> Option<UvSide> {
         self.side_cell_paid(rec, cell, kept, &mut Free)
+    }
+
+    /// [`Boundary::side_cell`] with `pay` asked before each step, however large.
+    pub(crate) fn side_cell_by<E>(
+        &self,
+        rec: &FaceRecord,
+        cell: Extent2d,
+        kept: Option<&mut Enclosed>,
+        pay: &mut impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Option<UvSide>, E> {
+        paid_whole(pay, |pay| self.side_cell_paid(rec, cell, kept, pay))
     }
 
     /// [`Boundary::side_cell_kept`], each step paid for first; `None` too where `pay` ends it.
@@ -891,7 +943,7 @@ impl Tree {
     }
 
     /// The sign of the chains' signed area, refined until it shows; each loop `seed` kept
-    /// taking its parts from it (`seed` about this tree's centre).
+    /// taking its parts from it.
     ///
     /// Two uses of a loop that undo each other ([`LoopRecord::undone`]: a slit's) hold no area
     /// together and are left out of it, the steps over the gaps at their ends kept.
@@ -932,42 +984,38 @@ impl Tree {
         self.adapt_sign(rec, &undone, pay)
     }
 
-    /// The sign of the last cut's area with its widest curved parts halved in rounds:
+    /// The sign of the area cut [`ADAPT_FROM`] times with its widest curved parts halved in rounds:
     /// each round halves every curved part at least half as wide as the widest, until the
-    /// sign shows, [`ADAPT_ROUNDS`] pass or the parts added would pass [`ADAPT_PARTS`]. Where the
-    /// uniform cuts leave a few parts wide (beside a pole), this reaches them alone.
+    /// sign shows, [`ADAPT_ROUNDS`] pass or the parts added would pass [`ADAPT_PARTS`]. Where
+    /// even cuts leave a few parts wide (beside a pole), this reaches them alone.
     fn adapt_sign(
         &self,
         rec: &FaceRecord,
         undone: &[(u32, u32)],
         pay: &mut impl Payer,
     ) -> Option<Ordering> {
-        let c = Ivl::from(self.hull?.mid().x);
-        let (k, taylor) = *AREA_REFINE.last()?;
-
+        let (k, taylor) = (ADAPT_FROM, true);
         let mut fixed = Ivl::from(0.0);
-        let mut curved: Vec<(&Curve2, f64, f64, bool, Ivl)> = Vec::new();
+        // Each part of a curve, whether it is walked down, its run's middle and its area.
+        let mut curved: Vec<(&Curve2, [f64; 2], bool, Ivl, Ivl)> = Vec::new();
         for run in &self.runs {
+            let c = self.middle(run)?;
             for i in run.first..run.end {
                 match self.piece_area(rec, undone, run, i, c, pay)? {
                     Contrib::Fixed(a) => fixed = fixed + a,
                     Contrib::Curved(curve, lo, hi, rev) => {
                         for (a, b) in parts(lo, hi, k) {
-                            curved.push((
-                                curve,
-                                a,
-                                b,
-                                rev,
-                                paid_area(curve, [a, b], c, taylor, pay)?,
-                            ));
+                            let area = paid_area(curve, [a, b], c, taylor, pay)?;
+                            curved.push((curve, [a, b], rev, c, area));
                         }
                     }
                 }
             }
         }
         let signed = |rev: bool, a: Ivl| if rev { neg(a) } else { a };
-        // The parts the rounds add, against [`ADAPT_PARTS`].
+        // The parts the rounds add, and the most they may.
         let mut added = 0_usize;
+        let most = ADAPT_PARTS + curved.len() * (ADAPT_EVEN / ADAPT_FROM - 1);
         for _ in 0..ADAPT_ROUNDS {
             // each round goes over all of them a few times
             if !pay.stores(|| 1 + curved.len() / 4) {
@@ -975,7 +1023,7 @@ impl Tree {
             }
             let total = curved
                 .iter()
-                .fold(fixed, |t, &(_, _, _, rev, a)| t + signed(rev, a));
+                .fold(fixed, |t, &(_, _, rev, _, a)| t + signed(rev, a));
             // A part not enclosed (beside a pole) is the widest and is halved below, as the
             // boxes' parts are ([`SPLITS`]); the sign shows only once it is enclosed.
             if total.lo > 0.0 {
@@ -988,30 +1036,41 @@ impl Tree {
             let wide = |a: Ivl| a.hi - a.lo >= 0.5 * widest;
             let more = curved.iter().filter(|p| wide(p.4)).count();
             added += more;
-            if more == 0 || added > ADAPT_PARTS {
+            if more == 0 || added > most {
                 return None;
             }
             let mut next = Vec::with_capacity(curved.len() + more);
-            for &(curve, a, b, rev, area) in &curved {
+            for &(curve, [a, b], rev, c, area) in &curved {
                 if !wide(area) {
-                    next.push((curve, a, b, rev, area));
+                    next.push((curve, [a, b], rev, c, area));
                     continue;
                 }
                 let m = 0.5 * (a + b);
                 if !(a < m && m < b) {
                     return None;
                 }
-                next.push((curve, a, m, rev, paid_area(curve, [a, m], c, taylor, pay)?));
-                next.push((curve, m, b, rev, paid_area(curve, [m, b], c, taylor, pay)?));
+                for half in [[a, m], [m, b]] {
+                    let area = paid_area(curve, half, c, taylor, pay)?;
+                    next.push((curve, half, rev, c, area));
+                }
             }
             curved = next;
         }
         None
     }
 
-    /// An enclosure of `sum ∮ (u - c) dv` over every chain, each curved part cut `k` more
-    /// times, a smooth one's second-order form met where `taylor` (refinement `at`, the
-    /// next not tried): the sum of the runs' parts in loop order, each kept in `areas`.
+    /// The `u` that `run`'s part of the area is about: the middle of its own box. A run is a
+    /// closed chain, so its area is the same about any `u`.
+    /// perf: a function of the loop alone, so an edit that moves the face's hull (a cut
+    /// through its outline) keeps the parts of the loops it leaves alone.
+    fn middle(&self, run: &Run) -> Option<Ivl> {
+        Some(Ivl::from(self.nodes.get(run.root as usize)?.bx.mid().x))
+    }
+
+    /// An enclosure of `sum ∮ (u - c) dv` over every chain, `c` its own middle, each curved
+    /// part cut `k` more times, a smooth one's second-order form met where `taylor`
+    /// (refinement `at`, the next not tried): the sum of the runs' parts in loop order, each
+    /// kept in `areas`.
     fn area(
         &mut self,
         rec: &FaceRecord,
@@ -1021,7 +1080,6 @@ impl Tree {
         seed: Option<&Seed>,
         pay: &mut impl Payer,
     ) -> Option<Ivl> {
-        let c = Ivl::from(self.hull?.mid().x);
         self.areas.reserve_exact(self.runs.len());
         let mut total = Ivl::from(0.0);
         for run in &self.runs {
@@ -1038,7 +1096,7 @@ impl Tree {
                 Some(kept) => kept,
                 None => {
                     let mut pay = Counted::new(&mut *pay);
-                    let a = self.run_area(rec, undone, run, c, (k, taylor), &mut pay)?;
+                    let a = self.run_area(rec, undone, run, (k, taylor), &mut pay)?;
                     (a, pay.work)
                 }
             };
@@ -1055,10 +1113,10 @@ impl Tree {
         rec: &FaceRecord,
         undone: &[(u32, u32)],
         run: &Run,
-        c: Ivl,
         (k, taylor): (usize, bool),
         pay: &mut impl Payer,
     ) -> Option<Ivl> {
+        let c = self.middle(run)?;
         if !pay.stores(|| 1 + (run.end - run.first) as usize / READ_PER_UNIT) {
             return None;
         }
@@ -1930,6 +1988,11 @@ fn met(p: P, h: Extent2d) -> P {
 }
 
 fn at(curve: &Curve2, t: f64) -> Option<P> {
+    if let Curve2::Nurbs(n) = curve
+        && let Some([x, y]) = crate::cells::knot_point(n, t)
+    {
+        return Some(Point2::new(x, y));
+    }
     let p = curve.point_over(Ivl::from(t));
     (p.x.is_finite() && p.y.is_finite()).then_some(p)
 }
@@ -2026,19 +2089,13 @@ fn turns_between(lo: f64, hi: f64) -> Option<core::ops::RangeInclusive<i64>> {
     (hi - lo < MOST_LIFTS).then_some(lo..=hi)
 }
 
-/// The lifts of `x` by whole periods that may fall in `lo..=hi`, each enclosed: `x` alone
-/// on an open direction; `None` where the range is not finite or too far out ([`turns_between`]).
+/// The lifts of a range by whole periods that may meet another, told before they are listed: their
+/// number follows the widths of both.
 ///
 /// Every lift the face's hull reaches is tried, however many turns the hull spans: a thread's
 /// face on a cylinder winds 7.7 turns (row `PF970`), and the point may lie on any of them.
 /// The count is the hull's own width in periods, so the work follows the face's loops, which
 /// are at least that long.
-fn lifts(d: ParamDomain, x: f64, lo: f64, hi: f64) -> Option<Vec<Ivl>> {
-    Some(Lifts::over(d, [x, x], [lo, hi])?.list())
-}
-
-/// The lifts of a range by whole periods that may meet another, told before they are listed: their
-/// number follows the widths of both. As [`lifts`], every lift the hull reaches.
 struct Lifts {
     of: Ivl,
     /// The period and the whole turns; `None` on an open direction, where the range is its only lift.
@@ -2169,6 +2226,51 @@ mod tests {
                 interval: Extent1d::new(0.0, n as f64).unwrap(),
             },
         )])
+    }
+
+    /// The strip `thick` high under the image of a curve that passes `off` beside a pole, `n` spans
+    /// each way: `u` turns by half a turn within some `off` of its length.
+    fn strip_beside_a_pole(n: i32, off: f64, thick: f64) -> LoopRecord {
+        let place = |s: f64, down: f64| [fmath::atan2(s, off), -fmath::hypot(s, off) - down];
+        let share = |i: i32| f64::from(i) / f64::from(n);
+        // Under it one way and back over it, from one side of the pole to the other.
+        let there = (-n..=n).map(|i| (share(i), place(share(i), thick)));
+        let back = (-n..=n)
+            .rev()
+            .map(|i| (3.0 - share(i), place(share(i), 0.0)));
+        let end = (5.0, place(-1.0, thick));
+        let (at, points): (Vec<f64>, Vec<[f64; 2]>) =
+            there.chain(back).chain(core::iter::once(end)).unzip();
+        let mut knots = vec![-1.0];
+        knots.extend(at);
+        knots.push(5.0);
+        let curve = scx_nurbs::NurbsCurve::<2>::new(
+            scx_nurbs::KnotVector::new(1, knots).unwrap(),
+            points,
+            None,
+        )
+        .unwrap();
+        LoopRecord::new(vec![EdgeUse::new(
+            EdgeId::from_raw(0),
+            Sense::Forward,
+            UseGeom::Pcurve {
+                curve: Curve2::Nurbs(std::sync::Arc::new(curve)),
+                interval: Extent1d::new(-1.0, 5.0).unwrap(),
+            },
+        )])
+    }
+
+    /// Issue #3734: where a curve passes beside a pole a few parts of its image hold all the width
+    /// of the area's enclosure, and those alone are cut on. Every part cut alike took 826 units of
+    /// work for the last three.
+    #[test]
+    fn a_strip_beside_a_pole_is_cut_where_it_is_wide() {
+        for (off, thick) in [(1e-2, 1e-1), (1e-3, 1e-2), (1e-4, 1e-2), (1e-4, 1e-3)] {
+            let strip = strip_beside_a_pole(50, off, thick);
+            let b = Boundary::build(&face(plane(), vec![strip]));
+            assert!(b.decided, "{off:e} {thick:e}");
+            assert!(b.work <= 200, "{off:e} {thick:e}: {}", b.work);
+        }
     }
 
     /// Row PF11295: a dense region is paid for before it is read, its stored outline and then each
@@ -2429,8 +2531,7 @@ mod tests {
         );
         let was = Boundary::build(&old);
         let kept = |s: &Seed| s.loops.iter().map(Option::is_some).collect::<Vec<_>>();
-        // Loops kept in another order, one dropped, one new: the same centre, so the kept
-        // runs' areas carry too.
+        // Loops kept in another order, one dropped, one new.
         let new = face(
             plane(),
             vec![outer, hole(-2.0, 1.0), hole(2.0, -2.0), disc.clone()],
@@ -2439,8 +2540,8 @@ mod tests {
         assert_eq!(kept(&seed), [true, true, false, true]);
         let got = Boundary::made(&new, Some(&seed));
         assert_eq!(format!("{got:?}"), format!("{:?}", Boundary::build(&new)));
-        // A new outer loop moves the centre: the kept hole's pieces carry, its area is
-        // found again, and the bits are still the built ones; a seed seeds the same.
+        // A new outer loop, its middle elsewhere: the kept hole's pieces and area carry, and
+        // the bits are still the built ones; a seed seeds the same.
         let wider = polygon(&[(-3.0, -3.0), (4.0, -3.0), (4.0, 3.0), (-3.0, 3.0)]);
         let moved = face(plane(), vec![wider.clone(), disc]);
         let seed = Seed::of_boundary(&new, &got, None, &moved).unwrap();
@@ -2453,6 +2554,58 @@ mod tests {
         // No loop kept: no seed.
         let other = face(plane(), vec![wider, hole(0.0, 0.0)]);
         assert!(Seed::of_boundary(&new, &got, None, &other).is_none());
+    }
+
+    /// A cut through a face's outline moves the outline's middle, and each loop it leaves alone
+    /// keeps its part of the area: the parts are read from the seed, told here by a mark in each,
+    /// whatever the new outline is (#2478).
+    #[test]
+    fn a_kept_loops_area_is_not_found_again_under_another_outline() {
+        let outer = polygon(&[(-3.0, -3.0), (3.0, -3.0), (3.0, 3.0), (-3.0, 3.0)]);
+        let holes = [
+            hole(1.0, 1.0),
+            conic_circle(Sense::Reversed),
+            hole(-2.0, 1.0),
+        ];
+        let with = |outer: LoopRecord| {
+            face(
+                plane(),
+                core::iter::once(outer).chain(holes.clone()).collect(),
+            )
+        };
+        let old = with(outer);
+        let was = Boundary::build(&old);
+        let shapes: [&[(f64, f64)]; 3] = [
+            &[(-3.0, -3.0), (4.0, -3.0), (4.0, 3.0), (-3.0, 3.0)],
+            &[(-9.0, -3.0), (3.0, -3.0), (3.0, 3.0), (-3.0, 3.0)],
+            &[
+                (-3.0, -3.0),
+                (3.0, -3.0),
+                (3.0, 2.0),
+                (2.5, 3.0),
+                (-3.0, 3.0),
+            ],
+        ];
+        for shape in shapes {
+            let new = with(polygon(shape));
+            let mut seed = Seed::of_boundary(&old, &was, None, &new).unwrap();
+            let built = Boundary::build(&new);
+            assert_eq!(
+                format!("{:?}", Boundary::made(&new, Some(&seed))),
+                format!("{built:?}")
+            );
+            let mark = |lp: usize| Ivl::from(-1e-3 * lp as f64);
+            for (lp, kept) in seed.loops.iter_mut().enumerate().skip(1) {
+                for part in &mut kept.as_mut().unwrap().area {
+                    part.0 = mark(lp);
+                }
+            }
+            let got = Boundary::made(&new, Some(&seed)).tree.unwrap();
+            let parts: Vec<Ivl> = got.areas.iter().map(|a| a.0).collect();
+            assert_eq!(parts.len(), got.runs.len(), "one refinement tells the sign");
+            assert_eq!(parts[1..], [1, 2, 3].map(mark), "{shape:?}");
+            assert_eq!(parts[0], built.tree.unwrap().areas[0].0, "{shape:?}");
+        }
     }
 
     /// What a boundary comes to is the record's own, whether its loops were enclosed or taken from
@@ -3198,6 +3351,48 @@ mod tests {
         );
     }
 
+    /// The side of a point read by a payer is the one nobody pays for; a payment refused ends it, and is the
+    /// last asked. Each loop is paid for, and a step of any size is asked for.
+    #[test]
+    fn a_paid_side_is_the_side() {
+        let faces = [
+            face(plane(), vec![polygon(&SQUARE)]),
+            face(plane(), vec![circle(2.0, Sense::Forward)]),
+            face(plane(), vec![zigzag(300)]),
+            holed_band(0.1),
+            dense_square(500, 0.2, 0.7),
+        ];
+        for f in faces {
+            let b = Boundary::build(&f);
+            for k in 0..60 {
+                let p = Point2::new(-2.5 + 0.17 * f64::from(k), 0.013 + 0.031 * f64::from(k));
+                let mut calls = 0;
+                let Ok(side) = b.side_by(&f, p, None, &mut |_| {
+                    calls += 1;
+                    Ok::<_, core::convert::Infallible>(())
+                });
+                assert_eq!(side, b.side(&f, p), "{p:?}");
+                for last in (0..calls).step_by(5) {
+                    let mut asked = 0;
+                    let got = b.side_by(&f, p, None, &mut |_| {
+                        asked += 1;
+                        if asked > last { Err(()) } else { Ok(()) }
+                    });
+                    assert_eq!((got, asked), (Err(()), last + 1));
+                }
+            }
+        }
+        let mut asked = 0;
+        let got = paid_whole(
+            &mut |n| {
+                asked = n;
+                Ok::<_, ()>(())
+            },
+            |pay| pay.takes(|| 1 << 20),
+        );
+        assert_eq!((got, asked), (Ok(true), 1 << 20));
+    }
+
     /// Halving toward a point beside a cluster of knots reads all of them each time, and pays for them
     /// each time; a payment refused on the way ends the query there.
     #[test]
@@ -3484,6 +3679,18 @@ mod tests {
             while let Some((c, depth)) = cells.pop() {
                 let fresh = b.side_cell(&f, c);
                 assert_eq!(b.side_cell_kept(&f, c, Some(&mut kept)), fresh, "{c:?}");
+                // Paid for, the kept ones are charged like new ones.
+                let [mut anew, mut again] = [0; 2];
+                let paid = b.side_cell_by(&f, c, None, &mut |n| {
+                    anew += n;
+                    Ok::<(), ()>(())
+                });
+                assert_eq!(paid, Ok(fresh));
+                let paid = b.side_cell_by(&f, c, Some(&mut kept), &mut |n| {
+                    again += n;
+                    Ok::<(), ()>(())
+                });
+                assert_eq!((paid, again), (Ok(fresh), anew));
                 asked += 1;
                 if fresh == Some(UvSide::Near) && depth < 6 {
                     let (lo, hi) = (c.min(), c.max());

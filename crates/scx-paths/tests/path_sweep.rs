@@ -14,7 +14,7 @@ use core::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::Arc;
 
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
-use scx_brep::{Brep, Document};
+use scx_brep::{Brep, Document, ShellRecord};
 use scx_make::{
     MakeError, Orientation, PathFrame, Rail, RailFit, Rails, Refusal, Shape, Unsupported,
 };
@@ -1030,6 +1030,41 @@ fn a_closed_planar_spline_closes_on_itself() {
     let (b, _, _) = sweep(&square, &start, &path, Shape::PLAIN).unwrap();
     near(volume(&b), length, 1e-3, "square tube");
     assert_eq!(b.faces().count(), 4, "four walls, no caps");
+}
+
+/// The tube's walls alone, a closed sheet, look out of it (`PF11954`), whichever way its profile
+/// is drawn: with the region behind its faces filled they enclose it.
+#[test]
+fn a_closed_tube_s_walls_look_outward() {
+    let fit = vec![
+        p3(0.0, 0.0, 0.0),
+        p3(10.0, 0.0, 0.0),
+        p3(10.0, 10.0, 0.0),
+        p3(0.0, 10.0, 0.0),
+        p3(0.0, 0.0, 0.0),
+    ];
+    let (path, start) = ring(fit);
+    for sense in [Sense::Forward, Sense::Reversed] {
+        let circle = vec![Segment::circle(Point2::ORIGIN, 0.5, sense)];
+        let chain = Polycurve::new(circle, doc().resolution()).unwrap();
+        let sheet = run(|cx| {
+            let plain = PathFrame::Shaped(Shape::PLAIN);
+            let budget = &mut Budget::unlimited();
+            sweep_point_path_open(&chain, &start, &path, &plain, cx, budget)
+                .unwrap()
+                .body
+        });
+        let outside = sheet.shells().next().unwrap().id();
+        let faces: Vec<_> = sheet.faces().map(scx_brep::Face::id).collect();
+        let mut draft = sheet.edit();
+        let region = draft.add_region(true).unwrap();
+        let within = draft.add_shell(ShellRecord::new(region)).unwrap();
+        for f in faces {
+            draft.edit_face(f, |f| f.sides = [outside, within]);
+        }
+        assert_eq!(draft.shells_enclose(&[within]).as_slice(), [Some(true)]);
+        draft.finish(&doc()).unwrap();
+    }
 }
 
 /// Round a loop that does not lie in a plane, and has no mirror, the frame comes back turned
@@ -4079,15 +4114,16 @@ fn an_open_leaning_profile_s_ends_are_not_one_wall() {
     let report = scx_check::check(&made.body, &mut plain.cx(&d), scx_check::Scope::Import).unwrap();
     assert!(report.list.is_empty(), "{:?}", report.list);
     assert_eq!(made.body.faces().count(), 6);
-    // the proof is the operation's work, and the first of it (4067 units), then the stations (to
-    // 4173, PF6801), then the search of the sheet for a place where it passes through itself
-    // (PF10040), the most of it here: a budget that ends in any of them says so
+    // the proof is the operation's work, and the first of it (it ends between 28,890 and 28,900
+    // units: a pair is charged for each of the 32 parts the path is read in, PF11780), then the
+    // stations (to 29000, PF6801), then the search of the sheet for a place where it passes
+    // through itself (PF10040): a budget that ends in any of them says so
     let all = budget.used();
-    assert!(all > 2 * 4173, "{all}");
+    assert!(all > 29_000 + 4173, "{all}");
     for (limit, name) in [
         (2000, "property_exhausted"),
-        (4100, "exhausted"),
-        (all / 2, "exhausted"),
+        (28_950, "exhausted"),
+        ((29_000 + all) / 2, "exhausted"),
         (all - 1, "exhausted"),
     ] {
         let e = open(&hook(-10.0, -8.5), &mut Budget::new(limit)).unwrap_err();

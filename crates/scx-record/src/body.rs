@@ -12,10 +12,12 @@
 //!   ([`Brep::removed`], from version 15): each one's way out, area and volume bound, in
 //!   order; then the sampled decisions and retries its operations took ([`Brep::noted`], from
 //!   version 18), each its kind and owed proof, once; then whether its closed shells' sides
-//!   hold ([`Brep::sides_hold`], from version 26); last, the contacts some of the features left
+//!   hold ([`Brep::sides_hold`], from version 26); then the contacts some of the features left
 //!   out were collapsed into ([`Brep::removed_on`], from version 27): each one's index in that
 //!   list, its kind and figures (a piece of a line, its two ends) and the edges along it
-//!   ([`Brep::removed_along`]), in the order of the features.
+//!   ([`Brep::removed_along`]), in the order of the features; then the runs of the crossings
+//!   noted at vertices ([`scx_brep::Vertex::crossing_runs`], from version 38): each such vertex's
+//!   index and its runs, each the point, the two walls and the length.
 //! - **What is not.** Cells, which are rebuilt on demand; the face list of a shell and the
 //!   edges of a vertex, which views find; the resolution, which is the reader's
 //!   [`Document`]'s, as at every `finish`.
@@ -44,11 +46,12 @@ use std::sync::Arc;
 
 use scx_brep::op::{Removal, Removed};
 use scx_brep::{
-    Brep, Document, Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, EntityKind, FaceId, FaceRecord,
-    Fin, LinePiece, LoopRecord, RegionId, ShellId, ShellRecord, TableFull, UseGeom, VertexId,
-    VertexRecord,
+    Brep, CrossingRun, CrossingRuns, Document, Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse,
+    EntityKind, FaceId, FaceRecord, Fin, LinePiece, LoopRecord, RegionId, ShellId, ShellRecord,
+    TableFull, UseGeom, VertexId, VertexRecord,
 };
 use scx_curve::{Curve, Curve2};
+use scx_num::budget::{Budget, Stop};
 use scx_num::cert::{
     Basis, Cert, Claim, Debts, EdgeEnd, MAX_READS, Method, Owed, Reads, Recorded, SeveralDebts,
 };
@@ -140,6 +143,55 @@ pub fn decode(bytes: &[u8], doc: &Document, limits: Limits) -> Result<Brep, Read
     decode_written_by(bytes, doc, limits, WrittenBy::Unstated)
 }
 
+/// [`decode`] whose proofs and fits charge `budget` and end when `stop` is set: a record states
+/// surfaces that are proved, or built, again as they are read. Not yet within the budget nor ended
+/// by `stop`: path sweeps, canals, tapered walls, the check of a stored blend net
+/// ([`scx_surface::blend::BlendNet::from_parts`]) and the body's own finish. Reading the numbers
+/// themselves charges nothing and does not look at `stop`.
+///
+/// # Errors
+///
+/// As [`decode`], and of kind [`ErrorKind::Exhausted`] when the budget runs out and
+/// [`ErrorKind::Cancelled`] when `stop` is set.
+///
+/// [`ErrorKind::Exhausted`]: scx_num::error::ErrorKind::Exhausted
+/// [`ErrorKind::Cancelled`]: scx_num::error::ErrorKind::Cancelled
+pub fn decode_within(
+    bytes: &[u8],
+    doc: &Document,
+    limits: Limits,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Brep, ReadError> {
+    let mut r = Reader::new(bytes)
+        .into_model(doc.resolution())
+        .within(*budget, stop);
+    let body = take_body(&mut r, bytes.len(), *doc, limits);
+    *budget = *r.work().0;
+    body
+}
+
+/// [`read_text`] whose proofs and fits charge `budget` and end when `stop` is set, with the same
+/// left out as in [`decode_within`].
+///
+/// # Errors
+///
+/// As [`decode_within`].
+pub fn read_text_within(
+    text: &str,
+    doc: &Document,
+    limits: Limits,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Brep, ReadError> {
+    let mut r = TextReader::new(text)
+        .into_model(doc.resolution())
+        .within(*budget, stop);
+    let body = take_body(&mut r, text.len(), *doc, limits);
+    *budget = *r.work().0;
+    body
+}
+
 /// [`decode`] of a record the caller knows was written by `by` ([`WrittenBy`]).
 ///
 /// A false `by` can read another shape than the one written, silently: it must rest on what
@@ -156,7 +208,7 @@ pub fn decode_written_by(
     by: WrittenBy,
 ) -> Result<Brep, ReadError> {
     take_body(
-        Reader::new(bytes)
+        &mut Reader::new(bytes)
             .into_model(doc.resolution())
             .written_by(by),
         bytes.len(),
@@ -191,7 +243,7 @@ pub fn read_text_written_by(
     by: WrittenBy,
 ) -> Result<Brep, ReadError> {
     take_body(
-        TextReader::new(text)
+        &mut TextReader::new(text)
             .into_model(doc.resolution())
             .written_by(by),
         text.len(),
@@ -381,6 +433,22 @@ fn put_body<S: Sink>(b: &Brep, w: &mut S) -> Result<(), WriteError> {
         w.list(&edges, |w, e| {
             w.u32(e.raw());
             Ok(())
+        })
+    })?;
+    w.line();
+    let noted: Vec<(u32, &[CrossingRun])> = ids(b.vertex_slots())
+        .filter_map(|i| Some((i, b.vertex(VertexId::from_raw(i))?.crossing_runs())))
+        .filter(|(_, runs)| !runs.is_empty())
+        .collect();
+    w.list(&noted, |w, (i, runs)| {
+        w.line();
+        w.u32(*i);
+        w.list(runs, |w, r| {
+            put_point3(w, r.at())?;
+            for wall in r.walls() {
+                Surface::Cylinder(wall).put(w)?;
+            }
+            w.f64(r.length().mm())
         })
     })
 }
@@ -601,8 +669,8 @@ fn put_cert<S: Sink>(w: &mut S, c: &Cert) -> Result<(), WriteError> {
 type EdgeEntry = (EdgeGeom, Vec<Fin>);
 
 /// `end` is the input's length: where a refusal of the body as a whole is placed.
-fn take_body<R: Source>(
-    mut r: R,
+fn take_body<R: Source + Clone>(
+    r: &mut R,
     end: usize,
     doc: Document,
     limits: Limits,
@@ -624,7 +692,7 @@ fn take_body<R: Source>(
         take_face(r).map_err(|e| e.in_face(FaceId::from_raw(id)))
     })?;
     let edges = r.slots(limits.slots, |r, _| take_edge(r))?;
-    let vertices = r.slots(limits.slots, |r, _| take_vertex(r))?;
+    let mut vertices = r.slots(limits.slots, |r, _| take_vertex(r))?;
     let removed = if version >= REMOVED_SINCE {
         r.line();
         r.list(|r| {
@@ -682,7 +750,11 @@ fn take_body<R: Source>(
             along.push(x);
         }
     }
-    r.finish()?;
+    if version >= RUNS_SINCE {
+        r.line();
+        take_crossing_runs(r, &mut vertices)?;
+    }
+    r.clone().finish()?;
     // each note once: a repeat is a second spelling of the same body
     for (i, &(at, n)) in noted.iter().enumerate() {
         if noted.iter().take(i).any(|&(_, m)| m == n) {
@@ -863,6 +935,53 @@ const ORIENTED_SINCE: u16 = 26;
 
 /// The first format version that stores [`Brep::removed_on`] and [`Brep::removed_along`].
 const ALONG_SINCE: u16 = 27;
+
+/// The first format version that stores [`scx_brep::Vertex::crossing_runs`].
+const RUNS_SINCE: u16 = 38;
+
+/// The runs of crossings, each noted at its vertex of `vertices`: vertices the body has, in
+/// ascending order, each with one run or more and each run once, as they are written.
+fn take_crossing_runs<R: Source>(
+    r: &mut R,
+    vertices: &mut [Option<VertexRecord>],
+) -> Result<(), ReadError> {
+    let list = r.list(|r| {
+        r.line();
+        let at = r.at();
+        let vertex = r.u32()?;
+        let runs = r.list(|r| {
+            let at = r.at();
+            let bad = || ReadError::new(at, ReadCause::BadCrossingRun);
+            let point = take_point3(r)?;
+            let mut wall = || match Surface::take(r)? {
+                Surface::Cylinder(c) => Ok(c),
+                _ => Err(bad()),
+            };
+            let walls = [wall()?, wall()?];
+            CrossingRun::new(point, walls, Length::from_mm(r.f64()?)).ok_or_else(bad)
+        })?;
+        Ok((at, vertex, runs))
+    })?;
+    let mut last = None;
+    for (at, vertex, runs) in list {
+        let twice = || {
+            let record = "crossing_run";
+            ReadError::new(at, ReadCause::NonCanonical { record })
+        };
+        let v = (vertices.get_mut(vertex as usize)).and_then(Option::as_mut);
+        let v = v.ok_or_else(|| ReadError::new(at, ReadCause::BadCrossingRun))?;
+        if last.is_some_and(|l| l >= vertex) || runs.is_empty() {
+            return Err(twice());
+        }
+        last = Some(vertex);
+        let mut list = CrossingRuns::default();
+        if !runs.into_iter().all(|run| list.note(run)) {
+            return Err(twice());
+        }
+        v.set_crossing_runs(list);
+    }
+    Ok(())
+}
 
 /// A note of [`Brep::noted`] and where it starts in the input.
 fn take_note<R: Source>(r: &mut R) -> Result<(usize, Basis), ReadError> {

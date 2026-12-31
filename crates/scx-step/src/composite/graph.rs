@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use scx_p21::exchange::{Exchange, Instance, Param};
 use scx_p21::product::representation_params;
 
+use super::instruction::{Rule, is_rule, rule};
 use super::{OrientationKind, TableKind};
 
 /// The tables of the practice.
@@ -70,6 +71,9 @@ const OCCURRENCES: [&str; 6] = [
     "PROMISSORY_USAGE_OCCURRENCE",
 ];
 
+/// The relationship of an instruction to the document that specifies it.
+const RELATED: &str = "PRODUCT_DEFINITION_RELATIONSHIP";
+
 const TRANSFORMED: &str = "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION";
 
 /// The records that give a property its representation.
@@ -129,6 +133,8 @@ pub(super) struct Categories<'a> {
     /// As the file writes it, the first of a stock material, else the first that is not `part`
     /// or `ply`.
     pub material: Option<&'a str>,
+    /// It is in the category `document`.
+    pub document: bool,
 }
 
 impl<'a> Categories<'a> {
@@ -141,6 +147,7 @@ impl<'a> Categories<'a> {
             self.material = Some(name);
         }
         self.stock |= stock;
+        self.document |= plain == "document";
     }
 
     pub fn is(&self, layer: &str) -> bool {
@@ -164,6 +171,8 @@ pub(super) struct Property<'a> {
     pub entity: u64,
     pub name: &'a str,
     pub representation: u64,
+    /// Given by a `SHAPE_DEFINITION_REPRESENTATION`, rather than a general property.
+    pub shape_definition: bool,
 }
 
 /// The relationship of a ply angle representation to its basis.
@@ -179,6 +188,12 @@ pub(super) struct AngleLink {
 pub(super) struct Graph<'a> {
     /// The tables, read or not, and the smeared materials.
     pub tables: Vec<(u64, Role)>,
+    /// The instructions for a region of a ply and what specifies them: product definitions,
+    /// also in complex instances.
+    pub rules: Vec<(u64, Rule)>,
+    /// The `PRODUCT_DEFINITION_RELATIONSHIP`s of each instruction that is read, by entity id,
+    /// each with the definition at its other end. `None` where it names none.
+    pub related_to: BTreeMap<u64, Vec<(u64, Option<u64>)>>,
     /// Each definition's occurrences.
     pub below: BTreeMap<u64, Vec<Usage<'a>>>,
     /// Each definition's `MAKE_FROM_USAGE_OPTION`s: (ranking, what it is made from).
@@ -333,12 +348,17 @@ pub(super) fn definition(e: &Instance) -> &[Param] {
 
 /// Whether the file has a laminate table under any of its names.
 pub(super) fn any_table(ex: &Exchange) -> bool {
+    any_composite(ex, false)
+}
+
+/// A reader can also report an orphan instruction when there is no table to filter from a part.
+pub(super) fn any_composite(ex: &Exchange, include_rules: bool) -> bool {
     ex.instances().any(|(_, e)| {
         e.records().iter().any(|r| {
             TABLES.iter().any(|t| t.entity() == r.name)
                 || OLD_TABLES.contains(&r.name.as_str())
                 || r.name == SMEARED
-        })
+        }) || (include_rules && is_rule(e))
     })
 }
 
@@ -346,7 +366,7 @@ impl<'a> Graph<'a> {
     pub fn new(ex: &'a Exchange) -> Self {
         let mut g = Self::default();
         let mut property: BTreeMap<u64, (&str, u64)> = BTreeMap::new();
-        let mut represented: Vec<(u64, u64)> = Vec::new();
+        let mut represented = Vec::new();
         let all = ex.in_id_order();
         for (id, e) in all.iter() {
             g.add(ex, id, e, &mut property, &mut represented);
@@ -367,7 +387,7 @@ impl<'a> Graph<'a> {
                 g.related.entry(b).or_default().push(a);
             }
         }
-        for (p, representation) in represented {
+        for (p, representation, shape_definition) in represented {
             // One given to an aspect itself, with no property between, is the aspect's.
             let direct = || ex.get(p).and_then(|e| aspect(ex, e)).map(|_| ("", p));
             let Some((name, of)) = property.get(&p).copied().or_else(direct) else {
@@ -383,6 +403,7 @@ impl<'a> Graph<'a> {
                 entity: p,
                 name,
                 representation,
+                shape_definition,
             });
         }
         g
@@ -394,9 +415,11 @@ impl<'a> Graph<'a> {
         id: u64,
         e: &'a Instance,
         property: &mut BTreeMap<u64, (&'a str, u64)>,
-        represented: &mut Vec<(u64, u64)>,
+        represented: &mut Vec<(u64, u64, bool)>,
     ) {
-        if let Some(role) = role(e) {
+        if let Some(rule) = rule(e) {
+            self.rules.push((id, rule));
+        } else if let Some(role) = role(e) {
             if matches!(role, Role::Table(_) | Role::OldTable(_) | Role::Smeared) {
                 self.tables.push((id, role));
             }
@@ -438,6 +461,16 @@ impl<'a> Graph<'a> {
                 self.made_into.entry(from).or_default().push(made);
                 self.makes.insert((made, from, id));
             }
+        } else if let Some(p) = record(e, RELATED, RELATED) {
+            // Either end may be the instruction: the practice's figures do not say which.
+            for (own, other) in [(3, 4), (4, 3)] {
+                if let Some(of) = reference(p, own)
+                    && let Some(Rule::Read(_)) = ex.get(of).and_then(rule)
+                {
+                    let link = (id, reference(p, other));
+                    self.related_to.entry(of).or_default().push(link);
+                }
+            }
         } else if let Some(p) = record(e, "PRODUCT_RELATED_PRODUCT_CATEGORY", "PRODUCT_CATEGORY") {
             let products = if e.is_complex() {
                 e.record("PRODUCT_RELATED_PRODUCT_CATEGORY")
@@ -470,7 +503,7 @@ impl<'a> Graph<'a> {
             .find_map(|n| record(e, n, "PROPERTY_DEFINITION_REPRESENTATION"))
         {
             if let (Some(of), Some(rep)) = (reference(p, 0), reference(p, 1)) {
-                represented.push((of, rep));
+                represented.push((of, rep, e.has("SHAPE_DEFINITION_REPRESENTATION")));
             }
         } else if let Some(p) = [
             "PROPERTY_DEFINITION",
@@ -539,17 +572,31 @@ impl<'a> Graph<'a> {
     /// The representations of the shape of definition `d` as properties give them, each with the
     /// `SHAPE_ASPECT` it is of (`None`: the whole shape).
     pub fn shapes_of(&self, d: u64) -> impl Iterator<Item = (Option<u64>, Property<'a>)> + '_ {
+        self.shape_links(d).map(|(_, aspect, p)| (aspect, p))
+    }
+
+    /// Like `shapes_of`, retaining the product definition shape each link comes from.
+    pub fn shape_links(
+        &self,
+        d: u64,
+    ) -> impl Iterator<Item = (u64, Option<u64>, Property<'a>)> + '_ {
         let shapes = self.shapes.get(&d).map_or(&[][..], Vec::as_slice);
-        shapes.iter().flat_map(move |shape| {
-            let aspects = self.aspects.get(shape).map_or(&[][..], Vec::as_slice);
-            let whole = self.properties_of(*shape).iter();
+        shapes.iter().flat_map(move |&shape| {
+            let aspects = self.aspects.get(&shape).map_or(&[][..], Vec::as_slice);
+            let whole = self.properties_of(shape).iter();
             whole
-                .map(|p| (None, *p))
+                .map(move |p| (shape, None, *p))
                 .chain(aspects.iter().flat_map(move |a| {
                     let of = self.properties_of(*a).iter();
-                    of.map(move |p| (Some(*a), *p))
+                    of.map(move |p| (shape, Some(*a), *p))
                 }))
         })
+    }
+
+    /// Whether the shape of definition `d` has an aspect, with a representation or without.
+    pub fn has_aspect(&self, d: u64) -> bool {
+        let mut shapes = self.shapes.get(&d).into_iter().flatten();
+        shapes.any(|shape| self.aspects.contains_key(shape))
     }
 
     /// The relationships (entity ids) that say `made` is made from `from`.

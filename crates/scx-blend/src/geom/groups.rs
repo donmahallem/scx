@@ -159,7 +159,7 @@ fn owed_at(faces: &[EndSlots], owes: &[EndOwes]) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn shared(
     body: &Brep,
-    chain: usize,
+    (chain, pinched): (usize, &[VertexId]),
     items: &mut [Item<'_>],
     tol: f64,
     fit: NetFit,
@@ -171,7 +171,7 @@ pub(super) fn shared(
     // the groups `Blend::exact` proves lie on one plane first (row PF2540): each member on
     // that plane, no net
     let planes: Vec<Option<Plane>> = items.iter().map(plane_of).collect();
-    for (k, path) in paths(body, items, usize::MAX, |i| {
+    for (k, path) in paths(body, items, (usize::MAX, pinched), |i| {
         planes.get(i).copied().flatten().is_some()
     })
     .into_iter()
@@ -189,7 +189,7 @@ pub(super) fn shared(
     let free =
         |i: usize| !taken.get(i).copied().unwrap_or(true) && items.get(i).is_some_and(eligible);
     // a ring on one net keeps one seam, however many its supports have (row PF7158)
-    for path in paths(body, items, 1, free)
+    for path in paths(body, items, (1, pinched), free)
         .into_iter()
         .filter_map(|p| led_by_radial(body, items, p, tol))
     {
@@ -431,11 +431,13 @@ type Links = Vec<[Option<(usize, usize, bool)>; 2]>;
 /// one end of its path, two members or more. A group joins its members across a Join on a
 /// support's seam too (row `PF2703`, [`on_a_seam`]), except a group that closes on itself: it
 /// is cut at its seam Joins (`cuts` of them at most), where its closed face keeps its seam (a
-/// ring with none is no group, as before).
+/// ring with none is no group, as before). None joins its members at a vertex of `pinched`: a wall
+/// takes the blend's whole width there, so its faces end at it, and a ring open there runs on over
+/// the seams.
 fn paths(
     body: &Brep,
     items: &[Item<'_>],
-    cuts: usize,
+    (cuts, pinched): (usize, &[VertexId]),
     admit: impl Fn(usize) -> bool,
 ) -> Vec<Vec<Member>> {
     // each Join end of an admitted item, by its vertex and the item's supports
@@ -445,7 +447,9 @@ fn paths(
             continue;
         }
         for (end, e) in it.ready.ends.iter().enumerate() {
-            if let EndAt::Join(v, _) = e {
+            if let EndAt::Join(v, _) = e
+                && !pinched.contains(v)
+            {
                 let [a, b] = it.run.faces();
                 at.entry((*v, [a.min(b), a.max(b)]))
                     .or_default()
@@ -577,7 +581,7 @@ pub(super) struct Grouped {
 /// and its Join, and is built as it always was.
 pub(super) fn rounds(
     body: &Brep,
-    chain: usize,
+    (chain, pinched): (usize, &[VertexId]),
     items: &mut [Item<'_>],
     built: &[Option<BlendFace>],
     tol: f64,
@@ -601,7 +605,7 @@ pub(super) fn rounds(
     if forms.iter().flatten().count() < 2 {
         return out;
     }
-    let paths = paths(body, items, 1, |i| {
+    let paths = paths(body, items, (1, pinched), |i| {
         forms.get(i).is_some_and(Option::is_some)
     });
     let allowed = tol.min(JOINT * res.zone().mm());
@@ -1386,7 +1390,7 @@ fn group(
         // start kept a face of its own)
         let inner = [0, 1].map(|e| m.from == Some(e) || m.to == Some(e));
         let inner = if r.1 { [inner[1], inner[0]] } else { inner };
-        if r.0.ahead.iter().zip(inner).any(|(a, i)| *a && i) {
+        if r.0.ahead.iter().zip(inner).any(|(a, i)| a.is_some() && i) {
             return Ok(None);
         }
         if r.0.ends.iter().any(|e| matches!(e, EndAt::Corner(_))) {
@@ -1449,17 +1453,20 @@ fn group(
     // as [`super::build_face`] runs a run's
     let (mut run_ahead, mut wide) = (jr.run.clone(), wide);
     for end in 0..2 {
-        let on = members.iter().any(|(_, (r, _), _)| {
-            r.ahead.get(end).copied().unwrap_or(false)
-                && (if end == 0 {
+        let far = members
+            .iter()
+            .filter(|(_, (r, _), _)| {
+                if end == 0 {
                     r.along.min() <= along.min()
                 } else {
                     r.along.max() >= along.max()
-                })
-        });
-        if !on {
+                }
+            })
+            .filter_map(|(_, (r, _), _)| r.ahead.get(end).copied().flatten())
+            .reduce(f64::max);
+        let Some(far) = far else {
             continue;
-        }
+        };
         // the planned end of the member whose end the group's is ([`super::planned_until`])
         let planned_by = members
             .iter()
@@ -1476,7 +1483,8 @@ fn group(
             None => Vec::new(),
         };
         let planned = (planes.as_slice(), jr.run.blend().spine().point(along.mid()));
-        if let Some((r, over)) = run_on(&ctx, &run_ahead, wide, end, planned, budget, stop)? {
+        if let Some((r, over)) = run_on(&ctx, &run_ahead, wide, (end, far), planned, budget, stop)?
+        {
             (run_ahead, wide) = (r, over);
         } else {
             wide = spans_on(&jr.run, wide, along, end, planned);
@@ -1697,7 +1705,7 @@ mod tests {
             overs: [along, Extent1d::new(lo + 0.25, hi - 0.25).unwrap()],
             on_plane: [None; 2],
             exact: None,
-            ahead: [false; 2],
+            ahead: [None; 2],
             owed: [[None; 2]; 2],
             busy: Vec::new(),
         }

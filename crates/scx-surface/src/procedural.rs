@@ -127,13 +127,13 @@ pub use offset::{
     Place, WholeBox, fit_floor,
 };
 pub use path::{Carry, PathMotion, RailPiece};
-pub(crate) use revolved::revolution_offset;
 pub use revolved::{
     MAX_PIECES as MAX_REVOLVED_PIECES, NetRevolution, PLANE as REVOLVED_PLANE,
     RECOGNISED as REVOLVED_RECOGNISED, RevolvedError, RevolvedOffset, Turning,
     collapses_everywhere, continued_along_meridian, net_revolution, net_revolution_proved,
     offset_revolved, offset_revolved_rimmed, revolution_axis, turning,
 };
+pub(crate) use revolved::{longest, net_revolution_proved_paid, revolution_offset};
 pub use same_revolution::same_revolution;
 pub use screw::{RadialLaw, Screw};
 pub use screwed::{
@@ -1308,6 +1308,19 @@ impl Revolution {
     #[must_use]
     pub fn generator_nurbs(&self) -> Option<NurbsCurve<3>> {
         self.profile.nurbs()
+    }
+
+    /// The most control points [`Self::generator_nurbs`] has, without making it: for a caller that
+    /// pays for them first.
+    #[must_use]
+    pub fn generator_points(&self) -> usize {
+        match &self.profile.shape {
+            Shape::Closed(Closed::Line { .. }) => 2,
+            // a turn at most, in quarters
+            Shape::Closed(Closed::Conic { .. }) => 9,
+            Shape::Nurbs(n) => n.points().len(),
+            Shape::Meridian(m) => m.fit().points().len(),
+        }
     }
 
     /// The generator over its range in the coordinates `f . (p - origin)`, one for each `f` of
@@ -3270,7 +3283,8 @@ impl Procedural {
     /// How many stored numbers (knots, control points, stations, path pieces, volume maps) one
     /// evaluation of the definition over a box may read, its bases' included, at least 1. Read,
     /// not counted: no list and no base is visited.
-    pub(crate) const fn reads(&self) -> usize {
+    #[must_use]
+    pub const fn reads(&self) -> usize {
         self.reads
     }
 
@@ -4228,6 +4242,12 @@ impl Profile {
 type Joints = Vec<(ParamAxis, f64)>;
 
 impl Procedural {
+    /// [`Procedural::extended_paid`] on no budget.
+    #[cfg(test)]
+    pub(crate) fn extended(&self, to: Extent2d) -> Result<Option<(Self, Joints)>, SurfaceError> {
+        self.extended_paid(to, &mut Budget::unlimited(), &Stop::new())
+    }
+
     /// The same surface over a domain that covers `to`, with the joints a continued NURBS
     /// generator left (direction, old end): a revolution's generator, an extrusion's
     /// generator and `v`, a sweep's generator, each by its definition ([`Profile`]'s
@@ -4244,8 +4264,13 @@ impl Procedural {
     /// NURBS generator whose continuation is refused; [`SurfaceError::Procedural`] past a
     /// path sweep's ends where its law does not carry on ([`PathMotion::spanned_to`]) and
     /// where the extended definition's net cannot be built (overflow,
-    /// [`ProceduralError::TooFine`]).
-    pub(crate) fn extended(&self, to: Extent2d) -> Result<Option<(Self, Joints)>, SurfaceError> {
+    /// [`ProceduralError::TooFine`]); a blend's march on the caller's budget and stop.
+    pub(crate) fn extended_paid(
+        &self,
+        to: Extent2d,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<(Self, Joints)>, SurfaceError> {
         let (tu, tv) = (to.x_interval(), to.y_interval());
         let d = self.domain();
         let outside = |axis: ParamAxis, e: Extent1d| SurfaceError::OutsideDomain {
@@ -4346,7 +4371,7 @@ impl Procedural {
                 }
                 None
             }
-            Definition::Blend(b) => b.extended(to)?.map(Definition::Blend),
+            Definition::Blend(b) => b.extended(to, budget, stop)?.map(Definition::Blend),
             Definition::DraftWall(w) => w.extended(to)?.map(|(w, at)| {
                 note(ParamAxis::U, at);
                 Definition::DraftWall(w)

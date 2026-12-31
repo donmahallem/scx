@@ -35,8 +35,8 @@ use scx_surface::{
     Revolution, SideGrown, SideMargins, Sphere, Surface, SurfaceError, Torus, continuation_for,
     distance_is_uniform, extend, extend_by_distance, extend_by_distance_at, extend_by_margin,
     extend_by_side_margins, extend_offset_by_distance, extend_ruled_by_margin, extend_ruling,
-    extend_short_of_itself, extend_sides, extend_sides_over, extend_sides_over_by, extended_within,
-    grown_to_hold, ruled_short_of_crossing,
+    extend_short_of_itself, extend_sides, extend_sides_over, extend_sides_over_by,
+    extend_turned_arc, extended_within, grown_to_hold, ruled_short_of_crossing,
 };
 
 fn frame() -> Frame {
@@ -1534,6 +1534,59 @@ fn a_gn_round_grown_past_a_foot_has_its_bound_grown_over_its_thumbweight() {
             ),
             "{e:?}"
         ),
+    }
+}
+
+/// A lead-in grown past a foot: the usual one as any Gⁿ round, and a short one, whose weight falls
+/// to zero sooner past the foot, a shorter way. Either way the bound grows by no less than the
+/// closed form `T_m(2 te - 1)`, `m` the section's degree plus the net's, times the net's and the
+/// section's weight ratios read at the ends; what is over the section stays bit for bit; and an
+/// ask past the weight's zero is refused.
+#[test]
+fn a_lead_in_grown_past_a_foot_has_its_bound_grown_over_its_weight() {
+    use scx_surface::blend::{Fullness, LeadIn, Section, SmoothOrder};
+    for (length, degree, d) in [(1.0, 7_usize, 0.3), (0.2, 8, 0.05)] {
+        let section = Section::Smooth {
+            order: SmoothOrder::G2,
+            fullness: Fullness::LeadIn(LeadIn::new(length).unwrap()),
+        };
+        let (s, dom) = round_of(2.0, 0.0, 4.0, section);
+        let src = blend_face(&s);
+        assert!(src.base().thumbweight().is_some(), "{length}");
+        let e = extend_by_distance(&s, dom, Boundary::VMax, d, ContinueAs::Natural).unwrap();
+        let out = blend_face(&e.extended.surface);
+        let te = out.across().unwrap().max();
+        assert!(te > 1.0, "{te}");
+        let m = degree + src.net().knot_vector(ParamAxis::V).degree();
+        let x = 2.0 * te - 1.0;
+        let grown = 0.5
+            * (fmath::powi(x + (x * x - 1.0).sqrt(), m as i32)
+                + fmath::powi(x - (x * x - 1.0).sqrt(), m as i32));
+        assert!(
+            out.bound() >= src.bound() * grown,
+            "{length}: {} under {}",
+            out.bound(),
+            src.bound() * grown
+        );
+        assert!(out.bound() < 1e-3, "{length}: {}", out.bound());
+        for (i, j) in [(0, 0), (2, 1), (4, 2)] {
+            let uv = Point2::new(
+                dom.x_min() + dom.x_interval().length() * f64::from(i) / 4.0,
+                dom.y_min() + dom.y_interval().length() * f64::from(j) / 2.0,
+            );
+            assert_eq!(e.extended.surface.point(uv), s.point(uv), "{uv:?}");
+        }
+        let far = extend_by_distance(&s, dom, Boundary::VMax, 50.0, ContinueAs::Natural);
+        if length < 1.0 {
+            let e = far.unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    SurfaceError::WeightVanishes { .. } | SurfaceError::NotExtendable { .. }
+                ),
+                "{e:?}"
+            );
+        }
     }
 }
 
@@ -3760,4 +3813,138 @@ fn a_cone_s_net_run_on_stays_apart_at_its_narrow_end() {
         overlapping.len(),
         overlapping.first()
     );
+}
+
+/// A quarter turn of radius 8 about an axis 2 past its centre: `(r + 2)^2 + z^2 = 64`, from 0.4 rad
+/// below its widest place to `d` above it, the last `d` a span of its own. The point where that one's
+/// tangents meet is `e` off to the side.
+fn turned_arc(d: f64, e: f64) -> Surface {
+    let half = core::f64::consts::FRAC_1_SQRT_2;
+    let (mut points, mut weights) = (Vec::new(), Vec::new());
+    for (x, y, w) in [(1.0, 0.0, 1.0), (1.0, 1.0, half), (0.0, 1.0, 1.0)] {
+        for (a, h, b) in [
+            (-0.4, 0.0, 0.0),
+            (-0.2, 0.2, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.5 * d, 0.5 * d, e),
+            (d, 0.0, 0.0),
+        ] {
+            let r = -2.0 + 8.0 * fmath::cos(a) / fmath::cos(h) + b;
+            points.push([r * x, r * y, 8.0 * fmath::sin(a) / fmath::cos(h)]);
+            weights.push(w * fmath::cos(h));
+        }
+    }
+    let u = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    let last = 1.0 + d;
+    let v = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, last, last, last]).unwrap();
+    let net = Net::new(3, 5, points).unwrap();
+    let weights = Net::new(3, 5, weights).unwrap();
+    Surface::Nurbs(Arc::new(
+        NurbsSurface::new(u, v, net, Some(weights)).unwrap(),
+    ))
+}
+
+/// The box the net `s` is defined over.
+fn net_box(s: &Surface) -> Extent2d {
+    match s {
+        Surface::Nurbs(n) => n.domain(),
+        _ => panic!("no net"),
+    }
+}
+
+/// The farthest a point of `s` is found off the circle of [`turned_arc`].
+fn off_the_turned_arc(s: &Surface) -> f64 {
+    grid(&net_box(s))
+        .map(|uv| s.point(uv))
+        .map(|p| (hypot(hypot(p.x, p.y) + 2.0, p.z) - 8.0).abs())
+        .fold(0.0, f64::max)
+}
+
+/// Row PF12664 (t2 1411Y): a net proved an arc turned about an axis is within the accuracy of its
+/// circle as far as it goes, and may leave it past there. With a last span of 0.002 whose middle
+/// point is 1e-6 off, the span carried on by 2 mm came 0.147 mm off the circle; with one of 1e-6 and
+/// the circle's own points it came 8e-4 off. Such a net is not continued as the arc. The same net
+/// with a span the arc's roundings are small on is, and all of it is on the circle.
+#[test]
+fn a_turned_arc_is_carried_on_only_where_the_grown_net_is_on_its_circle() {
+    let accuracy = Accuracy::new(mm(1e-5)).unwrap();
+    let grown = |s: &Surface| {
+        let fb = boxed(0.0, 0.0, 1.0, net_box(s).y_max());
+        let made = extend_turned_arc(s, fb, 2.0, accuracy, &mut Budget::unlimited(), &Stop::new());
+        (made.unwrap(), fb)
+    };
+    for (d, e) in [(0.002, 1e-6), (1e-6, 0.0)] {
+        let s = turned_arc(d, e);
+        assert!(off_the_turned_arc(&s) < 1e-6, "{d} {e}");
+        assert!(grown(&s).0.is_none(), "{d} {e}");
+    }
+    for d in [0.002, 0.1, 0.4] {
+        let (made, fb) = grown(&turned_arc(d, 0.0));
+        let (made, to) = made.unwrap();
+        assert!(to.y_max() > fb.y_max() && to.y_min() < fb.y_min(), "{d}");
+        let off = off_the_turned_arc(&made);
+        assert!(off < 1e-5, "{d}: {off}");
+    }
+}
+
+/// t2 1413L: a net that its first knots say is no turn is paid for, and a stop is seen, before they
+/// are read.
+#[test]
+fn a_net_that_is_no_turned_arc_is_paid_and_stops() {
+    let rows = 32_769_u32;
+    let points = (0..rows)
+        .flat_map(|i| [[f64::from(i), 0.0, 0.0], [f64::from(i), 1.0, 0.0]])
+        .collect();
+    let last = f64::from(rows - 2);
+    let mut u = vec![0.0, 0.0];
+    u.extend((0..rows - 1).map(f64::from));
+    u.extend([last, last]);
+    let net = NurbsSurface::new(
+        KnotVector::new(2, u).unwrap(),
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+        Net::new(rows as usize, 2, points).unwrap(),
+        None,
+    );
+    let s = Surface::Nurbs(Arc::new(net.unwrap()));
+    let ask = |budget: &mut Budget, stop: &Stop| {
+        extend_turned_arc(&s, net_box(&s), 2.0, zone(), budget, stop)
+    };
+    let none = ask(&mut Budget::new(0), &Stop::new());
+    assert!(matches!(none, Err(SurfaceError::Exhausted(_))));
+    let stop = Stop::new();
+    stop.set();
+    let stopped = ask(&mut Budget::unlimited(), &stop);
+    assert!(matches!(stopped, Err(SurfaceError::Stopped)));
+    let mut budget = Budget::unlimited();
+    assert!(ask(&mut budget, &Stop::new()).unwrap().is_none());
+    // the first block of knots, whose third run is no degree long
+    assert_eq!(budget.used(), 1);
+}
+
+/// The reading of the net and the measuring of its arc are paid for and end at a stop.
+#[test]
+fn carrying_a_turned_arc_on_is_paid_and_stops() {
+    let s = turned_arc(0.4, 0.0);
+    let fb = boxed(0.0, 0.0, 1.0, 1.4);
+    let accuracy = Accuracy::new(mm(1e-5)).unwrap();
+    let ask =
+        |budget: &mut Budget, stop: &Stop| extend_turned_arc(&s, fb, 2.0, accuracy, budget, stop);
+    let mut whole = Budget::unlimited();
+    let made = ask(&mut whole, &Stop::new()).unwrap();
+    assert!(made.is_some());
+    let spent = whole.used();
+    // five lines of the net in each of three passes over it, and the arc's two spans, twice
+    assert!(spent >= 2 * (3 * 5 + 2), "{spent}");
+    for limit in 0..spent {
+        let e = ask(&mut Budget::new(limit), &Stop::new());
+        assert!(
+            matches!(e, Err(SurfaceError::Exhausted(_))),
+            "{limit} of {spent}"
+        );
+    }
+    assert_eq!(ask(&mut Budget::new(spent), &Stop::new()).unwrap(), made);
+    let stop = Stop::new();
+    stop.set();
+    let e = ask(&mut Budget::unlimited(), &stop);
+    assert!(matches!(e, Err(SurfaceError::Stopped)));
 }

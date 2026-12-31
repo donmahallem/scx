@@ -16,7 +16,7 @@ use scx_num::frame::Frame;
 use scx_num::math::Affine;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_offset::{Join, OffsetError, OffsetUnsupported, direct, offset_faces};
+use scx_offset::{Join, OffsetError, direct, offset_faces};
 use scx_surface::Surface;
 
 fn mm(v: f64) -> Length {
@@ -194,19 +194,6 @@ fn a_slots_floor_offset_through_the_underside_leaves_both_pieces() {
             let d = Document::default();
             let asks: Vec<_> = floor.iter().map(|&f| (f, mm(by))).collect();
             let made = offset_faces(b, &asks, Join::Extend, &mut PlainCx::new().cx(&d));
-            if name == "nets" && lumps.len() == 1 {
-                // Short of the underside a floor of nets past a bore has its older route,
-                // which refuses it.
-                let e = made.unwrap_err();
-                assert!(
-                    matches!(
-                        e,
-                        OffsetError::Unsupported(OffsetUnsupported::TopologyChanges { .. })
-                    ),
-                    "{name} {by}: {e:?}"
-                );
-                continue;
-            }
             let made = made.unwrap_or_else(|e| panic!("{name} {by}: {e:?}"));
             let got = lump_volumes(&made.body);
             assert_eq!(got.len(), lumps.len(), "{name} {by}: {got:?}");
@@ -223,6 +210,9 @@ fn a_slots_floor_offset_through_the_underside_leaves_both_pieces() {
             )
             .unwrap();
             assert!(report.is_clean(), "{name} {by}: {report:?}");
+            if name == "nets" && lumps.len() == 1 {
+                continue;
+            }
             let motion = Motion::Offset(mm(by));
             let direct = direct::move_faces(b, &floor, motion, &mut PlainCx::new().cx(&d));
             if lumps.len() == 1 {
@@ -450,21 +440,66 @@ fn no_offset_reports_more_work_than_its_limit() {
     // bevel, five units, and the floor and what is beside it for a slide, 19 units
     // (the pick, the cap, 4 uses of 2 faces each, and 5 faces). Past a bore a Boolean that keeps
     // one side of a cut is made, which looks through its sections for a ring's strip: one unit for
-    // up to 64 looks (PF9842).
+    // up to 64 looks (PF9842). It also looks through them for a strip beside a corner: one unit for up to 64
+    // looks (PF12521). It reads both for the circles a ball crosses a wall in, one unit each (PF12791).
     // Each move also checks the flat rim: one pick, one cap and four edges.
     // An offset looks for rounds that rest on an edge along the floor, 5 units: the pick and its 4 uses,
     // and past its uses for one a hole parts from it, 4.
     // Each reads for a second stop passed after it (row PF11267): 18 units, or 27.
     // Both read what the move closes on the way: 85, and 53 for a pocket.
+    // And it reads the walls beside the floor for one passed whole (row PF11257), each up to its first edge
+    // that is not: 17 to 67 units.
+    // A wall whose box the way meets is asked by its own edges (row PF12182): 8 to 18 units, but for the
+    // offset of the slot alone, which asks none.
+    // Both read what lies past the floor's walls (row PF9399): the faces beside each face once, a
+    // unit for a face, for a side of an edge and for each neighbour looked at. That is 90 for the
+    // floor's own level, 29 for picks that go along and 34 for rounds past the walls, 153, and
+    // 66, 21 and 22 for a pocket, 109.
+    // An offset looks its picks over first, a unit for each: 1.
+    // Offset over a bore, the faces of two loops are read for loops that touch or cross: 126 (PF10293).
+    // And the gates pay for the steps by which each face's loops are read as a region (PF11531): 64 to
+    // 176 units, more for a face with holes.
+    // An offset reads the floor's outline for a wall lost beside it (row PF12109): 4 units, one an edge.
+    // Each pays for what the move closes: the ask, the floor's outline and that of each face beside it, once for each
+    // search (PF12118).
+    // The offset of the slot alone looks for the next level beside a shelf (PF11159), an edge by its two sides
+    // and its walls once each.
+    // Each looks for a notched bevel beside the floor (row PF11454): 9 units, the pick and the two faces at
+    // each of its four edges.
+    // Each looks for a net in the floor's outline and those of the four walls beside it (issue #1252): 85 units, or 61
+    // in a pocket, and a move twice, for one past others and for one whose walls close.
+    // Each but the plain slot's offset makes the space it sweeps as a body, and looks in it for an edge the
+    // Boolean reads as one place (PF10945): 236 units more as measured, 212 for the offset over a bore.
+    // Each move looks for folds that it passes (row PF11566): one for the face asked, then the faces and edges of the
+    // body, until one that isn't flat ends the look. The plain slot has 10 faces and 24 edges. Then come the floor's 4
+    // edges, and the 3 at its first corner, where the walls grow with it and the look ends. That is 42. Past or over
+    // a bore it is 12, and 13 for the pocket, as the bore's wall is among the last faces.
     let pinned = [
-        ("slot past a bore", "offset", 797, 0),
-        ("slot past a bore", "move", 1149, 0),
-        ("pocket past a bore", "offset", 563, 2),
-        ("pocket past a bore", "move", 880, 0),
-        ("slot over a bore", "offset", 499, 0),
-        ("slot over a bore", "move", 680, 0),
-        ("slot", "offset", 626, 0),
-        ("slot", "move", 376, 0),
+        ("slot past a bore", "offset", 1608, 0),
+        ("slot past a bore", "move", 2011, 0),
+        ("pocket past a bore", "offset", 1304, 12),
+        ("pocket past a bore", "move", 1602, 0),
+        ("slot over a bore", "offset", 1392, 0),
+        ("slot over a bore", "move", 1455, 0),
+        ("slot", "offset", 1030, 0),
+        ("slot", "move", 1179, 0),
     ];
+    // Add the shelf searches to the pinned construction costs.
+    // The slot has 24 wall uses and the pocket 16, plus four rim
+    // uses each. Every inward offset and move checks for an existing split,
+    // and reads the rim once before for what counts as one wall.
+    // A bore excludes the planar join.
+    // The look for rounds in an S beside the flat (#3771) is a unit for each of its four edges, and for a
+    // move the pick and those edges once more. A move looks for a short wall on nets too: the pick and those
+    // edges a third time (#3892).
+    let pinned = pinned.map(|(name, entry, work, extra)| {
+        let shelf = match (name, entry) {
+            ("pocket past a bore", "move") => 8 + 16 + 4,
+            ("slot", "offset") | (_, "move") => 8 + 24 + 4,
+            _ => 8,
+        };
+        let look = if entry == "move" { 14 } else { 4 };
+        (name, entry, work + shelf + look, extra)
+    });
     assert_eq!(costs, pinned);
 }

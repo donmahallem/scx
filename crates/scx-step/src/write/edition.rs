@@ -85,6 +85,13 @@ pub enum Element {
         /// The record in its PMI.
         record: Record,
     },
+    /// The GPS filters of a tolerance. Those before 4 can still hold the tolerance alone.
+    Filter {
+        /// The part.
+        part: usize,
+        /// The tolerance.
+        record: Record,
+    },
     /// A piece of a part's drawn PMI ([`WriteOptions::drawn`](super::WriteOptions::drawn)).
     Drawn {
         /// The part.
@@ -109,6 +116,12 @@ pub enum Element {
     Net {
         /// Which of those handed in.
         at: NetPlace,
+    },
+    /// An instruction for a region of a composite ply
+    /// ([`Composite::instructions`](super::composite::Composite::instructions)).
+    Instruction {
+        /// Its index in the supplied list of instructions.
+        instruction: usize,
     },
     /// A laminate table of the composite parts, with its layers
     /// ([`Composite::tables`](super::composite::Composite::tables)).

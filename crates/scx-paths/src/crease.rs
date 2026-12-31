@@ -44,6 +44,23 @@ impl Rate {
         self.origin == after.origin && self.x == after.x && self.y == after.y
     }
 
+    /// The rate of the section `size` times as large about its origin, which grows by `grows` per unit
+    /// of path: its axes are `size` times the whole one's `axes`.
+    pub(crate) fn sized(&self, (size, grows): (f64, f64), axes: (Vec3, Vec3)) -> Self {
+        let x = self.x * size + axes.0 * grows;
+        let y = self.y * size + axes.1 * grows;
+        let far = (axes.0.length() + axes.1.length()) * grows.abs();
+        Self {
+            origin: self.origin,
+            x,
+            y,
+            unsure: [
+                self.unsure[0],
+                self.unsure[1] * size + gamma(8) * (far + x.length() + y.length()),
+            ],
+        }
+    }
+
     /// How far the velocity may be off at `|p_x| + |p_y| = far`.
     pub(crate) fn off(&self, far: f64) -> f64 {
         self.unsure[0] + self.unsure[1] * far
@@ -175,17 +192,8 @@ fn components(points: impl Iterator<Item = Vec3>) -> Poly3 {
 
 /// The two halves of a polynomial in Bernstein form (de Casteljau).
 fn halved(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    let mut work = c.to_vec();
-    let (mut left, mut right) = (Vec::with_capacity(c.len()), Vec::with_capacity(c.len()));
-    while let (Some(&a), Some(&b)) = (work.first(), work.last()) {
-        left.push(a);
-        right.push(b);
-        work = work
-            .windows(2)
-            .map(|w| w.iter().sum::<f64>() * 0.5)
-            .collect();
-    }
-    right.reverse();
+    let [left, right] =
+        scx_num::de_casteljau::split_by(c, |&a, &b| [a, b].into_iter().sum::<f64>() * 0.5);
     (left, right)
 }
 

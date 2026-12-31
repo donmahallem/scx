@@ -117,7 +117,7 @@ use scx_brep::{
     Brep, EdgeId, EdgeShape, Entity, FaceId, LoopRecord, UseGeom, VertexId, VertexRecord,
 };
 use scx_curve::{Curve, CurveError};
-use scx_make::Bound as Trim;
+use scx_make::{Bound as Trim, MakeError};
 use scx_num::budget::Exhausted;
 use scx_num::cert::Owed;
 use scx_num::consts::PARALLEL_ANGLE_RAD;
@@ -140,7 +140,7 @@ use scx_surface::{
 
 use super::{
     Bound, DeleteRefusal, DeleteUnsupported, Ins, NoClosure, Plan, Reach, bound_curves, bound_use,
-    box_corners, nth, out_reversed, planned_reach, runs_of,
+    nth, out_reversed, planned_reach, runs_of,
 };
 use crate::error::{LocalCause, LocalDefect, LocalError};
 use crate::replace::{Work, absent};
@@ -1146,7 +1146,7 @@ fn groups(
             }
             let other = body.face(first).ok_or_else(|| absent(first.into()))?;
             let ob = other.bounding_box().ok_or(LocalDefect::NoBox)?;
-            let over = Extent3d::hull(box_corners(&fb).into_iter().chain(box_corners(&ob)))
+            let over = Extent3d::hull(fb.corners().into_iter().chain(ob.corners()))
                 .ok_or(LocalDefect::NoBox)?;
             if same_surface(face.surface(), other.surface(), &over, body.resolution()) {
                 if !same_uv(face.surface(), other.surface(), &over, zone) {
@@ -1570,8 +1570,7 @@ pub(super) fn own_band(
     // The rest of the tube beyond the face, from `hi` round to `lo` a turn on.
     let band = Extent2d::from_corners(Point2::new(p.x, hi), Point2::new(p.x + 1.0, lo + 1.0))
         .ok_or(LocalDefect::NoBox)?;
-    let made = scx_make::face(face.surface(), &Trim::Box(band), cx)
-        .map_err(|e| LocalError::from(LocalCause::Boundary(e)))?;
+    let made = scx_make::face(face.surface(), &Trim::Box(band), cx).map_err(face_not_made)?;
     let (ph, pl) = (at(x_hi)?, at(x_lo)?);
     let tol = work.tol;
     let mut meridian = None;
@@ -1799,8 +1798,7 @@ pub(super) fn own_band_run(
     };
     let band = Extent2d::from_corners(Point2::new(p.x, v0), Point2::new(p.x + 1.0, v1))
         .ok_or(LocalDefect::NoBox)?;
-    let made = scx_make::face(face.surface(), &Trim::Box(band), cx)
-        .map_err(|e| LocalError::from(LocalCause::Boundary(e)))?;
+    let made = scx_make::face(face.surface(), &Trim::Box(band), cx).map_err(face_not_made)?;
     let line = |m: &Brep,
                 from: Point3,
                 to: Point3|
@@ -2015,8 +2013,7 @@ fn seam_run(
         Point2::new(ub + period, vb.max(vc)),
     )
     .ok_or(LocalDefect::NoBox)?;
-    let grown = scx_make::face(nb.surface(), &Trim::Box(wall), cx)
-        .map_err(|e| LocalError::from(LocalCause::Boundary(e)))?;
+    let grown = scx_make::face(nb.surface(), &Trim::Box(wall), cx).map_err(face_not_made)?;
     Ok(Some((x_b, p_b, grown)))
 }
 
@@ -2155,7 +2152,16 @@ fn pole_run(
         _ => return Ok(None),
     };
     let (lo, hi) = (vx.min(to.v), vx.max(to.v));
-    let band = Extent2d::from_corners(Point2::new(base, lo), Point2::new(base + period, hi))
+    // The band starts on the face's own seam, which may stand at any angle (a chamfer's cone,
+    // row PF11984); at the surface's base where the seam is there, and on a NURBS surface, whose
+    // seam is its domain's side.
+    let turns = (end.x - base) / period;
+    let from = if matches!(surface, Surface::Nurbs(_)) || turns.fract() == 0.0 {
+        base
+    } else {
+        end.x
+    };
+    let band = Extent2d::from_corners(Point2::new(from, lo), Point2::new(from + period, hi))
         .ok_or(LocalDefect::NoBox)?;
     // A NURBS surface's face goes round its seam only over its whole domain, so the band is made
     // on the surface held to it (in the same uv).
@@ -2163,8 +2169,7 @@ fn pole_run(
         Surface::Nurbs(_) => Surface::Nurbs(Arc::new(surface.to_nurbs(&band)?)),
         _ => surface,
     };
-    let made = scx_make::face(&of, &Trim::Box(band), cx)
-        .map_err(|e| LocalError::from(LocalCause::Boundary(e)))?;
+    let made = scx_make::face(&of, &Trim::Box(band), cx).map_err(face_not_made)?;
     let tol = work.tol;
     let mut meridian = None;
     for e in made.body.edges() {
@@ -2554,8 +2559,7 @@ fn turned(
             Extent2d::from_intervals(turn, across)
         };
         let piece = Surface::Nurbs(Arc::new(surface.to_nurbs(&band)?));
-        let made = scx_make::face(&piece, &Trim::Box(band), cx)
-            .map_err(|e| LocalError::from(LocalCause::Boundary(e)))?;
+        let made = scx_make::face(&piece, &Trim::Box(band), cx).map_err(face_not_made)?;
         (made, None)
     } else {
         let ParamDomain::Periodic { period, base, .. } = surface.domain().u else {
@@ -2563,8 +2567,7 @@ fn turned(
         };
         let band = Extent2d::from_corners(Point2::new(base, lo), Point2::new(base + period, hi))
             .ok_or(LocalDefect::NoBox)?;
-        let made = scx_make::face(&surface, &Trim::Box(band), cx)
-            .map_err(|e| LocalError::from(LocalCause::Boundary(e)))?;
+        let made = scx_make::face(&surface, &Trim::Box(band), cx).map_err(face_not_made)?;
         (made, Some(band))
     };
     let seam_edge = body.edge(su.edge).ok_or_else(|| absent(su.edge.into()))?;
@@ -2674,7 +2677,18 @@ pub(super) fn boxed_face(
     } else {
         surface
     };
-    scx_make::face(on, &Trim::Box(uv), cx).map_err(|e| LocalError::from(LocalCause::Boundary(e)))
+    scx_make::face(on, &Trim::Box(uv), cx).map_err(face_not_made)
+}
+
+/// Why [`scx_make::face`] made no face, for the deletion: the caller's stop and a spent budget as they
+/// are, and all else, a defect of the maker too, as a boundary this build does not make, which the closure
+/// may try again at another distance ([`passed_over`]).
+pub(super) fn face_not_made(e: MakeError) -> LocalError {
+    match e.kind() {
+        ErrorKind::Cancelled => LocalError::Stopped,
+        ErrorKind::Exhausted => LocalDefect::Make(e).into(),
+        _ => LocalCause::Boundary(e).into(),
+    }
 }
 
 /// The boxed face `made`'s loop in `draft` moved by whole periods so it stands over `asked`,

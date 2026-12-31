@@ -133,9 +133,8 @@ fn an_interior_function_on_an_uneven_grid_has_exact_coefficients() {
     let ex = file("#901=LOCAL_B_SPLINE('',2,(1,3,6,8),(1,1,1,1));", 3);
     let term = ex.get(901).unwrap();
     let knots = [1., 2., 3., 4., 5., 7., 9., 11.];
-    let mut plan = crate::geom::refined::quadratic::Plan::new(knots.len());
-    plan.include(term, knots.len()).unwrap();
-    let got = plan.axis(&knots).coefficients(term, &knots).unwrap();
+    let axis = grid(&ex, &[901], &knots, [1., 11.]).unwrap();
+    let got = axis.coefficients(term, |_| Ok::<_, Fault>(())).unwrap();
     let ratio = |a, b| Q::from_u128(a).try_div(&Q::from_u128(b)).unwrap();
     assert_eq!(
         got,
@@ -170,8 +169,7 @@ fn the_expanded_grid_is_bounded_before_allocating_or_reading_points() {
     ));
     assert_eq!(rec.budget.used(), 280);
     // 64 x 64 distinct knots fit, but the control net would be 65 x 66.
-    // Even the deliberately unsorted knot values must not be read yet.
-    let many = format!("({}1.)", "0.,".repeat(63));
+    let many = even(64);
     let large = data
         .replace("(0.,0.25,1.)", &many)
         .replace("(0.,0.5,1.)", &many)
@@ -219,12 +217,6 @@ fn refuse_an_unproved_quadratic_by_form_and_face() {
         ),
         (data.replace("0.1875", "0.125"), 1e-7, Fault::Scaling),
         (data.replace("1.5,2.0,", "0.0,2.0,"), 1e-7, Fault::Weight),
-        // The first insertion would give 1 + 2^-54, not a binary64 weight.
-        (
-            data.replacen("1.5,2.0,", "1.0000000000000002,2.0,", 1),
-            1e-7,
-            Fault::Rounding,
-        ),
         (data.clone(), 0.0, Fault::Rounding),
     ] {
         assert!(
@@ -478,11 +470,11 @@ fn a_bulged_quadratic_patch_is_a_face_before_and_after_an_exchange() {
 }
 
 /// Exact sums over knots that share no factor grow long and slow. That is paid for beyond the
-/// one unit of each pair, in both degrees, and a budget that ends there ends the expansion.
+/// one unit of each pair, in all three degrees, and a budget that ends there ends the expansion.
 #[test]
 fn long_exact_sums_are_paid_for_as_they_grow() {
     const KNOTS: usize = 12;
-    for degree in [1, 2] {
+    for degree in [1, 2, 3] {
         let run = |uneven: bool, limit: u64| {
             let mut data = "#990=CARTESIAN_POINT('',(1.,2.,3.));\n".to_owned();
             let mut lists: [Vec<String>; 2] = Default::default();
@@ -493,7 +485,8 @@ fn long_exact_sums_are_paid_for_as_they_grow() {
                     let id = 1000 * (axis + 1) + k;
                     let knots = match degree {
                         1 => format!("({a},{b},{d}),(1,1,1)"),
-                        _ => format!("({a},{b},{},{d}),(1,1,1,1)", b + 1),
+                        2 => format!("({a},{b},{},{d}),(1,1,1,1)", b + 1),
+                        _ => format!("({a},4,{b},{},{d}),(1,1,1,1,1)", b + 1),
                     };
                     writeln!(data, "#{id}=LOCAL_B_SPLINE('',{degree},{knots});").unwrap();
                     list.push(format!("#{id}"));

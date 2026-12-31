@@ -242,28 +242,34 @@ comparison was inconclusive. Numerical nearest points never set a bound.
 The initial unit includes a check against the outer box. A general
 body compares its face boxes to r in one walk. Skip a subtree as soon
 as its gap exceeds r. A box wholly within the ball proves `Within` and
-ends the walk. Otherwise, if the centre is inside the outer box, ask
-the classifier once. A centre in material gives `Within`. An outside
-centre and a strict gap to every face box give `Farther`. A missing
-proof leaves `Undecided`. A primitive uses its own point bounds.
+ends the walk. When a sphere or cylinder box overlaps the ball, the
+distance to the full supporting surface can still rule out contact.
+This also requires clearance from the boxes of every edge and both
+of its endpoints. If the centre is inside the outer box, ask the
+classifier once. A centre in material gives `Within`. An outside
+centre and a strict gap to every face give `Farther`. A missing proof
+leaves `Undecided`. A primitive uses its own point bounds.
 
-Charge one unit per visited box or node, one to request classification
-when needed, and the classifier's own work. A missing box or an
-unverified sphere trim leaves the comparison undecided. The caller
+Charge one unit per visited face box or node, one per edge use tested
+on a round face, one to request classification when needed, and the
+classifier's own work. A missing box or an unverified sphere trim
+leaves the comparison undecided. The caller
 accounts for import and placement error separately.
 
 Run `cargo test --locked -p scx-hybrid --lib threshold -- --nocapture`
-to check a primitive, corner ties, early termination and drilled plates.
-On the 64 mm plate the query settled 368 of 512 comparisons against
-the known geometry. In a separate series at four radii the tree agreed
-with direct bounds on all 2,048 points.
+to check a primitive, corner ties, early termination, a spherical
+pocket and drilled plates. The comparison settles 369 of 512 probes
+against the known geometry of the 64 mm plate. Across four plates
+and four radii it preserves all the decisions from the point bounds
+and settles seven more probes on bore axes. The wall lies one
+millimetre from the axis even when its box contains the entire ball.
 
 | Plate side (mm) | Point bounds work | Comparison work |
 | ---: | ---: | ---: |
-| 32 | 12,006 | 2,802 |
-| 64 | 30,640 | 5,257 |
-| 128 | 50,373 | 7,896 |
-| 256 | 82,307 | 10,648 |
+| 32 | 12,006 | 2,814 |
+| 64 | 30,640 | 5,278 |
+| 128 | 50,373 | 7,912 |
+| 256 | 82,307 | 10,681 |
 
 The result can cost more than a direct bounds comparison, especially
 where the bounds use a short linear scan. Work counts are not timings.
@@ -706,6 +712,31 @@ the midpoint are clear, but at t = 0.25 a strict overlap is found. The
 STEP saddle regression checks two balls independently. The first is
 outside the body box. The second lies wholly in material between two
 rational caps and proves overlap even though no boundary crosses it.
+
+### Moving rotor after a revision change
+
+The [CPU regression](tests/motion_rebind.rs) uses a synthetic lower saddle
+at y = −2.7 mm. The synthetic housing stays fixed. A cylinder of radius 4.25 mm
+turns about a Y axis 0.20 mm below the centre of a 4.50 mm opening. The
+test reads the offset and radius from the registered cylinder. Its inscribed
+ball has the same disk at the section plane. The saddle has constant cross
+section through that plane, so this disk decides contact for this fixture.
+
+With 0.10 mm eccentricity, the gap at 0, π and 2π is about 0.026393 mm.
+A single time span leaves the turn unresolved. Subdivision finds a strict
+overlap at π/2, where the bottom of the rotor reaches z = −4.55 mm.
+The test checks a point from the witness against both solids and brackets
+the rotor boundary within 0.0005 mm on each side.
+
+Keep the source graph with a cached motion report. Check that it still
+binds before using the report. Rebinding to a centred rotor invalidates
+the old hit and leaves 0.05 mm clearance throughout the turn. Restoring
+the eccentric rotor as a third revision invalidates the clearance. The
+first revision stays stale even though its geometry matches the third.
+
+```sh
+cargo test -p scx-hybrid --test motion_rebind
+```
 
 ## From a field back to a body
 

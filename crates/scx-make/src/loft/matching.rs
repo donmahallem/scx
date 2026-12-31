@@ -60,15 +60,20 @@ pub fn matched_sections(
     rails: &[NurbsCurve<3>],
     cx: &mut Cx<'_>,
 ) -> Result<Vec<MatchedSection>, MakeError> {
+    how.rules.check()?;
     let to = Holds {
+        unguided: false,
         apex: None,
         connectors: &how.connectors,
         corners: &[],
+        motions: &[],
         rails: &crossed(rails),
         way: Way::Step,
         within: 0.0,
         piecewise: false,
         uncapped: false,
+        again: false,
+        rules: how.rules,
     };
     let zone = cx.doc.resolution().zone().mm();
     let mut budget = cx.budget();

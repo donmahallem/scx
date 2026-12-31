@@ -698,6 +698,9 @@ fn selected(case: &Case, i: usize, m: &Made, sel: &Edges) -> Result<Vec<EdgeId>,
         Edges::At { ref points } => {
             crate::hollow::edges_at(&m.body, points).map_err(|name| lab_refusal(i, name))?
         }
+        Edges::Outline { ref points } => {
+            crate::hollow::outline_at(&m.body, points).map_err(|name| lab_refusal(i, name))?
+        }
         Edges::LoftSeams { of } => loft_seams(case, m, of),
         Edges::Swept { of, part, at } => {
             swept_edges(case, m, of, part, at).map_err(|name| lab_refusal(i, name))?
@@ -934,6 +937,28 @@ fn build(case: &Case, i: usize, built: &Built, cx: &mut Cx<'_>) -> Result<Made, 
             .live())
         }
         Some(Node::Sheet(s)) => crate::sheet::build(s, i, cx).map(|b| Made::new(b, i, &[])),
+        Some(Node::Stitched(all)) => {
+            let parts = all.iter().map(|&j| get(j)).collect::<Result<Vec<_>, _>>()?;
+            let breps: Vec<&Brep> = parts.iter().map(|m| &m.body).collect();
+            let done = crate::sheet::stitched(&breps, i, cx)?;
+            let (owed, warnings) = debt_of(&done.report.warnings);
+            Ok(Made {
+                owed,
+                warnings,
+                ..Made::new(done.body, i, &[])
+            })
+        }
+        Some(Node::Thickened(t)) => {
+            let m = get(t.body)?;
+            let done = crate::sheet::thickened(t, &m.body, cx)
+                .map_err(|e| not_made!(i, e, no_entities))?;
+            Ok(Made::edited(
+                done.body,
+                &done.changes,
+                &done.report.warnings,
+                m,
+            ))
+        }
         Some(Node::Trim { body, tool, keep }) => {
             let (a, b) = (get(*body)?, get(*tool)?);
             crate::sheet::trim(&a.body, &b.body, keep, i, cx).map(|done| Made::cut(done, a, b))
@@ -1086,6 +1111,9 @@ fn build(case: &Case, i: usize, built: &Built, cx: &mut Cx<'_>) -> Result<Made, 
                     Section::Chord,
                     edges.clone(),
                 ),
+                (BlendKind::ChamferByRadius, _) => {
+                    (Size::Radius(mm(*size)), Section::Chord, edges.clone())
+                }
             };
             let ask = BlendAsk {
                 edges: asked,
@@ -1113,7 +1141,8 @@ fn build(case: &Case, i: usize, built: &Built, cx: &mut Cx<'_>) -> Result<Made, 
             let faces =
                 crate::hollow::faces_at(&m.body, &d.faces).map_err(|name| lab_refusal(i, name))?;
             let f = frame(&d.at).ok_or_else(|| lab_refusal(i, "lab_frame_degenerate"))?;
-            let angle = d.angle.to_radians();
+            // From where each face stands, as the draft it is held against reads it.
+            let angle = scx_local::DraftAngle::FromFace(d.angle.to_radians());
             let done = scx_offset::draft_faces(&m.body, &faces, &Plane::new(f), f.z(), angle, cx)
                 .map_err(|e| not_made!(i, e, no_entities))?;
             Ok(Made::edited(
@@ -1685,7 +1714,8 @@ fn needed(case: &Case) -> BTreeSet<usize> {
             Some(Node::Blend { body, .. }) => todo.push(*body),
             Some(Node::Turned(t)) => todo.push(t.body),
             Some(Node::Moved(m)) => todo.push(m.body),
-            Some(Node::Bodies(all)) => todo.extend(all),
+            Some(Node::Bodies(all) | Node::Stitched(all)) => todo.extend(all),
+            Some(Node::Thickened(t)) => todo.push(t.body),
             Some(Node::Raised(r)) => todo.push(r.body),
             Some(Node::Shell(s)) => todo.push(s.body),
             Some(Node::Draft(d)) => todo.push(d.body),

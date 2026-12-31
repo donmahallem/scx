@@ -24,7 +24,12 @@ use scx_import_sc::{OpenCause, OpenError, Opened, Trust, open};
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::cert::{Basis, Owed};
 use scx_num::error::ErrorKind;
+use scx_num::extent2d::Extent2d;
+use scx_num::fmath;
+use scx_num::frame::{Frame, Sense};
+use scx_num::units::Length;
 use scx_num::vector3d::Point3;
+use scx_nurbs_surface::ParamAxis;
 
 fn run<R>(f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
     let (doc, settings, stop) = (Document::default(), Settings::new(), Stop::new());
@@ -287,6 +292,128 @@ fn an_apex_the_record_passes_with_no_edge_is_a_collapsed_edge() {
     assert_eq!(o.body.edges().len(), 3);
     let (v, _) = measures(&o.body);
     near(v, std::f64::consts::PI / 3.0, 1e-9, "volume");
+}
+
+/// [`cone`] without its seam, its wall's one loop the circle: no loop passes the apex.
+fn bare_cone() -> record::Brep {
+    let mut b = cone();
+    if let Loop::Edges { edges } = &mut b.faces[0].loops[0] {
+        edges.truncate(1);
+    }
+    b.vertices.truncate(1);
+    b.edges.truncate(1);
+    list_uses(&mut b);
+    b
+}
+
+/// The record of the upper half of the unit ball about the origin on its disc: the cylinder record less its seam
+/// and its top, its wall's one loop the circle, so that no loop passes the ball's pole.
+fn half_ball() -> record::Brep {
+    let ball = scx_surface::Sphere::new(Frame::WORLD, Length::from_mm(1.0), Sense::Forward);
+    let whole = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap();
+    let form = scx_surface::Surface::Sphere(ball.unwrap()).to_nurbs(&whole);
+    let form = form.unwrap();
+    let (points, weights) = (form.weighted_points().unwrap(), form.weights().unwrap());
+    let rows = points.rows().zip(weights.rows()).map(|(p, w)| {
+        let one = |(p, &w): (&[f64; 3], &f64)| [p[0], p[1], p[2], w];
+        p.iter().zip(w).map(one).collect()
+    });
+    let mut b = cylinder(1.0, 1.0);
+    let wall = &mut b.faces[0];
+    wall.surface = record::Surface::Sphere {
+        frame: frame([0.0; 3]),
+        radius: 1.0,
+    };
+    let d = form.domain();
+    wall.domain = [[d.x_min(), d.x_max()], [d.y_min(), d.y_max()]];
+    wall.nurbs = Some(record::Surface::RationalSpline {
+        u_knots: form.knots(ParamAxis::U).to_vec(),
+        v_knots: form.knots(ParamAxis::V).to_vec(),
+        homogeneous: rows.collect(),
+    });
+    if let Loop::Edges { edges } = &mut wall.loops[0] {
+        edges.truncate(1);
+    }
+    b.vertices.truncate(1);
+    b.edges.truncate(1);
+    b.faces.truncate(2);
+    if let record::Shell::Faces { faces, .. } = &mut b.shells[0] {
+        faces.truncate(2);
+    }
+    list_uses(&mut b);
+    b
+}
+
+/// `b` with a loop of one new vertex at `point` on its face 0.
+fn with_vertex_loop(mut b: record::Brep, point: [f64; 3], tolerance: f64) -> record::Brep {
+    let vertex = b.vertices.len() as u32;
+    b.vertices.push(record::Vertex { point, tolerance });
+    b.faces[0].loops.push(Loop::Vertex { vertex });
+    b
+}
+
+/// The cone's loop and the vertex loop are both the apex: the edge the build adds there stands for the two.
+#[test]
+fn a_vertex_loop_at_the_apex_its_edges_pass_is_not_added_again() {
+    let mut r = cone();
+    r.faces[0].loops.push(Loop::Vertex { vertex: 1 });
+    let o = opened(&r, Trust::Exact).unwrap();
+    assert_eq!(o.body.edges().len(), 3);
+    let wall = o.body.face(o.index.faces[0]).unwrap();
+    assert_eq!(wall.loops().count(), 1);
+    let (v, _) = measures(&o.body);
+    near(v, std::f64::consts::PI / 3.0, 1e-9, "volume");
+}
+
+/// A vertex loop at a pole no edge loop passes is refused by name, as far from the pole as the vertex reaches: the
+/// zone, or its own accuracy. Off the pole it is a loop of its own.
+#[test]
+fn a_vertex_loop_at_a_pole_no_loop_passes_is_refused() {
+    // `s` down from the cone's apex and from the ball's pole
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let on_cone = |s: f64| [s * half, 0.0, 1.0 - s * half];
+    let on_ball = |s: f64| [fmath::sin(s), 0.0, fmath::cos(s)];
+    let shapes = |s: f64, tolerance: f64| {
+        [
+            with_vertex_loop(bare_cone(), on_cone(s), tolerance),
+            with_vertex_loop(half_ball(), on_ball(s), tolerance),
+        ]
+    };
+    let zone = Document::default().resolution().zone().mm();
+    // a vertex reaches half its tolerance: twice the zone
+    let wide = 4.0 * zone;
+    for (zones, tolerance, at_pole) in [
+        (0.0, TOL, true),
+        (0.9, TOL, true),
+        (1.1, TOL, false),
+        (0.0, wide, true),
+        (1.8, wide, true),
+        (2.2, wide, false),
+        (5e4, TOL, false),
+    ] {
+        for (k, r) in shapes(zones * zone, tolerance).iter().enumerate() {
+            let what = format!("shape {k}, {zones} zones off, {tolerance:e}");
+            let e = opened(r, Trust::Exact).unwrap_err();
+            assert_eq!(e.site, Some(Site::Face(0)), "{what}");
+            // a circle round either wall needs a seam, which is asked after the poles
+            match e.cause {
+                OpenCause::Build(BuildCause::PoleVertexLoop) if at_pole => {}
+                OpenCause::Build(BuildCause::Pcurve(_)) if !at_pole => {}
+                _ => panic!("{what}: {e}"),
+            }
+            if at_pole {
+                assert_eq!(e.kind(), ErrorKind::Unsupported, "{what}");
+            }
+        }
+    }
+    // off the pole of a cone that has its seam
+    for s in [1.1 * zone, 0.5] {
+        let r = with_vertex_loop(cone(), on_cone(s), TOL);
+        let o = opened(&r, Trust::Exact).unwrap();
+        assert_eq!(o.body.edges().len(), 4, "{s:e} off");
+        let (v, _) = measures(&o.body);
+        near(v, std::f64::consts::PI / 3.0, 1e-9, "volume");
+    }
 }
 
 /// The unit square in plan as a sheet on a spline arched along x (`z = x - x^2`, uv = xy),
@@ -886,6 +1013,68 @@ fn coincidence(size: f64) -> f64 {
     let res = Document::default().resolution();
     let zero = scx_num::units::Accuracy::ZERO;
     scx_num::tol::coincidence_reach_3d(res, zero, zero, size).mm()
+}
+
+/// #26967's wall and floor plate saved to a wider tolerance: the plate stops 0.008 short of the
+/// wall's end, and its vertex there stands at the wall's corner, with 0.01 to reach its edges'
+/// ends. Whichever of the two is saved first, and at either end or both, the body opens with one
+/// vertex there, and that vertex reaches the ends of every edge it holds.
+#[test]
+fn a_joined_vertex_reaches_the_ends_of_the_edges_it_takes_on() {
+    let short = 0.008;
+    for ends in [[true, false], [false, true], [true, true]] {
+        let [lo, hi] = ends.map(|e| if e { short } else { 0.0 });
+        let wall = ([0., 0., 0.], [1., 10., 10.]);
+        let plate = ([1., lo, -1.], [11., 10. - hi, 0.]);
+        for first in [wall, plate] {
+            let mut housing = boxes(&[first, if first == wall { plate } else { wall }]);
+            let line = |r: &record::Brep, e: &record::Edge| {
+                e.vertices.iter().all(|&v| {
+                    let [x, _, z] = r.vertices[v as usize].point;
+                    x == 1.0 && z == 0.0
+                })
+            };
+            let on: Vec<usize> = (0..housing.edges.len())
+                .filter(|&e| line(&housing, &housing.edges[e]))
+                .collect();
+            assert_eq!(on.len(), 2);
+            // tolerances are diameters
+            for e in on {
+                housing.edges[e].tolerance = 0.02;
+            }
+            for v in &mut housing.vertices {
+                let [x, y, z] = v.point;
+                for (at, end) in [(lo, 0.0), (10.0 - hi, 10.0)] {
+                    if x == 1.0 && z == 0.0 && y == at && at != end {
+                        v.point = [x, end, z];
+                        v.tolerance = 0.02;
+                    }
+                }
+            }
+            let what = format!("{ends:?}, {first:?} first");
+            let o = opened(&housing, Trust::Exact).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(counts(&o.body), [12, 23, 14], "{what}");
+            for v in o.body.vertices() {
+                let p = v.point();
+                let reach = v.accuracy().map_or(1e-5, |r| r.acc.length().mm());
+                let far = v
+                    .edges()
+                    .flat_map(|e| {
+                        let scx_brep::EdgeShape::Curve { curve, interval } = e.shape() else {
+                            panic!("a collapsed edge");
+                        };
+                        [interval.min(), interval.max()].map(|t| curve.point(t).distance(p))
+                    })
+                    .filter(|d| *d < 0.5)
+                    .fold(0.0, f64::max);
+                assert!(far <= reach * (1.0 + 1e-9), "{what}: {p:?} {far} {reach}");
+                let moved = p.x == 1.0 && p.z == 0.0 && ends[usize::from(p.y > 5.0)];
+                assert_eq!(far > 0.5 * short, moved, "{what}: {p:?} {far}");
+            }
+            let long = 10.0 - lo - hi;
+            near(measures(&o.body).0, 100.0 + 10.0 * long, 1e-9, &what);
+        }
+    }
 }
 
 /// #26967's copies kept apart: the floor plate moved off the wall by twice the coincidence,
