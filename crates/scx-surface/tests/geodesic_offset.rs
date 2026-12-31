@@ -31,9 +31,10 @@ use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::fit::{End, interpolate};
+use scx_nurbs::{Approach, NurbsCurve};
 use scx_surface::{
     Cone, Cylinder, GeodesicOffset, GeodesicOffsetError, Plane, Ray, Side, Sphere, Surface,
-    extend_to_hold, geodesic_end, geodesic_from, geodesic_offset,
+    extend_to_hold, geodesic_end, geodesic_from, geodesic_leaves, geodesic_offset,
 };
 
 fn mm(x: f64) -> Length {
@@ -554,6 +555,7 @@ fn a_geodesic_end_is_the_ruling_end_and_carries_the_tangent() {
                 &dom,
                 &round,
                 t,
+                Approach::Above,
                 mm(2.0),
                 side,
                 mm(1e-7),
@@ -569,6 +571,108 @@ fn a_geodesic_end_is_the_ruling_end_and_carries_the_tangent() {
         }
     }
     assert!(zs.iter().any(|z| *z > 6.0) && zs.iter().any(|z| *z < 4.0));
+}
+
+/// A stretch that ends at a corner of its curve is offset square to itself there, not to the leg
+/// after the corner: each leg of a bent line on a plane has its own parallel line.
+#[test]
+fn a_leg_that_ends_at_a_corner_offsets_to_its_own_parallel() {
+    let (s, dom) = sheet();
+    let at = [
+        Point3::new(3.0, 5.0, 0.0),
+        Point3::new(10.0, 5.0, 0.0),
+        Point3::new(17.0, 4.3, 0.0),
+    ];
+    let knots = scx_nurbs::KnotVector::new(1, vec![0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
+    let bent = NurbsCurve::new(knots, at.map(Point3::to_array).to_vec(), None).unwrap();
+    let bent = Curve::Nurbs(bent.into());
+    for (over, [a, b]) in [((0.0, 0.5), [at[0], at[1]]), ((0.5, 1.0), [at[1], at[2]])] {
+        let over = Extent1d::new(over.0, over.1).unwrap();
+        let left = Vec3::new(a.y - b.y, b.x - a.x, 0.0) * (1.0 / a.distance(b));
+        for (side, by) in [(Side::Left, 2.0), (Side::Right, -2.0)] {
+            let o = offset(&s, &dom, &bent, over, 2.0, side, 1e-7).unwrap();
+            for i in 0..=200 {
+                let f = f64::from(i) / 200.0;
+                let want = a + (b - a) * f + left * by;
+                let got = o.curve.point(over.evaluate(f));
+                assert!(
+                    got.distance(want) <= 1e-7,
+                    "{side:?} {f}: {got:?}, {want:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The same between two bent legs on a curved face: an eighth of a sphere's equator, then an eighth
+/// of the meridian up from its end. The points 1 along the sphere from a great circle lie
+/// `r sin(1 / r)` from its plane. The end of the first leg and the start of the second, one
+/// parameter, are told apart by the side asked in [`geodesic_end`] and [`geodesic_leaves`] too.
+#[test]
+fn bent_legs_that_meet_at_a_corner_on_a_sphere_offset_each_by_its_own_direction() {
+    let r = 5.0;
+    let s = Surface::Sphere(Sphere::new(world(), mm(r), Sense::Forward).unwrap());
+    let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap();
+    let turn = std::f64::consts::FRAC_PI_4;
+    let k = r / (0.5 * turn).cos();
+    // the first leg from azimuth 45 to 90 degrees, the second up from there to 45 degrees
+    let low = |a: f64, r: f64| [r * a.cos(), r * a.sin(), 0.0];
+    let up = |a: f64, r: f64| [0.0, r * a.cos(), r * a.sin()];
+    let points = vec![
+        low(turn, r),
+        low(1.5 * turn, k),
+        [0.0, r, 0.0],
+        up(0.5 * turn, k),
+        up(turn, r),
+    ];
+    let w = r / k;
+    let knots =
+        scx_nurbs::KnotVector::new(2, vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]).unwrap();
+    let bent = NurbsCurve::new(knots, points, Some(vec![1.0, w, 1.0, w, 1.0])).unwrap();
+    let bent = Curve::Nurbs(bent.into());
+    let far = r * (1.0 / r).sin();
+    let off = |p: Point3, leg: usize| [p.z, p.x][leg];
+    for side in [Side::Left, Side::Right] {
+        let by = if side == Side::Left { far } else { -far };
+        for (leg, over, approach) in [
+            (0, (0.0, 0.5), Approach::Below),
+            (1, (0.5, 1.0), Approach::Above),
+        ] {
+            let over = Extent1d::new(over.0, over.1).unwrap();
+            let o = offset(&s, &dom, &bent, over, 1.0, side, 1e-6).unwrap();
+            for p in along(&o, over) {
+                assert!((off(p, leg) - by).abs() <= 2e-6, "{side:?} {leg}: {p:?}");
+            }
+            let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+            let (p, _) = geodesic_end(
+                &s,
+                &dom,
+                &bent,
+                0.5,
+                approach,
+                mm(1.0),
+                side,
+                mm(1e-7),
+                &mut budget,
+                &stop,
+            )
+            .unwrap();
+            assert!((off(p, leg) - by).abs() <= 1e-7, "{side:?} {leg}: {p:?}");
+            let (_, w) = geodesic_leaves(
+                &s,
+                &dom,
+                &bent,
+                0.5,
+                approach,
+                side,
+                mm(1e-7),
+                &mut budget,
+                &stop,
+            )
+            .unwrap();
+            assert!((off(Point3::ORIGIN + w, leg) - by.signum()).abs() <= 1e-9);
+        }
+    }
 }
 
 /// SolidCraft's slanted half cylinder (`extend_a_trimmed_edge_of_a_half_cylinder`, PF5254):
@@ -613,6 +717,7 @@ fn a_slanted_cut_s_end_moves_up_its_cylinder_square_to_it() {
             &dom,
             &cut,
             0.0,
+            Approach::Above,
             mm(5.0),
             side,
             mm(1e-7),
