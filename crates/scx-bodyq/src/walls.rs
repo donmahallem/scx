@@ -19,8 +19,8 @@
 //! - **square walls**: planes square to the face, cylinders whose axis runs along its normal,
 //!   and NURBS surfaces (or extrusions) that are a straight extrusion along it: each row of the
 //!   net, along u or along v, the first row moved by one vector along the normal at the same
-//!   weights, within `1e-9` of the net's size (its longest side along the coordinate axes, at
-//!   least 1) and the rounding of its coordinates;
+//!   weights, within `1e-9` of the first row's size (half its longest side along the coordinate
+//!   axes, at least 1) and the rounding of the net's coordinates;
 //! - **drafted walls**: planes, and cones whose axis runs along the face's normal, all leaning
 //!   by one angle from square (within `1e-9` radians, at most [`MOST_DRAFT`]).
 //!
@@ -184,16 +184,23 @@ fn extruded_along(net: &NurbsSurface<3>, n: Vec3) -> bool {
 }
 
 /// Whether every row of `net` (points and weights) is its first row moved by one vector along
-/// the unit `n`, at the same weights, within `1e-9` of the net's size (its longest side along the
-/// coordinate axes, at least 1) and the rounding of its coordinates.
+/// the unit `n`, at the same weights, within `1e-9` of the first row's size (half its
+/// longest side along the coordinate axes, at least 1) and the rounding of the net's coordinates.
 fn rows_moved_along(net: &[Vec<(Vec3, f64)>], n: Vec3) -> bool {
     let Some(first) = net.first() else {
         return false;
     };
-    let Some(hull) = Extent3d::hull(net.iter().flatten().map(|(p, _)| p.to_point())) else {
+    let Some(outline) = Extent3d::hull(first.iter().map(|(p, _)| p.to_point())) else {
         return false;
     };
-    let tol = 1e-9 * hull.max_length().max(1.0) + ROUNDING * hull.max_dimension();
+    // Half a side is never more than the largest coordinate at its ends, wherever the net lies.
+    let size = (outline.max_length() / 2.0).max(1.0);
+    let far = net
+        .iter()
+        .flatten()
+        .map(|(p, _)| p.max_dimension())
+        .fold(0.0, f64::max);
+    let tol = 1e-9 * size + ROUNDING * far;
     net.iter().skip(1).all(|row| {
         let (Some((a, _)), Some((b, _))) = (row.first(), first.first()) else {
             return false;

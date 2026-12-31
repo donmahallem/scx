@@ -230,6 +230,30 @@ fn a_wall_that_bows_is_not_square_wherever_the_body_lies() {
     }
 }
 
+// How far a wall may bow goes by its outline, not by its height or its place: walls 10 wide allow
+// 5e-9 (half their width by 1e-9), also 1000 high.
+#[test]
+fn a_tall_wall_may_bow_no_further_than_a_low_one() {
+    let d = Document::default();
+    for high in [10.0, 1000.0] {
+        for at in [0.0, -5.0, 1e4] {
+            let to = at + 10.0;
+            let outline = [[at, at], [to, at], [to, to], [at, to]];
+            for (off, straight) in [(4.9e-9, true), (5.1e-9, false)] {
+                // the middle one of the five control points stands off by 8/3 of the bow
+                let bow = (off * 3.0 / 8.0, [0.0, high]);
+                let prism = bowed_prism(&outline, high, bow, &d).unwrap();
+                let prism = prism.finish(&d).unwrap().0;
+                for z in [1.0, -1.0] {
+                    let read = draft(&prism, facing(&prism, Vec3::new(0.0, 0.0, z))).unwrap();
+                    let told = read != Draft::Other;
+                    assert_eq!(told, straight, "{high} high at {at:e}, off by {off:e}");
+                }
+            }
+        }
+    }
+}
+
 // Far out the nets' points carry the rounding of their coordinates, and are straight walls still.
 #[test]
 fn straight_walls_held_as_nets_are_square_far_from_the_origin() {
