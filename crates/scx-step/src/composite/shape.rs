@@ -405,11 +405,10 @@ impl<'a> Geometry<'a> {
         } else {
             skeleton::body(self.ex, id, kind, self.opts.closed_models)?
         };
-        let name = text(
-            e.record("REPRESENTATION_ITEM")
-                .unwrap_or_else(|| e.params()),
-            0,
-        );
+        let name = match text(e.params(), 0) {
+            "" => text(e.record("REPRESENTATION_ITEM").unwrap_or_default(), 0),
+            name => name,
+        };
         let pieces = skeleton::pieces(plan);
         let proved_to = self.opts.proved_to;
         let mut out = Vec::with_capacity(pieces.len());

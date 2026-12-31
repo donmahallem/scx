@@ -705,11 +705,11 @@ pub fn body_of(e: &Instance) -> Option<BodyKind> {
         .and_then(body_kind)
 }
 
-/// The name of the representation item `e`: the one attribute of `REPRESENTATION_ITEM`, which a
-/// simple instance has first.
+/// The name of the representation item `e`: its first attribute, or where that is no text the one of
+/// its `REPRESENTATION_ITEM`, as in an instance of several types.
 fn item_name(e: &Instance) -> String {
-    let own = e.record("REPRESENTATION_ITEM");
-    text(own.unwrap_or_else(|| e.params()).first())
+    let first = e.params().first().filter(|p| p.as_str().is_some());
+    text(first.or_else(|| e.record("REPRESENTATION_ITEM")?.first()))
 }
 
 /// The kind of assembly occurrence an entity type names, if it is one [`read`] takes. That of an

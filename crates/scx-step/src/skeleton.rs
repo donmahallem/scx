@@ -623,20 +623,28 @@ pub(crate) fn body_while(
     body_at(ex, id, (kind, closed_models), Costs::Body, each)
 }
 
+/// Whether `e` is a body by its shells of several types that has the attributes of each in the
+/// record of that type. A simple one has them all in one, and so has one whose first record has more
+/// than its own, which was always read by that.
+pub(crate) fn is_apart(e: &Instance) -> bool {
+    let whole = body_kind(e.name()).is_some() && e.params().len() > 1;
+    e.is_complex() && !whole && body_of(e).is_some_and(|k| !k.is_constructed())
+}
+
 /// Where the own attributes of `e`'s type `name` are: its parameters, and which is the first of them.
-/// A complex instance has them in a record of that type. A simple one, of whatever kind of that type,
-/// has them after the `inherited` ones.
-fn own<'a>(
+/// They come after the `inherited` ones, or alone in the record of that type where `e` is of several
+/// ([`is_apart`]).
+pub(crate) fn own<'a>(
     e: &'a Instance,
     id: u64,
     name: &'static str,
     inherited: usize,
 ) -> Result<(&'a [Param], usize)> {
-    if !e.is_complex() {
-        return Ok((e.params(), inherited));
+    match e.record(name) {
+        Some(p) if e.is_complex() => Ok((p, if p.len() > inherited { inherited } else { 0 })),
+        None if is_apart(e) => Err(wrong(e, id, name)),
+        _ => Ok((e.params(), inherited)),
     }
-    let of = e.record(name).ok_or_else(|| wrong(e, id, name))?;
-    Ok((of, 0))
 }
 
 /// [`body`]'s shells, which end with what `each` gives.
@@ -657,8 +665,31 @@ fn body_at(
     costs: Costs,
     each: Each<'_>,
 ) -> Result<(SolidOrSheet, Vec<ShellPlan>)> {
+    one_body(get(ex, id)?, id)?;
+    by_kind(ex, id, (kind, closed_models), costs, each)
+}
+
+/// How many bodies 0.8.0 made of `#id` where it is refused only for types that are not one body
+/// ([`one_body`]): it read such a one by its first type, where that has all the attributes.
+pub(crate) fn once_read(ex: &Exchange, id: u64, closed_models: ClosedModels) -> usize {
+    let refused = |e: &&Instance| !is_apart(e) && one_body(e, id).is_err();
+    let first = ex.get(id).filter(refused).and_then(|e| body_kind(e.name()));
+    let read = first.and_then(|kind| {
+        let of = (kind, closed_models);
+        by_kind(ex, id, of, Costs::Itself, &mut || Ok(())).ok()
+    });
+    read.map_or(0, |plan| pieces(plan).len())
+}
+
+/// [`body_at`] by `kind`, whatever else `#id` is.
+fn by_kind(
+    ex: &Exchange,
+    id: u64,
+    (kind, closed_models): (BodyKind, ClosedModels),
+    costs: Costs,
+    each: Each<'_>,
+) -> Result<(SolidOrSheet, Vec<ShellPlan>)> {
     let e = get(ex, id)?;
-    one_body(e, id)?;
     let (kind, mut shells) = match kind {
         BodyKind::ManifoldSolidBrep | BodyKind::FacetedBrep | BodyKind::BrepWithVoids => {
             let (p, at) = own(e, id, "MANIFOLD_SOLID_BREP", 1)?;

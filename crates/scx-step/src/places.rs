@@ -28,7 +28,7 @@ use crate::geom::poll;
 use crate::import::{BuildError, Built, Import};
 use crate::products::{PlacedBody, ProductTree};
 use crate::read::{Imported, ImportedBody};
-use crate::skeleton::ShellPlan;
+use crate::skeleton::{ShellPlan, is_apart, own};
 use crate::tessellated::PlacedMesh;
 
 /// The rule by which the bodies of a file and the faces of each are numbered
@@ -39,9 +39,11 @@ use crate::tessellated::PlacedMesh;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Numbering {
-    /// The numbers 0.8.0 gave: the bodies and faces that were read, counted. A face 0.8.0 did not
-    /// read has a number after all of those it did, and one it had that is left out now leaves its
-    /// number unused ([`Built::face_numbers`]).
+    /// The numbers 0.8.0 gave: the bodies and faces that were read, counted. A body 0.8.0 skipped, as
+    /// one written as several types, has a number after all of those it read. One it read by the
+    /// first of types that are not one body is left out now and leaves its number unused. A face
+    /// 0.8.0 did not read has a number after all of those it did, and one it had that is left out
+    /// now leaves its number unused ([`Built::face_numbers`]).
     ///
     /// A body that 0.8.0 could only give as a sheet of some of its faces and that is built whole
     /// since 0.9.0 is numbered as a whole, so its old numbers can name other faces.
@@ -211,6 +213,8 @@ impl BodySource {
 pub(crate) struct BodyPlaces {
     of: BTreeMap<u64, (usize, usize)>,
     next: usize,
+    /// The bodies of several types met, which are numbered after all others ([`Self::add_all`]).
+    several: Vec<u64>,
 }
 
 impl BodyPlaces {
@@ -233,21 +237,18 @@ impl BodyPlaces {
 
     /// Numbers `ids`, in turn. When this rule was made, an instance of several types had one number,
     /// whatever it lists, and none where its first type is no body's. The places of the others are
-    /// still counted so; one that needs more, or had none, is numbered after them all.
+    /// still counted so; one that needs more, or had none, is numbered after them all, those of the
+    /// file's unlisted topology with them ([`Self::number`]).
     pub(crate) fn add_all(&mut self, ex: &Exchange, ids: impl Iterator<Item = u64>) {
-        let mut several = Vec::new();
         for id in ids {
-            let Some(e) = ex.get(id).filter(|e| e.is_complex()) else {
+            let Some(e) = ex.get(id).filter(|e| is_apart(e)) else {
                 self.add(ex, id);
                 continue;
             };
-            if body_kind(e.name()).is_some() || body_of(e).is_none() {
+            if body_kind(e.name()).is_some() {
                 self.place(id, 1);
             }
-            several.push(id);
-        }
-        for id in several {
-            self.add(ex, id);
+            self.several.push(id);
         }
     }
 
@@ -259,8 +260,8 @@ impl BodyPlaces {
                 BodyKind::FaceBasedSurfaceModel => "FACE_BASED_SURFACE_MODEL",
                 _ => return None,
             };
-            let own = e.record(model)?.get(usize::from(!e.is_complex()))?;
-            Some(own.as_list()?.len())
+            let (own, at) = own(e, id, model, 1).ok()?;
+            Some(own.get(at)?.as_list()?.len())
         });
         self.place(id, shells.unwrap_or(1).max(1));
     }
@@ -275,6 +276,9 @@ impl BodyPlaces {
 
     /// Gives every body of `lists` its numbers, and puts each list in their order.
     pub(crate) fn number(&mut self, ex: &Exchange, lists: [&mut Vec<ImportedBody>; 3]) {
+        for id in core::mem::take(&mut self.several) {
+            self.add(ex, id);
+        }
         for list in lists {
             for b in &mut *list {
                 self.add(ex, b.entity);

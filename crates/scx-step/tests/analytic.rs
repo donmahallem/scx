@@ -6051,11 +6051,17 @@ fn of_types(types: &str, listed: bool) -> (Exchange, u64) {
         let shell = closed_shell(&mut w, &faces);
         w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"))
     };
-    let first = void([2.0; 3], [5.0, 6.0, 7.0]);
     let mut types = types
         .replace("(O)", &format!("(#{outer})"))
-        .replace("(V)", &format!("(#{first})"));
-    // a shell that nothing names is a body of its own in a file that lists none
+        .replace(",O", &format!(",#{outer}"));
+    // Only those named: a shell that nothing names is a body of its own, also beside a body of
+    // several types whose first is no body's.
+    let first = if types.contains("(V") {
+        void([2.0; 3], [5.0, 6.0, 7.0])
+    } else {
+        0
+    };
+    types = types.replace("(V)", &format!("(#{first})"));
     if types.contains("(V,W)") {
         let second = void([6.0, 2.0, 2.0], [8.0, 5.0, 6.0]);
         types = types.replace("(V,W)", &format!("(#{first},#{second})"));
@@ -6092,6 +6098,16 @@ fn a_body_of_several_types_reads_each_from_its_own() {
         (format!("BREP_WITH_VOIDS((V,W)) {solid}"), 18, 5916.0),
         (format!("FACETED_BREP() {solid}"), 6, 6000.0),
         (solid.to_owned(), 6, 6000.0),
+        // all attributes in the first record, as they were always read
+        ("MANIFOLD_SOLID_BREP('n',O)".to_owned(), 6, 6000.0),
+        ("BREP_WITH_VOIDS('n',O,(V))".to_owned(), 12, 5940.0),
+        ("SHELL_BASED_SURFACE_MODEL('n',(O))".to_owned(), 6, 6000.0),
+        // and with the voids of another, which were lost
+        (
+            "MANIFOLD_SOLID_BREP('n',O) BREP_WITH_VOIDS((V))".to_owned(),
+            12,
+            5940.0,
+        ),
         (
             "GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('n') \
              SHELL_BASED_SURFACE_MODEL((O))"
