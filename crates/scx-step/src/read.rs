@@ -614,10 +614,10 @@ pub(crate) fn read_with(
             }
             let context = contexts.first().copied();
             let context = resolve(None, context).map_err(|fault| refused(None, context, fault))?;
+            if opts.numbering == Numbering::File {
+                places.add_all(ex, roots.iter().map(|root| root.0));
+            }
             for (id, kind) in roots {
-                if opts.numbering == Numbering::File {
-                    places.add(ex, id);
-                }
                 let name = ex
                     .get(id)
                     .and_then(|e| e.params().first())

@@ -14,13 +14,14 @@
 //! The representations and the kinds of bodies counted are those [`representation_params`] and
 //! [`body_kind`] knew when this rule was made. What either learns later must be numbered after all
 //! of the places given here ([`BodyPlaces::listed`]), or the numbers of saved picks move.
+//! A body of several types is such a one: it was known by its first alone ([`BodyPlaces::add_all`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use scx_brep::{Entity, EntityChanges, FaceId, Origin};
 use scx_num::budget::{Budget, Stop};
-use scx_p21::product::{BodyKind, body_kind, representation_params};
+use scx_p21::product::{BodyKind, body_kind, body_of, representation_params};
 use scx_p21::{Exchange, Param};
 
 use crate::geom::poll;
@@ -218,35 +219,58 @@ impl BodyPlaces {
     /// These places are given out for good. A kind of representation or of body that is read only
     /// later is left out of this walk, and numbered by a second one after it.
     pub(crate) fn listed(ex: &Exchange) -> Self {
-        let mut places = Self::default();
-        for (_, e) in ex.instances() {
+        let items = ex.instances().flat_map(|(_, e)| {
             let items = representation_params(e).and_then(|p| p.get(1)?.as_list());
-            for id in items.into_iter().flatten().filter_map(Param::as_ref_id) {
-                if ex.get(id).is_some_and(|e| body_kind(e.name()).is_some()) {
-                    places.add(ex, id);
-                }
-            }
-        }
+            items.into_iter().flatten().filter_map(Param::as_ref_id)
+        });
+        let mut places = Self::default();
+        places.add_all(
+            ex,
+            items.filter(|&id| ex.get(id).is_some_and(|e| body_of(e).is_some())),
+        );
         places
     }
 
-    /// Numbers `id` after the others, where it has no number yet.
-    pub(crate) fn add(&mut self, ex: &Exchange, id: u64) {
-        let Self { of, next } = self;
-        of.entry(id).or_insert_with(|| {
-            let shells = ex.get(id).and_then(|e| {
-                let models = matches!(
-                    body_kind(e.name())?,
-                    BodyKind::ShellBasedSurfaceModel | BodyKind::FaceBasedSurfaceModel
-                );
-                let list = e.params().get(1)?.as_list()?;
-                models.then_some(list.len())
-            });
-            let count = shells.unwrap_or(1).max(1);
-            let first = *next;
-            *next += count;
-            (first, count)
+    /// Numbers `ids`, in turn. When this rule was made, an instance of several types had one number,
+    /// whatever it lists, and none where its first type is no body's. The places of the others are
+    /// still counted so; one that needs more, or had none, is numbered after them all.
+    pub(crate) fn add_all(&mut self, ex: &Exchange, ids: impl Iterator<Item = u64>) {
+        let mut several = Vec::new();
+        for id in ids {
+            let Some(e) = ex.get(id).filter(|e| e.is_complex()) else {
+                self.add(ex, id);
+                continue;
+            };
+            if body_kind(e.name()).is_some() || body_of(e).is_none() {
+                self.place(id, 1);
+            }
+            several.push(id);
+        }
+        for id in several {
+            self.add(ex, id);
+        }
+    }
+
+    /// Numbers `id` after the others, where it has no number yet, or fewer than it needs.
+    fn add(&mut self, ex: &Exchange, id: u64) {
+        let shells = ex.get(id).and_then(|e| {
+            let model = match body_of(e)? {
+                BodyKind::ShellBasedSurfaceModel => "SHELL_BASED_SURFACE_MODEL",
+                BodyKind::FaceBasedSurfaceModel => "FACE_BASED_SURFACE_MODEL",
+                _ => return None,
+            };
+            let own = e.record(model)?.get(usize::from(!e.is_complex()))?;
+            Some(own.as_list()?.len())
         });
+        self.place(id, shells.unwrap_or(1).max(1));
+    }
+
+    /// Gives `id` the next `count` numbers, unless it has as many.
+    fn place(&mut self, id: u64, count: usize) {
+        if self.of.get(&id).is_none_or(|&(_, had)| had < count) {
+            self.of.insert(id, (self.next, count));
+            self.next += count;
+        }
     }
 
     /// Gives every body of `lists` its numbers, and puts each list in their order.
@@ -256,7 +280,7 @@ impl BodyPlaces {
                 self.add(ex, b.entity);
                 let source = Arc::make_mut(&mut b.source);
                 let (first, count) = self.of.get(&b.entity).copied().unwrap_or((0, 1));
-                let sets = ex.get(b.entity).and_then(|e| body_kind(e.name()));
+                let sets = ex.get(b.entity).and_then(body_of);
                 if sets == Some(BodyKind::FaceBasedSurfaceModel) {
                     // All its sets are the one shell.
                     source.numbers = (0..count).collect();
