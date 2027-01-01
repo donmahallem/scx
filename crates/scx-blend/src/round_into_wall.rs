@@ -118,9 +118,11 @@ mod other_ends;
 mod run_into;
 mod side;
 mod standing;
+mod upright;
 
 use leaning::{LeaningRun, LeaningRuns, leaning_column, leaning_runs};
-use side::{Asked, Footing, Ground, Left, Side, cone_columns, pick_tips};
+use side::{Asked, Footing, Ground, Left, Side, cone_columns, end_feet, pick_tips};
+use upright::picks_walled;
 
 use crate::balance::noted;
 use crate::behind_front::{Behind, Fold, behind, end_of};
@@ -3322,6 +3324,8 @@ fn plan(
                     Err(Left::Failed(e)) => return Err(e),
                 }
             }
+            let walled = picks_walled(&side, &found, &mut loops, cx)?;
+            let end_walls = end_feet(&side, (&found, &boxed), &mut loops, cx)?;
             let Side {
                 ground:
                     Ground {
@@ -3336,62 +3340,6 @@ fn plan(
                 ..
             } = side;
             let Footing { feet, walls, .. } = there;
-            // the picked edges whose ends' walls are planned, both ends together: the box below
-            // takes both walls away, so one left out would be cut under (row PF6593). Where the
-            // face closes to a point at either end (a wall's foot meets the edge at an acute
-            // angle, the pin's `FaceClosesToPoint`, row PF5420); or, at any angle, where the
-            // blend was judged to reach a foot on this face (a window's filled corner past its
-            // straight or widening side, row PF6617). Plain square or open ends name the size
-            // that fits instead (SolidCraft's chamfer wider than its wall)
-            let on_this = judged.iter().filter(|j| j.side == f);
-            let mut walled: Vec<EdgeId> = on_this.map(|j| j.pick).collect();
-            for run in found.iter().filter(|c| !c.closed) {
-                let (Some(&(first, _)), Some(&(last, _))) = (run.edges.first(), run.edges.last())
-                else {
-                    continue;
-                };
-                for (end, ahead) in [(first, false), (last, true)] {
-                    if let Some(g) = beside(body, f, end, ahead, &mut loops, cx)?
-                        && picked.contains(&g)
-                        && closes_to_point(body, g, end)
-                    {
-                        walled.push(g);
-                    }
-                }
-            }
-            // the walls the face's picks end on, each as the pick's own way, its foot, and the
-            // whole of that foot (`None` where it is not read, which nothing is clear of)
-            let mut end_walls: Vec<(Vec2, EdgeId, Option<Vec<Stretch>>)> = Vec::new();
-            for &q in &on_face {
-                for ahead in [false, true] {
-                    let Some(g) = beside(body, f, q, ahead, &mut loops, cx)? else {
-                        continue;
-                    };
-                    if (found.is_empty() && boxed.is_empty()) || picked.contains(&g) {
-                        continue;
-                    }
-                    let mut budget = cx.budget();
-                    let concave = concave_edge(body, g, size, &mut budget, cx);
-                    cx.scratch.note_charged(budget.used());
-                    // a bend that is not read may be a wall's
-                    if concave? == Some(false) {
-                        continue;
-                    }
-                    // a wall a pick runs on is blended itself: taken away with the box, as its
-                    // foot is no wall's (above)
-                    let mut next_blended = false;
-                    for w in faces_of(body, g) {
-                        next_blended |= w != f && blended(body, w, g, picked, size, cx)?;
-                    }
-                    if next_blended {
-                        continue;
-                    }
-                    let along = edge_point(body, q, 0.0)
-                        .zip(edge_point(body, q, 1.0))
-                        .map_or(Vec2::ZERO, |(a, b)| seen(&frame, b) - seen(&frame, a));
-                    end_walls.push((along, g, whole_foot(body, g, &frame)));
-                }
-            }
             for Chain {
                 edges: chain,
                 closed,

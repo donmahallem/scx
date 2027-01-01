@@ -3,7 +3,7 @@
 //! walls that stand on it ([`Footing`]).
 //!
 //! Every step of a plan reads the face as one [`Side`]. The steps that need no run of feet are here: the columns of
-//! walls carried on as their own solids ([`cone_columns`]).
+//! walls carried on as their own solids ([`cone_columns`]) and the walls the picks end on ([`end_feet`]).
 //! What a run comes to, if it gets no column, is a [`Left`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,22 +11,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use scx_brep::op::Cx;
 use scx_brep::{Brep, EdgeId, FaceId, VertexId};
 use scx_num::frame::{Frame, Sense};
-use scx_num::vector2d::Point2;
+use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_planar::Segment;
 use scx_surface::{Plane, Surface};
 
 use super::{
-    ABOVE, Carried, Cones, Deep, Foot, Groups, REACH, Reached, RoundWall, Wall, WallColumn,
-    blended, carried_wall, ends, near_run, rect_of, standing, wall_of,
+    ABOVE, Carried, Chain, Cones, Deep, Foot, Groups, REACH, Reached, RoundWall, Wall, WallColumn,
+    beside, blended, carried_wall, edge_point, ends, near_run, rect_of, standing, wall_of,
+    whole_foot,
 };
 use crate::BlendOptions;
 use crate::carry_on::concave_edge;
-use crate::fill_past_rim::frame_square_to;
+use crate::fill_past_rim::{frame_square_to, seen};
 use crate::flat::Halt;
 use crate::insert::InsertError;
 use crate::opening::{self, Bound};
 use crate::past_opening::faces_of;
+use crate::short_box::Stretch;
 
 /// How deep the blend of a pick is on a face of its edge.
 pub(super) type ReachOf<'a> = dyn Fn(EdgeId, FaceId, &mut Cx<'_>) -> Result<Deep, InsertError> + 'a;
@@ -392,4 +394,59 @@ pub(super) fn cone_columns(
         });
     }
     Ok(columns)
+}
+
+/// A wall a pick ends on: the pick's own way, the wall's foot, and the whole of that foot where it is read.
+pub(super) type EndFoot = (Vec2, EdgeId, Option<Vec<Stretch>>);
+
+/// The walls the face's picks end on, asked only where the face has runs: `found`, or those already `boxed`.
+///
+/// # Errors
+///
+/// A spent budget, a stop or a defect.
+pub(super) fn end_feet(
+    side: &Side<'_>,
+    (found, boxed): (&[Chain], &[PlannedRun]),
+    loops: &mut opening::Loops,
+    cx: &mut Cx<'_>,
+) -> Result<Vec<EndFoot>, InsertError> {
+    let Asked {
+        body, picked, size, ..
+    } = *side.asked;
+    let Ground { f, frame, .. } = side.ground;
+    let on_face = &side.on_face;
+    // the walls the face's picks end on, each as the pick's own way, its foot, and the
+    // whole of that foot (`None` where it is not read, which nothing is clear of)
+    let mut end_walls: Vec<EndFoot> = Vec::new();
+    for &q in on_face {
+        for ahead in [false, true] {
+            let Some(g) = beside(body, f, q, ahead, loops, cx)? else {
+                continue;
+            };
+            if (found.is_empty() && boxed.is_empty()) || picked.contains(&g) {
+                continue;
+            }
+            let mut budget = cx.budget();
+            let concave = concave_edge(body, g, size, &mut budget, cx);
+            cx.scratch.note_charged(budget.used());
+            // a bend that is not read may be a wall's
+            if concave? == Some(false) {
+                continue;
+            }
+            // a wall a pick runs on is blended itself: taken away with the box, as its
+            // foot is no wall's (above)
+            let mut next_blended = false;
+            for w in faces_of(body, g) {
+                next_blended |= w != f && blended(body, w, g, picked, size, cx)?;
+            }
+            if next_blended {
+                continue;
+            }
+            let along = edge_point(body, q, 0.0)
+                .zip(edge_point(body, q, 1.0))
+                .map_or(Vec2::ZERO, |(a, b)| seen(&frame, b) - seen(&frame, a));
+            end_walls.push((along, g, whole_foot(body, g, &frame)));
+        }
+    }
+    Ok(end_walls)
 }
