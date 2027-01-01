@@ -2200,7 +2200,7 @@ mod tests {
     use scx_num::frame::{Frame, Frame2};
     use scx_num::units::Length;
     use scx_surface::{Cylinder, Plane};
-    use scx_testkit::bodies::{ROUNDED_SHORT, quarter_arcs, round_net};
+    use scx_testkit::bodies::{ROUNDED_LATE, ROUNDED_SHORT, quarter_arcs, round_net};
 
     use super::*;
     use crate::cells::FaceCell;
@@ -3774,10 +3774,10 @@ mod tests {
         }
     }
 
-    /// A face on a round net closed along `axis`, its knots [`ROUNDED_SHORT`], over `[lo, hi]` along it
-    /// and the whole of the other direction. Each side is a line that runs by its own parameter, so
+    /// A face on a round net closed along `axis`, its knots `corners`, over `[lo, hi]` along it and the
+    /// whole of the other direction. Each side is a line that runs by its own parameter, so
     /// its ends are `lo` and `hi` to the bit.
-    fn part_of_the_turn(axis: ParamAxis, [lo, hi]: [f64; 2]) -> FaceRecord {
+    fn part_of_the_turn(axis: ParamAxis, corners: [f64; 5], [lo, hi]: [f64; 2]) -> FaceRecord {
         let side = |along: bool, at: f64, [a, b]: [f64; 2], sense| {
             // along the net's closed direction, or across it
             let (o, d) = if along == (axis == ParamAxis::U) {
@@ -3805,14 +3805,13 @@ mod tests {
                 u.sense = u.sense.reversed();
             }
         }
-        face(round(axis), vec![LoopRecord::new(ring)])
+        face(round(axis, corners), vec![LoopRecord::new(ring)])
     }
 
-    /// A round wall closed along `axis`, its knots [`ROUNDED_SHORT`]: the first and the period come to
-    /// 0, a quarter of the turn before the last knot.
-    fn round(axis: ParamAxis) -> Surface {
+    /// A round wall closed along `axis`, its knots `corners`, a quarter of the turn apart.
+    fn round(axis: ParamAxis, corners: [f64; 5]) -> Surface {
         let rows = [0.0, 1.0].map(|z| quarter_arcs(1.0, 0).map(|[x, y]| [x, y, z]));
-        let net = round_net(axis, ROUNDED_SHORT, &rows).unwrap();
+        let net = round_net(axis, corners, &rows).unwrap();
         Surface::Nurbs(std::sync::Arc::new(net))
     }
 
@@ -3844,7 +3843,7 @@ mod tests {
                 ([third, 0.5 * third], 0.5 * third),
                 ([rounded, -second], -second),
             ] {
-                let f = part_of_the_turn(axis, [lo, hi]);
+                let f = part_of_the_turn(axis, ROUNDED_SHORT, [lo, hi]);
                 let b = Boundary::build(&f);
                 assert!(b.is_decided(), "{axis:?} {lo} to {hi}");
                 let got = along(axis, b.uv_box().unwrap());
@@ -3866,16 +3865,73 @@ mod tests {
         }
     }
 
-    /// A face with no outer loop is over the whole net, to its last knot.
+    /// The box of a face starts where the face does, wherever it ends: at the first knot, which is the
+    /// cut itself and no rounded sum, also where the last knot less the period rounds to a place a
+    /// quarter after it; and there where the face does start there. What runs less before the first knot
+    /// than the cut's rounding is taken off; a face that starts further before it, and one that only
+    /// comes up to it from the other side of the seam, keep their boxes.
+    #[test]
+    fn a_faces_box_on_a_closed_net_starts_at_the_first_knot() {
+        let short = |x: [[f64; 2]; 2]| (ROUNDED_SHORT, x);
+        let late = |x: [[f64; 2]; 2]| (ROUNDED_LATE, x);
+        let [far, second, third, ..] = ROUNDED_SHORT;
+        let [first, after, next, fourth, last] = ROUNDED_LATE;
+        for axis in [ParamAxis::U, ParamAxis::V] {
+            for (corners, [[lo, hi], want]) in [
+                short([[far, second], [far, second]]),
+                short([[far, third], [far, third]]),
+                short([[far - 0.5, second], [far, second]]),
+                short([[far + 0.5, second], [far + 0.5, second]]),
+                short([[far - 9.0, second], [far - 9.0, second]]),
+                short([[far - 9.0, far], [far - 9.0, far]]),
+                late([[first, after], [first, after]]),
+                late([[first, next], [first, next]]),
+                late([[first, fourth], [first, fourth]]),
+                late([[first, last], [first, last]]),
+                late([[1.25 * first, next], [first, next]]),
+                late([[0.5 * first, next], [0.5 * first, next]]),
+                late([[after, next], [after, next]]),
+                late([[after, last], [after, last]]),
+                late([[fourth, last], [fourth, last]]),
+                late([[-9.0, next], [-9.0, next]]),
+                late([[-9.0, first], [-9.0, first]]),
+                // all of it in the rounding before the first knot: nothing is left, so it is as given
+                late([[4.0 * first, 2.0 * first], [4.0 * first, 2.0 * first]]),
+            ] {
+                let f = part_of_the_turn(axis, corners, [lo, hi]);
+                let b = Boundary::build(&f);
+                let what = format!("{axis:?} {corners:?}: {lo} to {hi}");
+                assert!(b.is_decided(), "{what}");
+                let got = along(axis, b.uv_box().unwrap());
+                let near = |x: f64, y: f64| (x - y).abs() <= 1e-15 * y.abs() + 1e-18;
+                assert!(near(got.min(), want[0]), "{what}: {got:?}");
+                assert!(near(got.max(), want[1]), "{what}: {got:?}");
+                let [start, .., end] = corners;
+                if want[0] == start {
+                    assert_eq!(got.min(), start, "{what}");
+                }
+                if want[1] == end {
+                    assert_eq!(got.max(), end, "{what}");
+                }
+                // what the cut takes off is not lost to whoever asks for all of the face
+                let all = along(axis, b.uncut_box(&f).unwrap());
+                assert!(all.min() <= lo && hi <= all.max(), "{what}: {all:?}");
+            }
+        }
+    }
+
+    /// A face with no outer loop is over the whole net, from its first knot to its last.
     #[test]
     fn the_box_of_a_whole_closed_net_reaches_the_last_knot() {
         for axis in [ParamAxis::U, ParamAxis::V] {
-            let f = face(round(axis), Vec::new());
-            let b = Boundary::build(&f);
-            let got = along(axis, b.uv_box().unwrap());
-            let [first, .., last] = ROUNDED_SHORT;
-            assert_eq!([got.min(), got.max()], [first, last], "{axis:?}");
-            assert_eq!(b.uncut_box(&f), b.uv_box());
+            for corners in [ROUNDED_LATE, ROUNDED_SHORT] {
+                let f = face(round(axis, corners), Vec::new());
+                let b = Boundary::build(&f);
+                let got = along(axis, b.uv_box().unwrap());
+                let [first, .., last] = corners;
+                assert_eq!([got.min(), got.max()], [first, last], "{axis:?}");
+                assert_eq!(b.uncut_box(&f), b.uv_box());
+            }
         }
     }
 }
