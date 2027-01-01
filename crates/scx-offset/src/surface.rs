@@ -975,7 +975,7 @@ mod tests {
     use scx_num::frame::Sense;
     use scx_nurbs_surface::ParamAxis;
     use scx_surface::{Cylinder, SideMargins};
-    use scx_testkit::bodies::{ROUNDED_SHORT, quarter_arcs, round_net};
+    use scx_testkit::bodies::{ROUNDED_LATE, ROUNDED_SHORT, quarter_arcs, round_net};
 
     /// Row PF5863: where a revolution's meridian cannot be continued, for want of budget, for a
     /// stop or for a net refused, the face has no offset: it is never the fitted offset that is
@@ -1020,24 +1020,33 @@ mod tests {
     }
 
     /// A box on a closed net is taken back to the last knot where it runs a rounding past it, and is
-    /// kept up to there where the first knot and the period, rounded, end before it.
+    /// kept up to there where the first knot and the period, rounded, end before it. At the first knot
+    /// the same: what is before it by a rounding goes, and nothing after it, also where the last knot
+    /// less the period rounds to a place past it.
     #[test]
     fn a_box_on_a_closed_net_keeps_its_last_spans() {
         let rows = [0.0, 1.0].map(|z| quarter_arcs(5.0, 0).map(|[x, y]| [x, y, z]));
-        let [.., third, rounded, last] = ROUNDED_SHORT;
+        let [far, .., third, rounded, last] = ROUNDED_SHORT;
+        let [first, after, next, ..] = ROUNDED_LATE;
         for axis in [ParamAxis::U, ParamAxis::V] {
-            let net = round_net(axis, ROUNDED_SHORT, &rows).unwrap();
-            let on = Surface::Nurbs(Arc::new(net));
-            let over = |to: f64| match axis {
-                ParamAxis::U => Extent2d::from_bounds(third, 0.0, to, 1.0),
-                ParamAxis::V => Extent2d::from_bounds(0.0, third, 1.0, to),
+            let over = |[from, to]: [f64; 2]| match axis {
+                ParamAxis::U => Extent2d::from_bounds(from, 0.0, to, 1.0),
+                ParamAxis::V => Extent2d::from_bounds(0.0, from, 1.0, to),
             };
-            for (to, kept) in [(last, last), (1.5 * last, last), (rounded, rounded)] {
-                assert_eq!(
-                    clamped(over(to).unwrap(), &on),
-                    over(kept),
-                    "{axis:?}: {to}"
-                );
+            for (corners, given, kept) in [
+                (ROUNDED_SHORT, [third, last], [third, last]),
+                (ROUNDED_SHORT, [third, 1.5 * last], [third, last]),
+                (ROUNDED_SHORT, [third, rounded], [third, rounded]),
+                (ROUNDED_SHORT, [far, third], [far, third]),
+                (ROUNDED_SHORT, [far - 0.5, third], [far, third]),
+                (ROUNDED_LATE, [first, next], [first, next]),
+                (ROUNDED_LATE, [1.5 * first, next], [first, next]),
+                (ROUNDED_LATE, [after, next], [after, next]),
+                (ROUNDED_LATE, [-9.0, next], [-9.0, next]),
+            ] {
+                let on = Surface::Nurbs(Arc::new(round_net(axis, corners, &rows).unwrap()));
+                let got = clamped(over(given).unwrap(), &on);
+                assert_eq!(got, over(kept), "{axis:?} {corners:?}: {given:?}");
             }
         }
     }
