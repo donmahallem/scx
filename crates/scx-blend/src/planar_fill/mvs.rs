@@ -3,7 +3,7 @@
 //! arbitrary convexity (all-convex, all-concave, or mixed).
 //!
 //! Unlike a scalar height-field graph over a single projection axis, this solves a vector-valued
-//! polynomial map `F: R^2 -> R^3` of degree 6 over the canonical regular n-gon together with `n`
+//! polynomial map `F: R^2 -> R^3` of degree 6 to 9 over the canonical regular n-gon together with `n`
 //! rational setback patches (`W(u, v) = w_m(v)` constant in `u`, eliminating rational weight-jump
 //! shear). On every adjacent face, the boundary is pinned to the unique minimum-bending-energy
 //! symmetric quintic spring curve (`alpha = 5/16`), which is strictly convex inside `triangle(Pa, X, Pb)`
@@ -11,6 +11,10 @@
 //! Minimum-Variation Surface energy (`|S_uuu|^2 + 3|S_uuv|^2 + 3|S_uvv|^2 + |S_vvv|^2`), solved
 //! directly via QR (`affine_solutions` + `triangular_factor` + `least_squares`), preserving exact
 //! corner symmetries and eliminating S-curve oscillations in the setback bands.
+//!
+//! **Degrees.** The degrees 6 to 9 are tried in that order, and the first whose fill passes every
+//! check is taken ([`CHECKS`]). Six rounds, and five uneven ones, can ask more of their faces than
+//! the 84 unknowns of degree 6 meet.
 
 // `!(x > 0.0)` is the test that refutes a NaN too.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -22,15 +26,24 @@ use scx_num::matrix::Matrix;
 use scx_num::vector3d::{Point3, Vec3, sqrt};
 
 use super::{
-    FacePlane, FillSide, HomNet, PlanarFill, PlanarFillRefusal, Work, algebra, certify, graph,
-    line, monomials, powers, product, raised, saddle,
+    FacePlane, FillSide, HomNet, MOST, PlanarFill, PlanarFillRefusal, Work, algebra, certify,
+    clear_of_faces, graph, line, monomials, powers, product, raised, saddle,
 };
 use crate::fill::{FillError, defect};
 
 /// Degree of the setback patches along `u` (`2 k + 1` for order `k = 2`).
 const ACROSS_G2: usize = 5;
-/// Degree of the 3D central polynomial map `F: R^2 -> R^3`.
-const MVS_DEGREE: usize = 6;
+/// The least degree of the 3D central polynomial map `F: R^2 -> R^3`; the greatest is [`MOST`].
+const LEAST: usize = 6;
+/// What the fill of one degree can fail at, in the order [`at_degree`] checks it. Any other refusal
+/// is the corner's own, at every degree.
+const CHECKS: [PlanarFillRefusal; 5] = [
+    PlanarFillRefusal::NoInteriorMap,
+    PlanarFillRefusal::MayFold,
+    PlanarFillRefusal::NetTurnsBack,
+    PlanarFillRefusal::MinimumVariationNotCertified,
+    PlanarFillRefusal::ReachesFace,
+];
 /// Minimum-bending-energy symmetric quintic spring curve parameter (`5/16`) for one-convexity corners.
 const ALPHA_ONE_CONVEXITY: f64 = 5.0 / 16.0;
 /// Symmetric quintic spring curve parameter (`1/2`, inner control points at rail crossing `X`)
@@ -249,11 +262,42 @@ struct SetbackBuild {
 }
 
 /// 3D variational Minimum-Variation Surface (MVS) order-2 (G2) fill for a planar corner of
-/// arbitrary convexity.
-#[allow(clippy::too_many_lines)]
+/// arbitrary convexity at `vertex`: of the degrees 6 to 9 the least whose fill passes every check,
+/// clear of the faces included.
+///
+/// # Errors
+///
+/// [`FillError::Planar`] where no degree does, with the check that the fill which got furthest
+/// fails ([`CHECKS`]), or where the corner has no such fill at any degree; [`FillError::Patch`] for
+/// the limits.
 pub(crate) fn mvs_fill_g2(
     sides: &[FillSide],
+    vertex: Point3,
     tolerance: f64,
+    work: &mut Work<'_>,
+) -> Result<PlanarFill, FillError> {
+    let mut furthest = 0;
+    for degree in LEAST..=MOST {
+        let why = match at_degree(sides, vertex, tolerance, degree, work) {
+            Err(FillError::Planar(why)) => why,
+            done => return done,
+        };
+        let Some(check) = CHECKS.iter().position(|&check| check == why) else {
+            return Err(refuse(why));
+        };
+        furthest = furthest.max(check);
+    }
+    Err(refuse(*at(&CHECKS, furthest)?))
+}
+
+/// The fill of [`mvs_fill_g2`] whose central map has the degree `d`. One unit of `work`, and what
+/// its checks take.
+#[allow(clippy::too_many_lines)]
+pub(super) fn at_degree(
+    sides: &[FillSide],
+    vertex: Point3,
+    tolerance: f64,
+    d: usize,
     work: &mut Work<'_>,
 ) -> Result<PlanarFill, FillError> {
     let n = sides.len();
@@ -336,7 +380,6 @@ pub(crate) fn mvs_fill_g2(
         tau.push([vm[0] * t_mag, vm[1] * t_mag]);
     }
 
-    let d = MVS_DEGREE;
     let mono: Vec<(usize, usize)> = monomials(d).collect();
     let nm = mono.len();
     let nvars = 3 * nm;
@@ -843,6 +886,12 @@ pub(crate) fn mvs_fill_g2(
     let surfaces: Vec<_> = nets.iter().map(HomNet::surface).collect::<Result<_, _>>()?;
     if surfaces.iter().any(scx_surface::net_turns_back) {
         return Err(refuse(PlanarFillRefusal::NetTurnsBack));
+    }
+    if !shaped {
+        return Err(refuse(PlanarFillRefusal::MinimumVariationNotCertified));
+    }
+    if !clear_of_faces(sides, &nets, vertex, tolerance, work)? {
+        return Err(refuse(PlanarFillRefusal::ReachesFace));
     }
     Ok(PlanarFill {
         nets,
