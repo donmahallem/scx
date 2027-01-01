@@ -27,7 +27,7 @@
 
 use core::fmt;
 
-use crate::dense::cholesky_factor;
+use crate::dense::{CholeskyError, cholesky_factor};
 use crate::error::ErrorKind;
 use crate::fmath;
 use crate::matrix::Matrix;
@@ -283,8 +283,11 @@ struct State {
 /// `G` is not positive definite.
 fn start(gm: &[f64], g: &[f64], n: usize) -> Result<Option<State>> {
     let mut l = gm.to_vec();
-    if !cholesky_factor(&mut l, n) {
-        return Ok(None);
+    match cholesky_factor(&mut l, n) {
+        Ok(()) => {}
+        Err(CholeskyError::NotDefinite { .. }) => return Ok(None),
+        // [`dual_qp`] has refused a `G` of another size
+        Err(CholeskyError::Shape { .. }) => return Err(QpError::Defect),
     }
     let mut jm = vec![0.0; n * n];
     for c in 0..n {

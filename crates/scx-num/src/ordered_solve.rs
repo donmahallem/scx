@@ -23,7 +23,7 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use crate::dense::cholesky_factor;
+use crate::dense::{CholeskyError, cholesky_factor};
 use crate::error::ErrorKind;
 
 /// The most scalar unknowns: three coordinates of 6000 free control points (the pin's).
@@ -544,9 +544,10 @@ fn cholesky(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>> {
     if a.len() != n * n || b.len() != n {
         return Err(SolveError::InvalidShape);
     }
-    if !cholesky_factor(&mut a, n) {
-        return Err(SolveError::PatchSingular);
-    }
+    cholesky_factor(&mut a, n).map_err(|e| match e {
+        CholeskyError::Shape { .. } => SolveError::InvalidShape,
+        CholeskyError::NotDefinite { .. } => SolveError::PatchSingular,
+    })?;
     let at = |a: &[f64], r: usize, c: usize| a.get(r * n + c).copied().unwrap_or(0.0);
     for r in 0..n {
         let mut v = b.get(r).copied().unwrap_or(0.0);

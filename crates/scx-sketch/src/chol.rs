@@ -17,7 +17,7 @@
 
 use std::collections::BTreeSet;
 
-use scx_num::dense::cholesky_factor;
+use scx_num::dense::{CholeskyError, cholesky_factor};
 
 /// A dense symmetric matrix's lower triangle, row-major `n × n` (the upper part unused).
 #[derive(Debug, Clone)]
@@ -61,7 +61,9 @@ impl Dense {
         for d in self.l.iter_mut().step_by(n + 1) {
             *d += mu;
         }
-        if !cholesky_factor(&mut self.l, n) {
+        if let Err(e) = cholesky_factor(&mut self.l, n) {
+            // `l` is `n` by `n` from [`Self::new`] on, so the error is a pivot's
+            debug_assert!(matches!(e, CholeskyError::NotDefinite { .. }), "{e}");
             return None;
         }
         let mut y = b.to_vec();
