@@ -291,6 +291,77 @@ fn sections_in_one_plane_are_refused() {
     );
 }
 
+/// A slot drawn from the middle of a side is the slot drawn from its end. It has no corner to start
+/// at, and the walls left out the half the drawing starts with.
+#[test]
+fn a_slot_drawn_from_the_middle_of_a_side_is_whole() {
+    let at = Point2::new;
+    let slot = |cut: bool| {
+        let end = |x: f64, from: f64| {
+            let (a, b) = (at(x, from), at(x, -from));
+            Segment::arc(at(x, 0.0), a, b, Sense::Forward)
+        };
+        let (right, left) = (end(8.0, -4.0), end(-8.0, 4.0));
+        let top = Segment::line(at(8.0, 4.0), at(-8.0, 4.0));
+        if cut {
+            let first = Segment::line(at(0.0, -4.0), at(8.0, -4.0));
+            let last = Segment::line(at(-8.0, -4.0), at(0.0, -4.0));
+            vec![first, right, top, left, last]
+        } else {
+            vec![
+                Segment::line(at(-8.0, -4.0), at(8.0, -4.0)),
+                right,
+                top,
+                left,
+            ]
+        }
+    };
+    let area = 128.0 + 16.0 * PI;
+    // With a circle of 3, the mixed area is half the slot's perimeter times 3.
+    let to_round = 10.0 * (area + 9.0 * PI + 1.5 * (32.0 + 8.0 * PI)) / 3.0;
+    let apex = Point3::new(1.0, 2.0, 10.0);
+    let mut walls = Vec::new();
+    for cut in [false, true] {
+        let m = hull(slot(cut), 0.0, disk(0.0, 0.0, 3.0), 10.0).unwrap();
+        assert_valid(&m.body);
+        assert_near(measure(&m.body).volume, to_round, 1e-9, "to a round");
+        assert_eq!(planes(&m.body, &m), 2, "{cut}");
+        let p = to_point(slot(cut), apex).unwrap();
+        assert_valid(&p.body);
+        assert_near(measure(&p.body).volume, area * 10.0 / 3.0, 1e-9, "a point");
+        walls.push(p.faces.walls.len());
+    }
+    assert_eq!(walls, [4, 4]);
+}
+
+/// The same with a half turn for one end, turned by a little: its two joints turn by that much, one
+/// to the left and one to the right. They cancel where the walls start at the drawing's own start,
+/// and the walls start after that end.
+#[test]
+fn a_slot_with_an_end_turned_a_little_is_whole_from_the_middle_of_a_side() {
+    let at = Point2::new;
+    for off in [1.2e-6f64, 1.5e-6, -1.5e-6] {
+        let (s, c) = off.sin_cos();
+        let right = at(3.0 - 2.0 * s, 2.0 * c - 2.0);
+        let high = at(right.x - 2.0 * s, right.y + 2.0 * c);
+        let left = at(-3.0, high.y / 2.0 - 1.0);
+        let slot = vec![
+            Segment::line(at(0.0, -2.0), at(3.0, -2.0)),
+            Segment::arc(right, at(3.0, -2.0), high, Sense::Forward),
+            Segment::line(high, at(-3.0, high.y)),
+            Segment::arc(left, at(-3.0, high.y), at(-3.0, -2.0), Sense::Forward),
+            Segment::line(at(-3.0, -2.0), at(0.0, -2.0)),
+        ];
+        let m = to_point(slot, Point3::new(0.0, 0.0, 6.0));
+        let m = m.unwrap_or_else(|e| panic!("{off:e}: {e}"));
+        assert_valid(&m.body);
+        assert_eq!(m.faces.walls.len(), 4, "{off:e}");
+        // The area is the plain slot's, but for less than 1e-6 of it.
+        let want = (24.0 + 4.0 * PI) * 6.0 / 3.0;
+        assert_near(measure(&m.body).volume, want, 1e-6, "volume");
+    }
+}
+
 /// An arc that starts a little off the side before it, by less than the limit, is taken as smooth
 /// at any joint. Drawn from some of its pieces, this slot was refused as not convex where the turn
 /// is more than 1e-6, and drawn from another one it was built.
