@@ -292,7 +292,7 @@ mod tests {
     }
 
     /// The limit [`FixedHasher`] states: an array's integers come as the bytes the target has
-    /// them in, and these are the hashes of `[1usize, 2]` on three targets.
+    /// them in, and these are the hashes of `[1usize, 2]` for each width and byte order.
     #[test]
     fn an_array_of_integers_hashes_as_its_bytes_in_memory() {
         let hash = |bytes: &[u8]| {
@@ -304,11 +304,13 @@ mod tests {
         let little64 = hash([1u64, 2].map(u64::to_le_bytes).as_flattened());
         let big64 = hash([1u64, 2].map(u64::to_be_bytes).as_flattened());
         let little32 = hash([1u32, 2].map(u32::to_le_bytes).as_flattened());
+        let big32 = hash([1u32, 2].map(u32::to_be_bytes).as_flattened());
         assert_eq!(little64, mix(&[2, 1, 2, 16]));
         assert_eq!(big64, mix(&[2, 1 << 56, 2 << 56, 16]));
         assert_eq!(little32, mix(&[2, 1 | 2 << 32, 8]));
+        assert_eq!(big32, mix(&[2, 1 << 24 | 2 << 56, 8]));
         let here = FixedState.hash_one([1usize, 2]);
-        assert!([little64, big64, little32].contains(&here));
+        assert!([little64, big64, little32, big32].contains(&here));
     }
 
     #[test]
