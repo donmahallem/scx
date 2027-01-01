@@ -39,12 +39,10 @@
 use scx_algo::bernstein::{Bernstein2, Bernstein3};
 use scx_num::budget::{Budget, Stop};
 use scx_num::certified::above;
-use scx_num::consts::GAUSS_LEGENDRE_8;
 use scx_num::dense::{AffineSolutions, affine_solutions, least_squares, triangular_factor};
 use scx_num::fmath;
 use scx_num::matrix::Matrix;
 use scx_num::qp::{DenseRows, QpOutcome, dual_qp};
-use scx_num::quadrature::on_unit;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::KnotVector;
@@ -71,8 +69,20 @@ pub(crate) use sheet::{FillSheet, sheet};
 const ACROSS: usize = 5;
 /// The greatest degree of the interior map tried.
 const MOST: usize = 9;
-/// The eight Gauss points on `[0, 1]` and their weights.
-pub(crate) const GAUSS: [(f64, f64); 8] = on_unit(GAUSS_LEGENDRE_8);
+/// The eight Gauss points on `[0, 1]` and their weights: `on_unit(GAUSS_LEGENDRE_8)` but for the
+/// last node, the nearest double here and one step off there. Kept apart because the Boolean builds
+/// or refuses a fill between rounds of unlike radii by that step (`low_corner`'s
+/// `tops_of_two_radii_at_an_upright_are_not_kept_whichever_is_wider`).
+pub(crate) const GAUSS: [(f64, f64); 8] = [
+    (0.019_855_071_751_231_856, 0.050_614_268_145_188_13),
+    (0.101_666_761_293_186_64, 0.111_190_517_226_687_24),
+    (0.237_233_795_041_835_5, 0.156_853_322_938_943_63),
+    (0.408_282_678_752_175_1, 0.181_341_891_689_181),
+    (0.591_717_321_247_824_9, 0.181_341_891_689_181),
+    (0.762_766_204_958_164_5, 0.156_853_322_938_943_63),
+    (0.898_333_238_706_813_4, 0.111_190_517_226_687_24),
+    (0.980_144_928_248_768_1, 0.050_614_268_145_188_13),
+];
 
 /// Why a fill is not made between planes ([`FillError::Planar`]); the pin's `CornerStep`s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
