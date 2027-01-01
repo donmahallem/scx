@@ -20,8 +20,8 @@ use scx_ssi::general::{self, March};
 use scx_surface::Surface;
 
 use super::{
-    AskedNets, Bound, Bounds, Corner, Halt, KeptFace, NarrowEnds, Read, Rim, band, bounds, cone,
-    corner, corners_in, halt, pair_box, records_near_in, whole,
+    AskedNets, Bound, Bounds, Corner, Halt, Joints, KeptFace, NarrowEnds, Read, Rim, Touching,
+    apart_shells, band, bounds, cone, corner, corners_in, halt, pair_box, records_near_in, whole,
 };
 use crate::clearance::{Extent, Limit};
 use crate::error::CheckError;
@@ -269,5 +269,44 @@ fn left_open([ia, ib]: [FaceId; 2], allowed: f64, why: Why) -> Undecided {
         depth: whole(),
         allowed: Length::from_mm(allowed),
         why,
+    }
+}
+
+/// What is asked of a pair besides whether it crosses, and how.
+#[derive(Clone, Copy)]
+pub(super) struct Question {
+    /// Whether the shells of the two are asked to touch.
+    pub(super) check_contact: bool,
+    /// Separate trimmed panels may be charts of the very same spline.
+    /// In that case the ordinary coincident-surface classifier
+    /// already intersects the parameter boxes on every periodic lift.
+    /// Avoid speculative separation tests derived for different nets.
+    /// Still ask all edge, shell, fold and overlap questions.
+    pub(super) same_net: bool,
+}
+
+impl Question {
+    /// What `touch` asks of a pair with these `joints`.
+    pub(super) fn of(meeting: &Meeting<'_>, joints: &Joints, touch: Touching) -> Self {
+        let &Meeting { a, b, .. } = meeting;
+        let check_contact = joints.shared.is_empty()
+            && match touch {
+                Touching::Unasked => false,
+                Touching::ShellsApart => apart_shells(a, b),
+                Touching::Any => true,
+            };
+        let same_net = !check_contact
+            && matches!(a.surface(), Surface::Nurbs(_))
+            && a.surface() == b.surface();
+        Self {
+            check_contact,
+            same_net,
+        }
+    }
+
+    /// Faces of shells apart that share no vertex: whether they touch is their distance
+    /// (module doc, shells touching).
+    pub(super) fn by_distance(self, meeting: &Meeting<'_>) -> bool {
+        self.check_contact && meeting.corners().is_empty()
     }
 }

@@ -929,7 +929,7 @@ use self::conic_at::ConicAt;
 use self::corner::Local;
 use self::edge_hulls::EdgeHulls;
 use self::joints::Joints;
-use self::meeting::{Ended, Kept, Meeting};
+use self::meeting::{Ended, Kept, Meeting, Question};
 
 mod apart;
 pub(crate) use apart::{length, off_curve};
@@ -3351,25 +3351,32 @@ fn pair<'n, 'b: 'n>(
     let [ba, bb] = &meeting.bounds;
     let limit = meeting.limit();
     let whole = meeting.whole();
-    let asked = kept.asked;
-    let Kept {
-        speeds,
-        flats,
-        bands,
-        spans,
-        hole_speeds: kept_speeds,
-        uses,
-        cells,
-        boxes,
-        narrows,
-        ..
-    } = kept;
     let joints = Joints::of(&meeting, budget, stop, out)?;
     let proved_one = joints.one_surface(&meeting, budget, out)?;
+    let question = Question::of(&meeting, &joints, touch);
+    let tried = proved_whole(
+        &meeting,
+        &joints,
+        question,
+        proved_one.as_ref(),
+        kept,
+        budget,
+        stop,
+        out,
+    )?;
+    let Question {
+        check_contact,
+        same_net,
+    } = question;
+    let by_distance = question.by_distance(&meeting);
+    let Tried {
+        ringed,
+        mut creased,
+        mut aside,
+    } = tried;
     let &Joints {
         apart,
         slow,
-        tied,
         smooth_joint,
         ..
     } = &joints;
@@ -3379,164 +3386,18 @@ fn pair<'n, 'b: 'n>(
         creases,
         ..
     } = &joints;
-    // A plane meeting a NURBS face only next to sides of its domain, from the nets (`side`
-    // module doc), or a NURBS face standing on its own rim row's plane with the other face
-    // beyond it (`side` module doc, "Beyond a rim's plane", row PF3699): every common point is
-    // within the allowance of that face's boundary, so no crossing.
-    let faces = [a, b];
-    let check_contact = shared.is_empty()
-        && match touch {
-            Touching::Unasked => false,
-            Touching::ShellsApart => apart_shells(a, b),
-            Touching::Any => true,
-        };
-    // Faces of shells apart that share no vertex: whether they touch is their distance
-    // (module doc, shells touching).
-    // Separate trimmed panels may be charts of the very same spline.
-    // In that case the ordinary coincident-surface classifier below
-    // already intersects the parameter boxes on every periodic lift.
-    // Avoid speculative separation tests derived for different nets.
-    // Still ask all edge, shell, fold and overlap questions.
-    let same_net =
-        !check_contact && matches!(a.surface(), Surface::Nurbs(_)) && a.surface() == b.surface();
-    if !same_net && !check_contact && !shared.is_empty() && tied.is_none() && apart {
-        match ruling::scan(budget, stop, |share| {
-            cone::decide(body, a, b, allowed, share, stop, bands)
-                .or_else(|| cone::decide(body, b, a, allowed, share, stop, bands))
-        }) {
-            Ok(true) => return Err(Ended::Answered),
-            Ok(false) => {}
-            Err(reason) => return meeting.halt(reason, out),
-        }
-    }
-    let by_distance = check_contact && meeting.corners().is_empty();
-    match ruling::scan(budget, stop, |share| {
-        ruling::near_trim(a, b, shared, allowed, share, stop)
-    }) {
-        Ok(true) if by_distance => {
-            near_touch(body, [a, b], (limit, size), budget, stop, out)?;
-            return Err(Ended::Answered);
-        }
-        Ok(true) if check_contact => {
-            let (rims, at) = (meeting.edges(), (allowed, size, limit));
-            rims_touch(body, [a, b], rims, meeting.corners(), at, budget, stop, out)?;
-            return Err(Ended::Answered);
-        }
-        Ok(true) => return Err(Ended::Answered),
-        Ok(false) => {}
-        Err(reason) => return meeting.halt(reason, out),
-    }
-    // A procedural face against a plane is read as its net, a pad from it (`side` module doc,
-    // "A procedural face's net"; row PF4833).
-    let mut read_as_net = |f: Face<'b>, other: Face<'b>| {
-        if matches!(
-            (other.surface(), f.surface()),
-            (Surface::Plane(_), Surface::Procedural(_))
-        ) {
-            kept_net(asked, f, budget, stop)
-        } else {
-            Ok((Cow::Borrowed(f.surface()), 0.0))
-        }
-    };
-    let [(side_a, side_pad_a), (side_b, side_pad_b)] = match (read_as_net(a, b), read_as_net(b, a))
-    {
-        (Ok(x), Ok(y)) => [x, y],
-        (Err(h), _) | (_, Err(h)) => return meeting.halt(h, out),
-    };
-    let fits = |k: usize, strip, room| {
-        let (Some(&face), Some(&acc)) = (faces.get(k), accs_mm.get(k)) else {
-            return false;
-        };
-        side::boundary_within(face, strip, acc, zone, room, budget)
-    };
-    // A crossing confined to a rim can still be contact between
-    // separate shells. Leave those pairs to the touch classifier.
-    if !check_contact
-        && side::meets_near_sides_only(
-            &side_a,
-            &side_b,
-            [ea, eb],
-            [side_pad_a, side_pad_b],
-            allowed,
-            fits,
-        )
-    {
-        return Err(Ended::Answered);
-    }
-    // A plane, or a net as flat as one, and a NURBS face meeting along shared edges, decided
-    // whole from the net's height over the plane (`band` module doc, "Creases on a plane"; row PF2576): before the
-    // strips and bands where a shared edge's pcurve runs across the net's box (no side band
-    // is proved there), else at the first ask they leave. Where a cell is left undecided the
-    // pair is asked as before, with what the proof left of its grant.
-    // perf: SD250 (PF2576): the cells' proof once on each plane x NURBS pair sharing an edge
-    // that runs across the box or reaches an ask, in place of the crease's trace where it
-    // decides. PF6926: a net x net pair, one of them flat, is tried where the edge runs across
-    // the box. At the first ask only where the other is curved (PF7834: the ask the bands of a
-    // cone's net and its cap's leave ran to the pair's limit): two flat nets' bands decide them
-    // for less (a block's twin took twice its work with both). Reading a net's heights costs a
-    // product a control point, once a face.
-    let plane = |f: Face<'_>| matches!(f.surface(), Surface::Plane(_));
-    // A cylinder and a ruled spline strip, as a chamfer read from a file is, decided whole
-    // (`ruling::linear`, #3349): before the bands and the search, which take a second on a pair.
-    if !check_contact
-        && tied.is_none()
-        && (shared.is_empty() || (apart && shared.len() == 1))
-        && matches!(
-            (a.surface(), b.surface()),
-            (Surface::Cylinder(_), Surface::Nurbs(_)) | (Surface::Nurbs(_), Surface::Cylinder(_))
-        )
-    {
-        match ruling::scan(budget, stop, |share| {
-            ruling::linear::prove(a, b, shared, allowed, share, stop)
-        }) {
-            Ok(true) => return Err(Ended::Answered),
-            Ok(false) => {}
-            Err(reason) => return meeting.halt(reason, out),
-        }
-    }
-    // Two curved faces on shared edges, decided whole from both faces' enclosures (`band::both`,
-    // row PF6873): before the bands, whose many pieces and the search they leave are what it
-    // spares. The two proofs share one part of the grant, and no pair is tried by both.
-    // perf: PF6873: a pair the proof does not decide pays for its cells and is then asked as
-    // before: up to 1.3e9 instructions, at the most cells. A shallow joint whose bands were
-    // cheap costs more where it is proved too: one curved wall on one curved sheet, leaving it at
-    // slope 0.05, 0.07e9 -> 0.58e9 (at 0.1, 0.07e9 -> 0.24e9; upright, 0.046e9 -> 0.011e9).
-    if !same_net
-        && proved_one.is_none()
-        && !shared.is_empty()
-        && !band::crease::has_flat(faces, allowed, spans)
-        && on_share(budget, &mut out.asked, |own| {
-            band::both::joined_clean(faces, shared, allowed, zone, spans, own, stop)
-        })
-        .map_err(|_| CheckError::Cancelled)?
-    {
-        return Err(Ended::Answered);
-    }
-    let mut aside =
-        shared.is_empty() || a.surface().exact_net().is_none() || b.surface().exact_net().is_none();
-    let mut creased = !plane(a)
-        && !plane(b)
-        && (shared.is_empty() || !band::crease::flat_beside_curved(faces, allowed, spans));
-    // A plane and a ring are asked after their closed forms ("Creases on a plane", "A ring").
-    let ringed = band::crease::plane_and_ring([a.surface(), b.surface()]);
-    if !ringed && band::crease::across_the_box([a, b], shared, allowed, spans) {
-        creased = true;
-        let most = band::crease::Cells::Most;
-        if crease_clean(whole, shared, zone, spans, most, budget, &mut out.asked) {
-            return Err(Ended::Answered);
-        }
-    } else if !ringed && !slow && tied.is_none() && !creases.is_empty() && (plane(a) || plane(b)) {
-        // A plane and a net that leave each other at a crease along a side of the net: the
-        // heights over the plane decide it in some cells, where the bands beside it cut the
-        // edge into pieces and prove every pair of them (row PF7708). Chosen from the faces'
-        // kinds and folds, before anything is asked.
-        // perf: PF7708: a pair these cells leave undecided (at most `FEW_CELLS` of them) pays
-        // for them and is banded and asked as before.
-        let few = band::crease::Cells::Few;
-        if crease_clean(whole, shared, zone, spans, few, budget, &mut out.asked) {
-            return Err(Ended::Answered);
-        }
-    }
+    let asked = kept.asked;
+    let Kept {
+        speeds,
+        flats,
+        spans,
+        hole_speeds: kept_speeds,
+        uses,
+        cells,
+        boxes,
+        narrows,
+        ..
+    } = kept;
     // The closed-form intersection: one unit (already charged and asked for a tied fold).
     if proved_one.is_none() && budget.charge(1).is_err() {
         out.undecided.push(meeting.open(Why::Exhausted));
@@ -5477,6 +5338,205 @@ fn pair<'n, 'b: 'n>(
         }),
     }
     Ok(())
+}
+
+/// What [`proved_whole`] leaves for the asks of the pair's pieces to come to.
+struct Tried {
+    /// Whether the faces are a plane and a ring, asked after their closed forms.
+    ringed: bool,
+    /// Whether the crease proof was tried, or is none for this pair; else it is at the first ask.
+    creased: bool,
+    /// Whether nothing is set aside for the proof asked last ([`keep_for_last`]); else it is at the
+    /// first ask.
+    aside: bool,
+}
+
+/// The proofs of the whole pair that it crosses nowhere, or nowhere but where its faces may
+/// touch, read before anything is asked: each ends the pair, or leaves it to the next.
+fn proved_whole<'n, 'b: 'n>(
+    meeting: &Meeting<'b>,
+    joints: &Joints,
+    question: Question,
+    proved_one: Option<&Intersection>,
+    kept: &mut Kept<'n, 'b>,
+    budget: &mut Budget,
+    stop: &Stop,
+    out: &mut Found,
+) -> Result<Tried, Ended> {
+    let &Meeting {
+        body,
+        a,
+        b,
+        accs_mm,
+        zone,
+        size,
+        allowed,
+        ea,
+        eb,
+        ..
+    } = meeting;
+    let &Joints {
+        ref shared,
+        apart,
+        slow,
+        tied,
+        ref creases,
+        ..
+    } = joints;
+    let (asked, bands, spans) = (kept.asked, &kept.bands, &mut kept.spans);
+    let (limit, whole) = (meeting.limit(), meeting.whole());
+    let faces = [a, b];
+    let Question {
+        check_contact,
+        same_net,
+    } = question;
+    if !same_net && !check_contact && !shared.is_empty() && tied.is_none() && apart {
+        match ruling::scan(budget, stop, |share| {
+            cone::decide(body, a, b, allowed, share, stop, bands)
+                .or_else(|| cone::decide(body, b, a, allowed, share, stop, bands))
+        }) {
+            Ok(true) => return Err(Ended::Answered),
+            Ok(false) => {}
+            Err(reason) => return meeting.halt(reason, out),
+        }
+    }
+    let by_distance = question.by_distance(meeting);
+    match ruling::scan(budget, stop, |share| {
+        ruling::near_trim(a, b, shared, allowed, share, stop)
+    }) {
+        Ok(true) if by_distance => {
+            near_touch(body, [a, b], (limit, size), budget, stop, out)?;
+            return Err(Ended::Answered);
+        }
+        Ok(true) if check_contact => {
+            let (rims, at) = (meeting.edges(), (allowed, size, limit));
+            rims_touch(body, [a, b], rims, meeting.corners(), at, budget, stop, out)?;
+            return Err(Ended::Answered);
+        }
+        Ok(true) => return Err(Ended::Answered),
+        Ok(false) => {}
+        Err(reason) => return meeting.halt(reason, out),
+    }
+    // A procedural face against a plane is read as its net, a pad from it (`side` module doc,
+    // "A procedural face's net"; row PF4833).
+    let mut read_as_net = |f: Face<'b>, other: Face<'b>| {
+        if matches!(
+            (other.surface(), f.surface()),
+            (Surface::Plane(_), Surface::Procedural(_))
+        ) {
+            kept_net(asked, f, budget, stop)
+        } else {
+            Ok((Cow::Borrowed(f.surface()), 0.0))
+        }
+    };
+    let [(side_a, side_pad_a), (side_b, side_pad_b)] = match (read_as_net(a, b), read_as_net(b, a))
+    {
+        (Ok(x), Ok(y)) => [x, y],
+        (Err(h), _) | (_, Err(h)) => return meeting.halt(h, out),
+    };
+    let fits = |k: usize, strip, room| {
+        let (Some(&face), Some(&acc)) = (faces.get(k), accs_mm.get(k)) else {
+            return false;
+        };
+        side::boundary_within(face, strip, acc, zone, room, budget)
+    };
+    // A plane meeting a NURBS face only next to sides of its domain, from the nets (`side`
+    // module doc), or a NURBS face standing on its own rim row's plane with the other face
+    // beyond it (`side` module doc, "Beyond a rim's plane", row PF3699): every common point is
+    // within the allowance of that face's boundary, so no crossing.
+    // A crossing confined to a rim can still be contact between
+    // separate shells. Leave those pairs to the touch classifier.
+    if !check_contact
+        && side::meets_near_sides_only(
+            &side_a,
+            &side_b,
+            [ea, eb],
+            [side_pad_a, side_pad_b],
+            allowed,
+            fits,
+        )
+    {
+        return Err(Ended::Answered);
+    }
+    // A plane, or a net as flat as one, and a NURBS face meeting along shared edges, decided
+    // whole from the net's height over the plane (`band` module doc, "Creases on a plane"; row PF2576): before the
+    // strips and bands where a shared edge's pcurve runs across the net's box (no side band
+    // is proved there), else at the first ask they leave. Where a cell is left undecided the
+    // pair is asked as before, with what the proof left of its grant.
+    // perf: SD250 (PF2576): the cells' proof once on each plane x NURBS pair sharing an edge
+    // that runs across the box or reaches an ask, in place of the crease's trace where it
+    // decides. PF6926: a net x net pair, one of them flat, is tried where the edge runs across
+    // the box. At the first ask only where the other is curved (PF7834: the ask the bands of a
+    // cone's net and its cap's leave ran to the pair's limit): two flat nets' bands decide them
+    // for less (a block's twin took twice its work with both). Reading a net's heights costs a
+    // product a control point, once a face.
+    let plane = |f: Face<'_>| matches!(f.surface(), Surface::Plane(_));
+    // A cylinder and a ruled spline strip, as a chamfer read from a file is, decided whole
+    // (`ruling::linear`, #3349): before the bands and the search, which take a second on a pair.
+    if !check_contact
+        && tied.is_none()
+        && (shared.is_empty() || (apart && shared.len() == 1))
+        && matches!(
+            (a.surface(), b.surface()),
+            (Surface::Cylinder(_), Surface::Nurbs(_)) | (Surface::Nurbs(_), Surface::Cylinder(_))
+        )
+    {
+        match ruling::scan(budget, stop, |share| {
+            ruling::linear::prove(a, b, shared, allowed, share, stop)
+        }) {
+            Ok(true) => return Err(Ended::Answered),
+            Ok(false) => {}
+            Err(reason) => return meeting.halt(reason, out),
+        }
+    }
+    // Two curved faces on shared edges, decided whole from both faces' enclosures (`band::both`,
+    // row PF6873): before the bands, whose many pieces and the search they leave are what it
+    // spares. The two proofs share one part of the grant, and no pair is tried by both.
+    // perf: PF6873: a pair the proof does not decide pays for its cells and is then asked as
+    // before: up to 1.3e9 instructions, at the most cells. A shallow joint whose bands were
+    // cheap costs more where it is proved too: one curved wall on one curved sheet, leaving it at
+    // slope 0.05, 0.07e9 -> 0.58e9 (at 0.1, 0.07e9 -> 0.24e9; upright, 0.046e9 -> 0.011e9).
+    if !same_net
+        && proved_one.is_none()
+        && !shared.is_empty()
+        && !band::crease::has_flat(faces, allowed, spans)
+        && on_share(budget, &mut out.asked, |own| {
+            band::both::joined_clean(faces, shared, allowed, zone, spans, own, stop)
+        })
+        .map_err(|_| CheckError::Cancelled)?
+    {
+        return Err(Ended::Answered);
+    }
+    let aside =
+        shared.is_empty() || a.surface().exact_net().is_none() || b.surface().exact_net().is_none();
+    let mut creased = !plane(a)
+        && !plane(b)
+        && (shared.is_empty() || !band::crease::flat_beside_curved(faces, allowed, spans));
+    // A plane and a ring are asked after their closed forms ("Creases on a plane", "A ring").
+    let ringed = band::crease::plane_and_ring([a.surface(), b.surface()]);
+    if !ringed && band::crease::across_the_box([a, b], shared, allowed, spans) {
+        creased = true;
+        let most = band::crease::Cells::Most;
+        if crease_clean(whole, shared, zone, spans, most, budget, &mut out.asked) {
+            return Err(Ended::Answered);
+        }
+    } else if !ringed && !slow && tied.is_none() && !creases.is_empty() && (plane(a) || plane(b)) {
+        // A plane and a net that leave each other at a crease along a side of the net: the
+        // heights over the plane decide it in some cells, where the bands beside it cut the
+        // edge into pieces and prove every pair of them (row PF7708). Chosen from the faces'
+        // kinds and folds, before anything is asked.
+        // perf: PF7708: a pair these cells leave undecided (at most `FEW_CELLS` of them) pays
+        // for them and is banded and asked as before.
+        let few = band::crease::Cells::Few;
+        if crease_clean(whole, shared, zone, spans, few, budget, &mut out.asked) {
+            return Err(Ended::Answered);
+        }
+    }
+    Ok(Tried {
+        ringed,
+        creased,
+        aside,
+    })
 }
 
 /// How far `b`'s curve is from what is scored, where it is: a crossing from the true one, and a side
