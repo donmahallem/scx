@@ -707,3 +707,23 @@ fn a_corner_that_fills_a_span_and_clears_the_tolerance_passes() {
         }
     }
 }
+
+/// A straight quadratic that slows down to `least` at its simple knot and speeds up again fails
+/// test 12 there below the tolerance, `5.0e-4`, and passes above it. The speed's rate jumps from
+/// -10 to 10 and has no zero.
+#[test]
+fn a_least_speed_at_a_simple_knot_is_read() {
+    let knots = [0., 0., 0., 1., 2., 2., 2.];
+    for (least, slow) in [(2e-4, true), (4.9e-4, true), (5.1e-4, false)] {
+        let xs = [0., 5., 5. + least, 10. + least];
+        let want = if slow {
+            ShapeVerdict::Fails {
+                test: ShapeTest::Speed,
+                at: 1.0,
+            }
+        } else {
+            ShapeVerdict::Passes
+        };
+        assert_eq!(run(curve(2, &knots, &xs.map(|x| [x, 0., 0.]))), want);
+    }
+}
