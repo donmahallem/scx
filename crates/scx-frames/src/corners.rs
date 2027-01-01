@@ -38,7 +38,8 @@
 //! the angle decides. It does too where the shorter of the two ends before they have crossed and
 //! parted again: an ellipse's arc and its chord are all lens, and the material is in it. An ellipse
 //! leaves the circle it bends as, sooner the sharper its end is, so with one the two are looked at
-//! themselves, near the end of the shorter: the bends decide only if they have the sides right there.
+//! themselves: the bends decide only if they have the sides right near the end of the shorter, and
+//! the two are nowhere the resolution apart the other way round before that.
 //! Equal bends are refused where the two are nowhere the resolution apart.
 //!
 //! **An inward arc** is an arc or ellipse arc turning against the loop (reversed sense): an
@@ -312,7 +313,7 @@ fn turn(a: &Segment, b: &Segment, zone: f64) -> Option<f64> {
     let parts = || {
         if [a, b].iter().any(|s| matches!(s, Segment::Ellipse { .. })) {
             // an ellipse doesn't keep to its circle as far as that
-            further_left(a, b, far / 1.1) * tip > 0.0
+            bends_hold(a, b, far / 1.1, tip, zone)
         } else {
             far > 1.1 * lens.length
         }
@@ -322,6 +323,21 @@ fn turn(a: &Segment, b: &Segment, zone: f64) -> Option<f64> {
     } else {
         angle
     })
+}
+
+/// Whether what the bends say, `tip`, is so of the two segments themselves: `far` from the joint they
+/// have those sides, and nearer they are nowhere `zone` apart with the sides changed. Looked at from
+/// `far` inwards, each time 0.85 times as far out, which finds how thick a lens is to a hundredth, to
+/// where no two places are `zone` apart.
+fn bends_hold(a: &Segment, b: &Segment, far: f64, tip: f64, zone: f64) -> bool {
+    let changed = |at: f64| {
+        let left = further_left(a, b, at);
+        left * tip < 0.0 && 2.0 * at * fmath::sin(0.5 * left.abs().min(PI)) >= zone
+    };
+    further_left(a, b, far) * tip > 0.0
+        && !core::iter::successors(Some(far), |at| Some(0.85 * at))
+            .take_while(|at| 2.0 * at >= zone)
+            .any(changed)
 }
 
 /// How much further left than the leaving `b` the arriving `a`, run back, is at `far` from their
@@ -956,6 +972,120 @@ mod tests {
                 assert!((angle - angle_says).abs() < 1.01 * open, "{open}");
                 assert_eq!(turn(&a, &b, thick), Some(angle), "{open}");
                 assert_eq!(turn(&a, &b, thick.next_up()), Some(bends_say), "{open}");
+            }
+        }
+    }
+
+    /// The cap of an ellipse of semi-axes 2 and 1 about `(0, 1)`, 0.122 deep, under a line, an arc of
+    /// radius 10 and an ellipse's arc of semi-axes 3 and 0.5, which both sag into it. Run round with the
+    /// material outside, as a hole is, both ends are inside corners. A region's outer loop can't have
+    /// that outline, so it is asked here. The angles are those of the tangents at the ends.
+    #[test]
+    fn a_cap_run_round_the_other_way_has_two_inside_corners() {
+        let (sin, cos) = fmath::sin_cos(0.5);
+        let (x, y) = (2.0 * sin, 1.0 - cos);
+        let (from, to) = (Point2::new(-x, y), Point2::new(x, y));
+        let about = |up: f64, long: f64, ratio: f64, ends: [Point2; 2], sense: Sense| {
+            Segment::ellipse(
+                Point2::new(0.0, up),
+                Vec2::new(long, 0.0),
+                ratio,
+                ends,
+                sense,
+            )
+        };
+        let below = about(1.0, 2.0, 0.5, [from, to], Sense::Forward);
+        let steep = fmath::atan(0.5 * sin / cos);
+        let (round, flat) = (fmath::asin(x / 10.0), fmath::asin(x / 3.0));
+        let centre = Point2::new(0.0, y + 10.0 * fmath::cos(round));
+        let up = y + 0.5 * fmath::cos(flat);
+        let over = [
+            (Segment::line(to, from), 0.0, 0.11),
+            (Segment::arc(centre, to, from, Sense::Reversed), round, 0.08),
+            (
+                about(up, 3.0, 1.0 / 6.0, [to, from], Sense::Reversed),
+                fmath::atan(fmath::tan(flat) / 6.0),
+                0.11,
+            ),
+        ];
+        for (above, slant, zone) in over {
+            let want = PI - (steep - slant);
+            for (a, b, want) in [
+                (below, above, want),
+                (above, below, want),
+                (above.reversed(), below.reversed(), -want),
+                (below.reversed(), above.reversed(), -want),
+            ] {
+                let got = turn(&a, &b, zone).unwrap();
+                assert!((got - want).abs() < 1e-11, "{above:?}: {got}, not {want}");
+            }
+        }
+    }
+
+    /// The ellipse of semi-axes 50 and 0.2 leaves its sharp end upwards, and a line, an arc and another
+    /// ellipse's arc leave it to the left and cross it 5 farther on. The circles cross after 0.002, but
+    /// the lens that counts is the one up to the real crossing: at less than the resolution the bends
+    /// decide, at more the angle does.
+    #[test]
+    fn an_ellipse_and_what_crosses_it_past_its_circle_have_a_lens_of_their_own() {
+        /// A segment, its height at `x`, and how much it rises from the tip, a unit to the left.
+        type Crossing = (Segment, Box<dyn Fn(f64) -> f64>, f64);
+        let tip = Point2::new(50.0, 0.0);
+        let side = |x: f64| 0.2 * (1.0 - x * x / 2500.0).sqrt();
+        let meet = side(45.0);
+        let sharp = Segment::ellipse(
+            Point2::ORIGIN,
+            Vec2::new(50.0, 0.0),
+            0.004,
+            [tip, Point2::new(0.0, 0.2)],
+            Sense::Forward,
+        );
+        // each through the tip and (45, meet), from the left
+        let slope = meet / 5.0;
+        let line = Segment::line(Point2::new(0.0, 50.0 * slope), tip);
+        let chord = fmath::hypot(5.0, meet);
+        let off = (5000.0_f64 * 5000.0 - 0.25 * chord * chord).sqrt() / chord;
+        let centre = Point2::new(47.5 - off * meet, 0.5 * meet - off * 5.0);
+        let arc_at =
+            move |x: f64| centre.y + (5000.0 * 5000.0 - (x - centre.x) * (x - centre.x)).sqrt();
+        let arc = Segment::arc(centre, Point2::new(0.0, arc_at(0.0)), tip, Sense::Reversed);
+        // about (0, -1), with `1 = x^2 / long + (y + 1)^2 / short` at both places
+        let ratio = ((meet + 1.0) * (meet + 1.0) - 1.0) / (2500.0 - 2025.0);
+        let short = 1.0 + 2500.0 * ratio;
+        let long = short / ratio;
+        let bent_at = move |x: f64| (short - ratio * x * x).sqrt() - 1.0;
+        let bent = Segment::ellipse(
+            Point2::new(0.0, -1.0),
+            Vec2::new(long.sqrt(), 0.0),
+            ratio.sqrt(),
+            [Point2::new(0.0, bent_at(0.0)), tip],
+            Sense::Reversed,
+        );
+        let crossings: [Crossing; 3] = [
+            (line, Box::new(move |x| (50.0 - x) * slope), slope),
+            (arc, Box::new(arc_at), (50.0 - centre.x) / -centre.y),
+            (bent, Box::new(bent_at), 50.0 * ratio),
+        ];
+        for (other, height, slope) in crossings {
+            let lens = (0..=5000)
+                .map(|k| 45.0 + 0.001 * f64::from(k))
+                .map(|x| side(x) - height(x))
+                .fold(0.0, f64::max);
+            let angle = 0.5 * PI + fmath::atan(slope);
+            for (zone, want) in [
+                (1e-3, angle),
+                (0.95 * lens, angle),
+                (1.05 * lens, -PI),
+                (2.0 * lens, -PI),
+            ] {
+                let case = format!("{other:?}, a lens of {lens} at {zone}");
+                for (a, b, want) in [
+                    (other, sharp, want),
+                    (sharp.reversed(), other.reversed(), -want),
+                ] {
+                    let got = turn(&a, &b, zone).unwrap();
+                    assert!((got - want).abs() < 1e-9, "{case}: {got}, not {want}");
+                }
             }
         }
     }

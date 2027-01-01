@@ -756,71 +756,202 @@ fn a_thin_lens_of_an_ellipse_keeps_its_corners() {
     }
 }
 
-/// A counter-clockwise outline of an ellipse's arc, from the first corner to the second, and lines.
+/// What runs from one corner of a [`Cut`] to the next.
+#[derive(Debug, Clone, Copy)]
+enum Edge {
+    Line,
+    Arc {
+        centre: (f64, f64),
+        sense: Sense,
+    },
+    /// The longer semi-axis, the first, is along x.
+    Ellipse {
+        centre: (f64, f64),
+        semi_axes: [f64; 2],
+        sense: Sense,
+    },
+}
+
+impl Edge {
+    /// The same edge run from its other end.
+    fn back(mut self) -> Self {
+        if let Self::Arc { sense, .. } | Self::Ellipse { sense, .. } = &mut self {
+            *sense = sense.reversed();
+        }
+        self
+    }
+
+    /// The edge between two corners, each point set down by `put`, which `mirrors` or doesn't.
+    fn drawn(
+        self,
+        [from, to]: [Point2; 2],
+        put: &dyn Fn(f64, f64) -> Point2,
+        mirrors: bool,
+    ) -> Segment {
+        let seen = |sense: Sense| if mirrors { sense.reversed() } else { sense };
+        match self {
+            Self::Line => Segment::line(from, to),
+            Self::Arc {
+                centre: (x, y),
+                sense,
+            } => Segment::arc(put(x, y), from, to, seen(sense)),
+            Self::Ellipse {
+                centre: (x, y),
+                semi_axes: [long, short],
+                sense,
+            } => {
+                let centre = put(x, y);
+                let major = put(x + long, y) - centre;
+                Segment::ellipse(centre, major, short / long, [from, to], seen(sense))
+            }
+        }
+    }
+}
+
+/// A counter-clockwise outline: each corner and the edge that leaves it.
 struct Cut {
-    /// The ellipse's centre is at `(0, up)`, its longer semi-axis along x.
-    up: f64,
-    semi_axes: [f64; 2],
-    corners: Vec<(f64, f64)>,
+    name: &'static str,
+    outline: Vec<((f64, f64), Edge)>,
     /// The corners asked about, and the turn at each of them.
     tips: Vec<usize>,
     turn: f64,
-    /// Resolutions past the thickness of the lens between the line at a tip and the circle that the
-    /// ellipse bends as there.
+    /// Resolutions past the thickness of the lens of the two circles that the edges bend as there.
     zones: [f64; 2],
 }
 
-/// An ellipse leaves the circle it bends as at a corner, and the corner is as convex as its angle
-/// says, though that circle crosses the line there with less than the resolution between them. The
-/// ellipse meets the line of a cap 0.122 deep a fifth farther on than its circle does, and that of a
-/// slim piece, 50 long from the ellipse's sharp end, not again.
+/// The cap of an ellipse of semi-axes 2 and 1, 0.122 deep, under a line, an arc of radius 10 and an arc
+/// of another ellipse, which both sag into it. The ellipse meets them a fifth farther on than its
+/// circle of curvature does, or more.
+fn caps() -> Vec<Cut> {
+    let (sin, cos) = fmath::sin_cos(0.5);
+    let (x, y) = (2.0 * sin, 1.0 - cos);
+    let below = Edge::Ellipse {
+        centre: (0.0, 1.0),
+        semi_axes: [2.0, 1.0],
+        sense: Sense::Forward,
+    };
+    // the tangents' slants at the ends, by the circle's and the ellipse's parameter there
+    let steep = fmath::atan(0.5 * sin / cos);
+    let (round, flat) = (fmath::asin(x / 10.0), fmath::asin(x / 3.0));
+    let arc = Edge::Arc {
+        centre: (0.0, y + 10.0 * fmath::cos(round)),
+        sense: Sense::Reversed,
+    };
+    let ellipse = Edge::Ellipse {
+        centre: (0.0, y + 0.5 * fmath::cos(flat)),
+        semi_axes: [3.0, 0.5],
+        sense: Sense::Reversed,
+    };
+    let bent = fmath::atan(fmath::tan(flat) / 6.0);
+    [
+        ("a cap and its chord", Edge::Line, 0.0, [0.11, 0.13]),
+        ("a cap under an arc", arc, round, [0.07, 0.11]),
+        ("a cap under an ellipse", ellipse, bent, [0.09, 0.11]),
+    ]
+    .map(|(name, above, slant, zones)| Cut {
+        name,
+        outline: vec![((-x, y), below), ((x, y), above)],
+        tips: vec![0, 1],
+        turn: PI - (steep - slant),
+        zones,
+    })
+    .into()
+}
+
+/// A slim piece from the sharp end of an ellipse of semi-axes 50 and 0.2, its other side a line, an arc
+/// of radius 5000 or an arc of another ellipse, which doesn't meet the first again; and the same shape
+/// as a notch in a block.
+fn slim_pieces() -> Vec<Cut> {
+    let tip = (50.0, 0.0);
+    let (high, low) = ((0.0, 0.2), (0.0, 0.1));
+    let over = Edge::Ellipse {
+        centre: (0.0, 0.0),
+        semi_axes: [50.0, 0.2],
+        sense: Sense::Forward,
+    };
+    // the arc's centre, under the middle of its chord and square to it
+    let chord = fmath::hypot(50.0, 0.1);
+    let off = (5000.0 * 5000.0 - 0.25 * chord * chord).sqrt() / chord;
+    let centre = (25.0 - 0.1 * off, 0.05 - 50.0 * off);
+    let arc = Edge::Arc {
+        centre,
+        sense: Sense::Reversed,
+    };
+    // `x^2 / 3333.3 + (y + 0.1)^2 / 0.04 = 1` at both ends
+    let ellipse = Edge::Ellipse {
+        centre: (0.0, -0.1),
+        semi_axes: [(2500.0_f64 / 0.75).sqrt(), 0.2],
+        sense: Sense::Reversed,
+    };
+    // each with how much it rises from the tip, a unit to the left
+    let sides = [
+        (["a slim piece", "a slim notch"], Edge::Line, 0.1 / 50.0),
+        (
+            ["a slim piece over an arc", "a slim notch over an arc"],
+            arc,
+            (50.0 - centre.0) / -centre.1,
+        ),
+        (
+            [
+                "a slim piece over an ellipse",
+                "a slim notch over an ellipse",
+            ],
+            ellipse,
+            50.0 * 0.75 / 2500.0 * 0.04 / 0.1,
+        ),
+    ];
+    let cuts = |([piece, notch], under, rise): ([&'static str; 2], Edge, f64)| {
+        // the ellipse leaves the tip square to its long axis
+        let turn = FRAC_PI_2 + fmath::atan(rise);
+        let zones = [1e-3, 2e-3];
+        let block = [low, (0.0, -3.0), (60.0, -3.0), (60.0, 3.0), (0.0, 3.0)];
+        [
+            Cut {
+                name: piece,
+                outline: vec![(tip, over), (high, Edge::Line), (low, under)],
+                tips: vec![0],
+                turn,
+                zones,
+            },
+            Cut {
+                name: notch,
+                outline: [(high, over.back()), (tip, under.back())]
+                    .into_iter()
+                    .chain(block.map(|corner| (corner, Edge::Line)))
+                    .collect(),
+                tips: vec![1],
+                turn: -turn,
+                zones,
+            },
+        ]
+    };
+    sides.into_iter().flat_map(cuts).collect()
+}
+
+/// An ellipse leaves the circle it bends as at a corner, and the corner is as convex, or as much an
+/// inside one, as its angle says, though the circles of the two edges cross there with less than the
+/// resolution between them.
 #[test]
 fn an_ellipse_that_leaves_its_circle_keeps_its_corners() {
-    let (sin, cos) = fmath::sin_cos(0.5);
-    let cap = Cut {
-        up: 1.0,
-        semi_axes: [2.0, 1.0],
-        corners: vec![(-2.0 * sin, 1.0 - cos), (2.0 * sin, 1.0 - cos)],
-        tips: vec![0, 1],
-        turn: PI - fmath::atan(0.5 * sin / cos),
-        zones: [0.11, 0.13],
-    };
-    let slim = Cut {
-        up: 0.0,
-        semi_axes: [50.0, 0.2],
-        corners: vec![(50.0, 0.0), (0.0, 0.2), (0.0, 0.1)],
-        tips: vec![0],
-        turn: FRAC_PI_2 + fmath::atan(0.1 / 50.0),
-        zones: [1e-3, 2e-3],
-    };
-    for cut in [cap, slim] {
+    for cut in caps().into_iter().chain(slim_pieces()) {
         for (quarters, mirrors) in (0..4).flat_map(|q| [(q, false), (q, true)]) {
             let put = quartered(quarters, mirrors, 0.0);
-            let at: Vec<Point2> = cut.corners.iter().map(|&(x, y)| put(x, y)).collect();
-            let ([long, short], centre) = (cut.semi_axes, put(0.0, cut.up));
-            let major = put(long, cut.up) - centre;
-            let sense = if mirrors {
-                Sense::Reversed
-            } else {
-                Sense::Forward
-            };
-            let mut outline = vec![Segment::ellipse(
-                centre,
-                major,
-                short / long,
-                [at[0], at[1]],
-                sense,
-            )];
-            outline.extend((1..at.len()).map(|i| Segment::line(at[i], at[(i + 1) % at.len()])));
+            let corners: Vec<Point2> = cut.outline.iter().map(|&((x, y), _)| put(x, y)).collect();
+            let ends = corners.iter().zip(corners.iter().cycle().skip(1));
+            let outline: Vec<Segment> = ends
+                .zip(&cut.outline)
+                .map(|((&from, &to), (_, edge))| edge.drawn([from, to], &put, mirrors))
+                .collect();
             let back: Vec<Segment> = outline.iter().rev().map(Segment::reversed).collect();
             for (way, outline) in [outline, back].into_iter().enumerate() {
                 for (&tip, zone) in cut.tips.iter().flat_map(|t| cut.zones.map(|z| (t, z))) {
                     let case = format!(
-                        "{long} x {short}, corner {tip}, resolution {zone}, {quarters} quarters, \
-                         mirrored {mirrors}, way {way}"
+                        "{}, corner {tip}, resolution {zone}, {quarters} quarters, mirrored \
+                         {mirrors}, way {way}",
+                        cut.name
                     );
                     let res = Resolution::new(Length::from_mm(zone)).unwrap();
-                    let [turn, _] = measured(outline.clone(), at[tip], res, &case);
+                    let [turn, _] = measured(outline.clone(), corners[tip], res, &case);
                     let want = cut.turn;
                     assert!((turn - want).abs() < 1e-9, "{case}: {turn}, not {want}");
                 }
