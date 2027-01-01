@@ -12,8 +12,9 @@
 //!   corner or arc point. Two sides turned from each other by next to nothing are one wall too,
 //!   where its four corners are within the resolution of one plane: the wall, its plane and the
 //!   gap recorded on its edges are those of [`loft`](super::loft), which makes a
-//!   [`polyhedron`](crate::polyhedron) there. Past the resolution they are two triangles, and
-//!   beside an arc's wall from a turn of the resolution over the sections' reach on;
+//!   [`polyhedron`](crate::polyhedron) there. Past the resolution they are two triangles.
+//!   Beside an arc's wall they are two triangles already where the turn is more than the
+//!   resolution over the sections' reach;
 //! - **an arc of either section** over an interval of angles is a ruled wall to the other's
 //!   corner (an oblique cone, its apex the corner) or to its arc over the same angles (a
 //!   cone or cylinder through two parallel circles);
@@ -89,6 +90,12 @@ pub struct ApexFaces {
 
 /// The convex hull of two convex sections on parallel planes (the [module](self)'s walls),
 /// capped by both sections.
+///
+/// Two sides, one of each section, that are turned a little from each other are one flat wall as
+/// long as its four corners are within the resolution of its plane, and two triangles past that.
+/// Where the wall is beside an arc's, it is two triangles as soon as the turn, in radians, is more
+/// than the resolution over the sections' reach: the distance of their farthest point from the
+/// first section's origin, or 1 where that is less.
 ///
 /// # Errors
 ///

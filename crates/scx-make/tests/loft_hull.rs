@@ -734,18 +734,42 @@ fn rounded_squares_turned_by_next_to_nothing_are_built() {
     }
 }
 
-/// Rounded squares of 10 m, turned by a little less than the limit and by a little more: one wall
-/// a side and two triangles. One plane past the limit would meet the arc's wall beside it again some
-/// 0.1 from their edge, and the full check can't decide that.
+/// Rounded squares of 20 mm and 10 m, turned by a little less than the limit and by a little more:
+/// one wall a side and two triangles. One plane past the limit would meet the arc's wall beside it
+/// again, at 10 m some 0.1 from their edge, and the full check can't decide that.
+///
+/// The volume is the one worked out from the sections, for the triangles. One plane is short of it
+/// by what stands out of the plane: half the tetrahedron on the wall's four corners, a third of the
+/// wall's area times how far they stand off. The tolerance is a fifth of that. It is for the arcs'
+/// walls: one may be laid out over an angle that is the turn less than its quarter, and its middle
+/// then stands in by `(sqrt(2) - 1) / 2` of radius times turn, 7e-7 here. The volume itself is
+/// measured to 1e-12 of it, and 1e-11 is allowed for that.
 #[test]
-fn rounded_squares_of_10_m_are_clean_on_both_sides_of_the_limit() {
-    let (core, r) = (corners(3500.0), 1500.0);
-    let eps = limit(3500.0 * 2f64.sqrt() + r);
-    for (by, want) in [(0.9 * eps, 8), (1.5 * eps, 12)] {
-        let (p, q) = (turned(&core, 0.28), turned(&core, 0.28 + by));
-        let m = hull(rounded(&p, r, false), 0.0, rounded(&q, r, false), 5000.0).unwrap();
-        assert_clean(&m.body, &format!("turned by {by:e}"));
-        assert_eq!(m.faces.walls.len(), want, "turned by {by:e}");
+fn rounded_squares_are_right_on_both_sides_of_the_limit() {
+    for half in [10.0, 5000.0] {
+        let (core, r) = (corners(0.7 * half), 0.3 * half);
+        let side = 1.4 * half;
+        let eps = limit(0.7 * half * 2f64.sqrt() + r);
+        for (part, walls) in [(0.9, 8), (1.5, 12)] {
+            for by in [part * eps, -part * eps] {
+                let what = format!("a square of {}, turned by {by:e}", 2.0 * half);
+                let (p, q) = (turned(&core, 0.28), turned(&core, 0.28 + by));
+                let m = hull(rounded(&p, r, false), 0.0, rounded(&q, r, false), half);
+                let m = m.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(m.faces.walls.len(), walls, "{what}");
+                assert_clean(&m.body, &what);
+                let short = if walls == 8 {
+                    4.0 * side * half * stand_off(side, by) / 3.0
+                } else {
+                    0.0
+                };
+                let want = exact(&p, &q, r, half) - short;
+                let arcs = 2.0 * PI * r * half * 0.2072 * r * by.abs();
+                let got = measure(&m.body).volume;
+                let off = (got - want).abs();
+                assert!(off <= arcs + 1e-11 * want, "{what}: {got} vs {want}");
+            }
+        }
     }
 }
 
