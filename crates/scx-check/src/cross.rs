@@ -918,7 +918,7 @@ use scx_surface::{
     point_curve_gap, recognize_kinds,
 };
 
-use crate::clearance::{Extent, Limit, Place};
+use crate::clearance::{Limit, Place};
 use crate::error::CheckError;
 use crate::findings::{Finding, Undecided, VanishingTouch, Why};
 use crate::gaps::{Found, Lifts, NEAR};
@@ -929,6 +929,7 @@ use self::band::crease::halves::{self, HalvesEnd, halves_clean};
 use self::conic_at::ConicAt;
 use self::corner::Local;
 use self::edge_hulls::EdgeHulls;
+use self::meeting::{Ended, Kept, Meeting};
 
 mod apart;
 pub(crate) use apart::{length, off_curve};
@@ -948,6 +949,7 @@ mod fan;
 mod fitted;
 mod flank;
 mod hulls;
+mod meeting;
 mod narrow;
 mod necked;
 mod node;
@@ -1277,9 +1279,6 @@ pub(crate) fn run_pairs_capped(
         Room::Shared { .. } => budget.remaining() / CREASE_SHARE,
         Room::Each(_) => u64::MAX,
     };
-    // Each face's surface as the general intersector is asked it ([`as_asked`]), made at its
-    // first pair that asks and kept for the rest (row PF3955): the same net in every pair, so
-    // `cells` keeps a net's cells for its other pairs as it keeps a face's own surface's.
     let mut asked = AskedNets::new();
     for &(a, b) in pairs {
         stop.check().map_err(|_| CheckError::Cancelled)?;
@@ -1288,36 +1287,7 @@ pub(crate) fn run_pairs_capped(
         }
         asked.extend([a, b].map(|f| (f, OnceCell::new())));
     }
-    // Each face's speeds over its box, worked out at its first pair and kept for the rest
-    // (`band::AxisSpeeds`): a face is asked as the same surface over the same box in every
-    // pair it is in, and its bands read the same surface in every pair (its definition or
-    // its net, `pair`), keyed by whether it is the definition.
-    let mut speeds = BTreeMap::new();
-    // Each NURBS face's plane or cylinder where it is proved on one ([`read_as`]), read at its
-    // first pair that asks and kept for the rest.
-    let mut flats = BTreeMap::new();
-    let bands = cone::Cache::default();
-    // Each NURBS face's whole knot spans and its heights as the crease proof reads them
-    // ([`band::crease::Kept`]), kept for its other pairs.
-    let mut spans = BTreeMap::new();
-    // Each face's speeds over a box as the corner holes size it, kept for its other pairs.
-    let mut kept_speeds = band::KeptSpeeds::default();
-    // Where each face's uses are, gone through and paid for at its first corner that asks and kept
-    // for its other corners and pairs ([`corner::KeptUses`]).
-    let uses = Arc::default();
-    // Each face's cells over each box it is asked over, and their box tree, as the general
-    // intersector reads them ([`general::KeptCells`], row PF3428), kept for its other pairs.
-    let mut cells = general::KeptCells::marched(march);
-    // Each face's other uses' pcurve boxes as the tubes read them ([`band::KeptBoxes`], row
-    // PF3710), kept for its other edges and pairs.
-    let mut boxes = band::KeptBoxes::default();
-    // Each face's boundary edges and their boxes ([`bounds`]), and the face's own box, read at
-    // its first pair and kept for the rest (row PF3955: the edges' enclosures were read again
-    // for every pair; row PF4464: the face's box reads every record of its rim).
-    let mut edges = BTreeMap::new();
-    // Each face's bounds over the narrow ends it tries ([`narrow::ends`]), kept for its other
-    // pairs at any room (row PF3955).
-    let mut ends = NarrowEnds::default();
+    let mut kept = Kept::over(&asked, march);
     let zone = body.resolution().zone().mm();
     for (i, &(a, b)) in pairs.iter().enumerate() {
         stop.check().map_err(|_| CheckError::Cancelled)?;
@@ -1344,21 +1314,10 @@ pub(crate) fn run_pairs_capped(
         };
         let result = pair(
             body,
-            fa,
-            fb,
+            [fa, fb],
             touch,
-            &mut speeds,
-            &mut flats,
-            &bands,
-            &mut spans,
-            &mut kept_speeds,
-            &uses,
-            &asked,
-            &mut cells,
-            &mut boxes,
             lifts,
-            &mut edges,
-            &mut ends,
+            &mut kept,
             &mut sub,
             stop,
             &mut out,
@@ -1367,7 +1326,9 @@ pub(crate) fn run_pairs_capped(
         let (spent, left) = without_the_share(&sub, &out.asked);
         budget.record(spent);
         creases = creases.saturating_sub(crease - out.asked.crease);
-        result?;
+        if let Err(Ended::Failed(e)) = result {
+            return Err(e);
+        }
         // A band ends at a set flag as at a spent grant: no answer is made of it.
         stop.check().map_err(|_| CheckError::Cancelled)?;
         // A charge that fails is recorded, so it leaves more used than the grant holds.
@@ -1384,7 +1345,7 @@ pub(crate) fn run_pairs_capped(
                 [fa, fb],
                 &shared,
                 zone,
-                &mut spans,
+                &mut kept.spans,
                 from,
                 &mut own,
                 stop,
@@ -3358,105 +3319,51 @@ impl CornerCut {
     }
 }
 
-/// The pair `(a, b)`, `a` the lower id; with `touch`, whether their shells touch too.
-/// `speeds` keeps each face's [`band::axis_speeds`] over its box as the pair asks it, by face
-/// and by whether it is read on a procedural face's definition (the bands, module doc,
-/// "Procedural faces as their nets"), for the pairs after this one; `spans` keeps each NURBS
-/// face's whole knot spans and heights as the crease proof reads them ([`band::crease::Kept`]) and `kept_speeds`
-/// each face's speeds over a box as the corner holes size it ([`band::KeptSpeeds`]), likewise
-/// (row PF3162); `cells` each face's cells over a box as the general intersector reads them
-/// ([`general::KeptCells`], row PF3428), on each face's surface as asked, kept in `asked`
-/// (row PF3955); `boxes` each face's other uses' pcurve boxes as its bands' tubes read them
-/// ([`band::KeptBoxes`], row PF3710).
-#[allow(clippy::too_many_arguments)]
+/// The pair `(a, b)`, `a` the lower id; with `touch`, whether their shells touch too. Each band's
+/// trims are read as `lifts` says, and `kept` is what the pairs of the list keep of their faces.
+/// What is found, or left open, goes into `out`.
 fn pair<'n, 'b: 'n>(
     body: &'b Brep,
-    a: Face<'b>,
-    b: Face<'b>,
+    [a, b]: [Face<'b>; 2],
     touch: Touching,
-    speeds: &mut BTreeMap<(FaceId, bool), Option<band::AxisSpeeds>>,
-    flats: &mut BTreeMap<(FaceId, Read), Option<Surface>>,
-    bands: &cone::Cache,
-    spans: &mut BTreeMap<FaceId, band::crease::Kept<'b>>,
-    kept_speeds: &mut band::KeptSpeeds,
-    uses: &Arc<corner::KeptUses>,
-    asked: &'n AskedNets<'b>,
-    cells: &mut general::KeptCells<'n>,
-    boxes: &mut band::KeptBoxes,
     lifts: Lifts,
-    edges: &mut BTreeMap<FaceId, KeptFace<'b>>,
-    narrows: &mut NarrowEnds,
+    kept: &mut Kept<'n, 'b>,
     budget: &mut Budget,
     stop: &Stop,
     out: &mut Found,
-) -> Result<(), CheckError> {
-    let (ia, ib) = (a.id(), b.id());
-    // The pair's shared vertices, read once (row PF4464: read again at each use, each read
-    // scanning both faces' uses).
-    let corners_kept: OnceCell<Vec<Corner>> = OnceCell::new();
-    let mut kept_face = |f: Face<'b>| {
-        edges
-            .entry(f.id())
-            .or_insert_with(|| (bounds(f), f.bounding_box(), Rc::new(Rim::of(f))))
-            .clone()
-    };
-    let ((bounds_a, box_a, rim_a), (bounds_b, box_b, rim_b)) = (kept_face(a), kept_face(b));
-    let rimmed = [(a, &*rim_a), (b, &*rim_b)];
-    let corners_of = || corners_kept.get_or_init(|| corners_in(body, rimmed));
-    // Each face's accuracy joined with the records of the rim edges and vertices near where
-    // the two may meet ([`records_near_in`]): the pair may cross by such an entity's miss.
-    let near = records_near_in(rimmed, [box_a, box_b], body.resolution().zone().mm());
-    // perf: Face::accuracy reads every use. The face is unchanged
-    // across pairs, only the records near this meeting vary.
-    let accs = rimmed.map(|(_, rim)| match (rim.accuracy, near) {
-        (Some(x), Some(n)) => {
-            if n > x {
-                n
-            } else {
-                x
-            }
-        }
-        (x, n) => x.or(n).unwrap_or(Accuracy::ZERO),
-    });
-    let res = body.resolution();
-    // The coincidence reach the boolean reads (PF1179, one rule kernel-wide): the tolerance
-    // and the rounding of the copies past it, at the largest coordinate the body reaches, so
-    // the check never reads as a crossing what the boolean decided is one place.
-    let size = body.bounding_box().map_or(0.0, |e| {
-        [e.min(), e.max()]
-            .iter()
-            .flat_map(|p| [p.x, p.y, p.z])
-            .fold(0.0, |m: f64, x| m.max(x.abs()))
-    });
-    let allowed = coincidence_reach_3d(res, accs[0], accs[1], size).mm();
-    out.asked.allowed = allowed;
-    // What stands the resolution apart is two places, though the reach holds the rounding past it
-    // (module doc, "Exactly the resolution").
-    let far = Extent::known(body.bounding_box().map_or([0.0; 3], |e| {
-        let (p, q) = (e.min(), e.max());
-        [(p.x, q.x), (p.y, q.y), (p.z, q.z)].map(|(a, b)| a.abs().max(b.abs()))
-    }));
-    let limit = Limit::new(coincident(res, accs[0], accs[1]).mm(), res, &far);
-    let open = |why| Undecided::FacesCross {
-        a: ia,
-        b: ib,
-        depth: whole(),
-        allowed: Length::from_mm(allowed),
-        why,
-    };
-    let (Some(ea), Some(eb), Some(ba), Some(bb)) = (
-        pair_box(a, b, budget, stop)?,
-        pair_box(b, a, budget, stop)?,
-        bounds_a,
-        bounds_b,
-    ) else {
-        out.undecided.push(open(Why::Enclosure));
-        return Ok(());
-    };
-    // Each face and its whole box, for the proofs of the whole pair among the asks of its pieces.
-    let whole = [(a, ea), (b, eb)];
+) -> Result<(), Ended> {
+    let meeting = Meeting::of(body, [a, b], &mut kept.edges, budget, stop, out)?;
+    let &Meeting {
+        ia,
+        ib,
+        near,
+        accs,
+        accs_mm,
+        res,
+        zone,
+        size,
+        allowed,
+        ea,
+        eb,
+        ..
+    } = &meeting;
+    let [ba, bb] = &meeting.bounds;
+    let limit = meeting.limit();
+    let whole = meeting.whole();
+    let asked = kept.asked;
+    let Kept {
+        speeds,
+        flats,
+        bands,
+        spans,
+        hole_speeds: kept_speeds,
+        uses,
+        cells,
+        boxes,
+        narrows,
+        ..
+    } = kept;
     // The contact classifier on each edge the pair shares.
-    let zone = res.zone().mm();
     let shared: Vec<EdgeId> = ba
         .iter()
         .filter(|x| bb.iter().any(|y| y.edge == x.edge))
@@ -3528,7 +3435,7 @@ fn pair<'n, 'b: 'n>(
                 };
                 let transverse = match transverse {
                     Ok(t) => t,
-                    Err(h) => return halt(h, open, out),
+                    Err(h) => return meeting.halt(h, out),
                 };
                 if transverse {
                     // Keep the conservative slow-edge search. Transversality does
@@ -3549,8 +3456,8 @@ fn pair<'n, 'b: 'n>(
     if let Some(e) = tied {
         let one = if analytic(a.surface()) && analytic(b.surface()) {
             if budget.charge(1).is_err() {
-                out.undecided.push(open(Why::Exhausted));
-                return Ok(());
+                out.undecided.push(meeting.open(Why::Exhausted));
+                return Err(Ended::Answered);
             }
             let reach = Accuracy::new(Length::from_mm(allowed)).map_or(accs, |r| [r, r]);
             match over_faces(a.surface(), &ea, b.surface(), &eb, reach, res) {
@@ -3577,7 +3484,7 @@ fn pair<'n, 'b: 'n>(
                 b: ib,
                 edge: e,
             });
-            return Ok(());
+            return Err(Ended::Answered);
         };
         proved_one = Some(one);
     }
@@ -3585,7 +3492,6 @@ fn pair<'n, 'b: 'n>(
     // module doc), or a NURBS face standing on its own rim row's plane with the other face
     // beyond it (`side` module doc, "Beyond a rim's plane", row PF3699): every common point is
     // within the allowance of that face's boundary, so no crossing.
-    let accs_mm = accs.map(|acc| acc.length().mm());
     let faces = [a, b];
     let check_contact = shared.is_empty()
         && match touch {
@@ -3607,25 +3513,27 @@ fn pair<'n, 'b: 'n>(
             cone::decide(body, a, b, allowed, share, stop, bands)
                 .or_else(|| cone::decide(body, b, a, allowed, share, stop, bands))
         }) {
-            Ok(true) => return Ok(()),
+            Ok(true) => return Err(Ended::Answered),
             Ok(false) => {}
-            Err(reason) => return halt(reason, open, out),
+            Err(reason) => return meeting.halt(reason, out),
         }
     }
-    let by_distance = check_contact && corners_of().is_empty();
+    let by_distance = check_contact && meeting.corners().is_empty();
     match ruling::scan(budget, stop, |share| {
         ruling::near_trim(a, b, &shared, allowed, share, stop)
     }) {
         Ok(true) if by_distance => {
-            return near_touch(body, [a, b], (limit, size), budget, stop, out);
+            near_touch(body, [a, b], (limit, size), budget, stop, out)?;
+            return Err(Ended::Answered);
         }
         Ok(true) if check_contact => {
-            let (rims, at) = ([&**ba, &**bb], (allowed, size, limit));
-            return rims_touch(body, [a, b], rims, corners_of(), at, budget, stop, out);
+            let (rims, at) = (meeting.edges(), (allowed, size, limit));
+            rims_touch(body, [a, b], rims, meeting.corners(), at, budget, stop, out)?;
+            return Err(Ended::Answered);
         }
-        Ok(true) => return Ok(()),
+        Ok(true) => return Err(Ended::Answered),
         Ok(false) => {}
-        Err(reason) => return halt(reason, open, out),
+        Err(reason) => return meeting.halt(reason, out),
     }
     // A procedural face against a plane is read as its net, a pad from it (`side` module doc,
     // "A procedural face's net"; row PF4833).
@@ -3642,7 +3550,7 @@ fn pair<'n, 'b: 'n>(
     let [(side_a, side_pad_a), (side_b, side_pad_b)] = match (read_as_net(a, b), read_as_net(b, a))
     {
         (Ok(x), Ok(y)) => [x, y],
-        (Err(h), _) | (_, Err(h)) => return halt(h, open, out),
+        (Err(h), _) | (_, Err(h)) => return meeting.halt(h, out),
     };
     let fits = |k: usize, strip, room| {
         let (Some(&face), Some(&acc)) = (faces.get(k), accs_mm.get(k)) else {
@@ -3662,7 +3570,7 @@ fn pair<'n, 'b: 'n>(
             fits,
         )
     {
-        return Ok(());
+        return Err(Ended::Answered);
     }
     // A plane, or a net as flat as one, and a NURBS face meeting along shared edges, decided
     // whole from the net's height over the plane (`band` module doc, "Creases on a plane"; row PF2576): before the
@@ -3690,9 +3598,9 @@ fn pair<'n, 'b: 'n>(
         match ruling::scan(budget, stop, |share| {
             ruling::linear::prove(a, b, &shared, allowed, share, stop)
         }) {
-            Ok(true) => return Ok(()),
+            Ok(true) => return Err(Ended::Answered),
             Ok(false) => {}
-            Err(reason) => return halt(reason, open, out),
+            Err(reason) => return meeting.halt(reason, out),
         }
     }
     // Two curved faces on shared edges, decided whole from both faces' enclosures (`band::both`,
@@ -3711,7 +3619,7 @@ fn pair<'n, 'b: 'n>(
         })
         .map_err(|_| CheckError::Cancelled)?
     {
-        return Ok(());
+        return Err(Ended::Answered);
     }
     let mut aside =
         shared.is_empty() || a.surface().exact_net().is_none() || b.surface().exact_net().is_none();
@@ -3724,7 +3632,7 @@ fn pair<'n, 'b: 'n>(
         creased = true;
         let most = band::crease::Cells::Most;
         if crease_clean(whole, &shared, zone, spans, most, budget, &mut out.asked) {
-            return Ok(());
+            return Err(Ended::Answered);
         }
     } else if !ringed && !slow && tied.is_none() && !creases.is_empty() && (plane(a) || plane(b)) {
         // A plane and a net that leave each other at a crease along a side of the net: the
@@ -3735,30 +3643,31 @@ fn pair<'n, 'b: 'n>(
         // for them and is banded and asked as before.
         let few = band::crease::Cells::Few;
         if crease_clean(whole, &shared, zone, spans, few, budget, &mut out.asked) {
-            return Ok(());
+            return Err(Ended::Answered);
         }
     }
     // The closed-form intersection: one unit (already charged and asked for a tied fold).
     if proved_one.is_none() && budget.charge(1).is_err() {
-        out.undecided.push(open(Why::Exhausted));
-        return Ok(());
+        out.undecided.push(meeting.open(Why::Exhausted));
+        return Err(Ended::Answered);
     }
     // Two balls' faces with a plane between them, square to the line of the centres (module doc,
     // "Two balls side by side", row PF8798): their boxes may well meet.
-    if shared.is_empty() && !check_contact && corners_of().is_empty() {
+    if shared.is_empty() && !check_contact && meeting.corners().is_empty() {
         match balls::apart([a, b], (allowed, zone, size), budget, stop) {
-            Ok(true) => return Ok(()),
+            Ok(true) => return Err(Ended::Answered),
             Ok(false) => {}
-            Err(h) => return halt(h, open, out),
+            Err(h) => return meeting.halt(h, out),
         }
     }
     // A net and a wall that share a vertex and no edge, the net over the wall's rim there (module
     // doc, "A net over a wall's rim", row PF13292): the search does not end where they touch.
     if shared.is_empty() && !check_contact && proved_one.is_none() {
-        match stands_over::meets_at_a_rim([a, b], corners_of(), (allowed, zone), budget, stop) {
-            Ok(true) => return Ok(()),
+        match stands_over::meets_at_a_rim([a, b], meeting.corners(), (allowed, zone), budget, stop)
+        {
+            Ok(true) => return Err(Ended::Answered),
             Ok(false) => {}
-            Err(h) => return halt(h, open, out),
+            Err(h) => return meeting.halt(h, out),
         }
     }
     // Two faces each a plane or a NURBS face proved flat, or a cylinder and a NURBS face
@@ -3785,10 +3694,10 @@ fn pair<'n, 'b: 'n>(
         let march = cells.march();
         match ball_on_wall([(a, ea), (b, eb)], allowed, res, march, stop, budget) {
             Ok(x) => x,
-            Err(SsiError::Stopped) => return Err(CheckError::Cancelled),
+            Err(SsiError::Stopped) => return Err(CheckError::Cancelled.into()),
             Err(SsiError::Budget(_)) => {
-                out.undecided.push(open(Why::Exhausted));
-                return Ok(());
+                out.undecided.push(meeting.open(Why::Exhausted));
+                return Err(Ended::Answered);
             }
             Err(cause) => {
                 out.undecided.push(Undecided::SsiRefused {
@@ -3796,7 +3705,7 @@ fn pair<'n, 'b: 'n>(
                     b: ib,
                     cause,
                 });
-                return Ok(());
+                return Err(Ended::Answered);
             }
         }
     } else {
@@ -3861,7 +3770,7 @@ fn pair<'n, 'b: 'n>(
             match node::side_by_side(body, [a, b], n, (allowed, zone), budget, stop) {
                 Ok(true) => {}
                 Ok(false) => near = None,
-                Err(h) => return halt(h, open, out),
+                Err(h) => return meeting.halt(h, out),
             }
         }
         let met = match near {
@@ -3893,7 +3802,7 @@ fn pair<'n, 'b: 'n>(
                 );
                 let own = walls.then(|| {
                     let zone = coincident(res, Accuracy::ZERO, Accuracy::ZERO);
-                    let one = Limit::new(zone.mm(), res, &far).any_way(budget);
+                    let one = Limit::new(zone.mm(), res, &meeting.far).any_way(budget);
                     let one = Length::from_mm(one);
                     analytic::intersect_within(a.surface(), &ea, &sb, &eb_on, one, res)
                 });
@@ -3951,9 +3860,9 @@ fn pair<'n, 'b: 'n>(
         // traced where it is proved (PF11512).
         if !check_contact {
             match scx_bodyq::meet_at_rims_on_a_plane(a, b, allowed, budget, stop) {
-                Ok(Some(near)) if near <= allowed => return Ok(()),
+                Ok(Some(near)) if near <= allowed => return Err(Ended::Answered),
                 Ok(_) => {}
-                Err(e) => return halt(e.into(), open, out),
+                Err(e) => return meeting.halt(e.into(), out),
             }
         }
         // A plane and a ring that no closed form answers, from the ring's heights over the plane.
@@ -3962,14 +3871,14 @@ fn pair<'n, 'b: 'n>(
             creased = true;
             let most = band::crease::Cells::Most;
             if crease_clean(whole, &shared, zone, spans, most, budget, &mut out.asked) {
-                return Ok(());
+                return Err(Ended::Answered);
             }
         }
         let within = Length::from_mm(allowed * WITHIN);
         // The rim strips (module doc): two units, one a face.
         if budget.charge(2).is_err() {
-            out.undecided.push(open(Why::Exhausted));
-            return Ok(());
+            out.undecided.push(meeting.open(Why::Exhausted));
+            return Err(Ended::Answered);
         }
         // Each face's surface as the general intersector is asked it: a blend as its exact
         // net (module doc, "Blend faces"), whose speeds and partials the strips and bands
@@ -3980,7 +3889,7 @@ fn pair<'n, 'b: 'n>(
         );
         let [(net_a, pad_a), (net_b, pad_b)] = match kept {
             (Ok(x), Ok(y)) => [x, y],
-            (Err(h), _) | (_, Err(h)) => return halt(h, open, out),
+            (Err(h), _) | (_, Err(h)) => return meeting.halt(h, out),
         };
         let nets = [net_a, net_b];
         let pads = [pad_a, pad_b];
@@ -3994,8 +3903,8 @@ fn pair<'n, 'b: 'n>(
         // coil of two turns joined through a cylinder's wall takes 53,452 units for 20,341.
         let mut accs = accs;
         let unwidened = accs.iter().all(|acc| acc.length().mm() <= zone);
-        if unwidened && (!shared.is_empty() || !corners_of().is_empty()) {
-            for ((acc, pad), (face, rim)) in accs.iter_mut().zip(pads).zip(rimmed) {
+        if unwidened && (!shared.is_empty() || !meeting.corners().is_empty()) {
+            for ((acc, pad), (face, rim)) in accs.iter_mut().zip(pads).zip(meeting.rimmed()) {
                 let own = rim.accuracy == Some(*acc) && near.is_none_or(|n| n < *acc);
                 let room = |gap| net_accuracy(gap, pad) < allowed;
                 if pad > 0.0 && own && !room(acc.length().mm()) {
@@ -4004,7 +3913,7 @@ fn pair<'n, 'b: 'n>(
                             *acc = near.filter(|&n| n > found).unwrap_or(found);
                         }
                         Ok(_) => {}
-                        Err(h) => return halt(h, open, out),
+                        Err(h) => return meeting.halt(h, out),
                     }
                 }
             }
@@ -4020,7 +3929,7 @@ fn pair<'n, 'b: 'n>(
                     b: ib,
                     cause: SsiError::Procedural { operand },
                 });
-                return Ok(());
+                return Err(Ended::Answered);
             }
         };
         // Each face's strips, narrow ends and bands are read on its net, so every distance
@@ -4071,7 +3980,7 @@ fn pair<'n, 'b: 'n>(
                     .or_insert_with(|| band::axis_speeds(f.surface(), bx)),
                 None if wall => match flank::speeds(f.surface(), bx, budget, stop) {
                     Ok(read) => *speeds.entry(key).or_insert(read),
-                    Err(h) => return halt(h, open, out),
+                    Err(h) => return meeting.halt(h, out),
                 },
                 _ => None,
             };
@@ -4095,7 +4004,7 @@ fn pair<'n, 'b: 'n>(
         // bounds before anything is asked.
         let pads_within = (Ivl::from(pad_a) + Ivl::from(pad_b)).hi
             <= coincident(res, asked_accs[0], asked_accs[1]).mm();
-        let apart = pads_within && shared.is_empty() && corners_of().is_empty();
+        let apart = pads_within && shared.is_empty() && meeting.corners().is_empty();
         let [(held_a, lifted_a), (held_b, lifted_b)] = [
             (pads[0], on_net[0], own_speeds[0], accs[0]),
             (pads[1], on_net[1], own_speeds[1], accs[1]),
@@ -4114,7 +4023,7 @@ fn pair<'n, 'b: 'n>(
                 b: ib,
                 cause: SsiError::Procedural { operand },
             });
-            return Ok(());
+            return Err(Ended::Answered);
         }
         // Wide strips only beside a slow parting, where the faces part too slowly for the
         // search to separate them at the narrow strip's rim (module doc).
@@ -4139,7 +4048,7 @@ fn pair<'n, 'b: 'n>(
         // there are cut wide (module doc, "Rim strips"; row PF2470), chosen from the topology
         // before anything is asked.
         let at_corners: Vec<VertexId> = if shared.is_empty() {
-            corners_of().iter().map(|k| k.vertex).collect()
+            meeting.corners().iter().map(|k| k.vertex).collect()
         } else {
             Vec::new()
         };
@@ -4176,7 +4085,7 @@ fn pair<'n, 'b: 'n>(
         // Chosen from the two trims before either is asked; it clears no pair by itself.
         // perf: each boundary pcurve enclosed once a face, against up to `PAIRS` pairs of cells.
         let filled = || {
-            [(&ba, ea), (&bb, eb)].iter().all(|(rim, window)| {
+            [(ba, ea), (bb, eb)].iter().all(|(rim, window)| {
                 let &(seen, filled) = rim
                     .fills
                     .get_or_init(|| (*window, parted::fills(rim, *window)));
@@ -4197,9 +4106,9 @@ fn pair<'n, 'b: 'n>(
                 budget,
                 stop,
             ) {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Err(Ended::Answered),
                 Ok(false) => {}
-                Err(h) => return halt(h, open, out),
+                Err(h) => return meeting.halt(h, out),
             }
         }
         let (ia_box, ib_box) = if check_contact && at_corners.is_empty() {
@@ -4230,10 +4139,11 @@ fn pair<'n, 'b: 'n>(
                 // A face wholly within its strips (or its narrow ends) scores within them
                 // everywhere.
                 if check_contact {
-                    let (rims, at) = ([&**ba, &**bb], (allowed, size, limit));
-                    return rims_touch(body, [a, b], rims, corners_of(), at, budget, stop, out);
+                    let (rims, at) = (meeting.edges(), (allowed, size, limit));
+                    rims_touch(body, [a, b], rims, meeting.corners(), at, budget, stop, out)?;
+                    return Err(Ended::Answered);
                 }
-                return Ok(());
+                return Err(Ended::Answered);
             };
             (ia_box, ib_box)
         };
@@ -4241,9 +4151,9 @@ fn pair<'n, 'b: 'n>(
             match ruling::scan(budget, stop, |share| {
                 ruling::past_end([(a, corner_wide[0]), (b, corner_wide[1])], share, stop)
             }) {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Err(Ended::Answered),
                 Ok(false) => {}
-                Err(h) => return halt(h, open, out),
+                Err(h) => return meeting.halt(h, out),
             }
         }
         // The bands beside shared edges (module doc): each edge's two bands are proved
@@ -4286,7 +4196,7 @@ fn pair<'n, 'b: 'n>(
                 read.map(|r| r.0),
                 [ea, eb],
                 [&ends[0], &ends[1]],
-                [&ba, &bb],
+                [ba, bb],
                 &shared,
                 read.map(|r| r.2),
                 read.map(|r| r.1),
@@ -4348,7 +4258,7 @@ fn pair<'n, 'b: 'n>(
                 b: ib,
                 cause: SsiError::Procedural { operand },
             });
-            return Ok(());
+            return Err(Ended::Answered);
         }
         // A face whose box is longer than a period is asked over one period of it, and each band's
         // part past that lies in it a period over (`band` module doc, "Windows longer than a
@@ -4429,7 +4339,8 @@ fn pair<'n, 'b: 'n>(
         // A procedural surface asked as itself is refused at the first ask, before any work
         // (module doc, "Blend faces"): no hole would save an ask, so no ball is proved.
         let refused_at_once = [sa, sb].iter().any(|s| matches!(s, Surface::Procedural(_)));
-        let runs: Vec<f64> = corners_of()
+        let runs: Vec<f64> = meeting
+            .corners()
             .iter()
             .map(|k| dropped_at(body, &bands, k.vertex))
             .collect();
@@ -4441,7 +4352,12 @@ fn pair<'n, 'b: 'n>(
         // of two corners on one side of a face are brought to one width first where they differ
         // by a rounding (`corner::levelled`).
         let mut cuts: Vec<CornerCut> = Vec::new();
-        for (k, &least) in corners_of().iter().zip(&runs).filter(|_| !refused_at_once) {
+        for (k, &least) in meeting
+            .corners()
+            .iter()
+            .zip(&runs)
+            .filter(|_| !refused_at_once)
+        {
             // With a shared edge, only a vertex a tube drops an end run at is left to the asks
             // near the joint; elsewhere the bands decide it and the ball would save no ask.
             // perf: a ball proved at every shared-edge vertex cost the blend room checks of
@@ -4519,8 +4435,8 @@ fn pair<'n, 'b: 'n>(
                 ) {
                     Ok(Some(taken)) => cuts.push(CornerCut::Cusp(taken)),
                     Ok(None) | Err(cusp::Open::Unread | cusp::Open::Cells) => {}
-                    Err(cusp::Open::Exhausted) => return halt(Halt::Exhausted, open, out),
-                    Err(cusp::Open::Cancelled) => return halt(Halt::Cancelled, open, out),
+                    Err(cusp::Open::Exhausted) => return meeting.halt(Halt::Exhausted, out),
+                    Err(cusp::Open::Cancelled) => return meeting.halt(Halt::Cancelled, out),
                 }
             }
             // Two faces collapsed to the vertex on opposite sides of it (row `PF7206`,
@@ -4533,8 +4449,8 @@ fn pair<'n, 'b: 'n>(
                 match opposite::taken(faces, k.vertex, k.at, accs_mm, allowed, budget, stop) {
                     Ok(Some(regions)) => cuts.push(CornerCut::Product(regions)),
                     Ok(None) | Err(cusp::Open::Unread | cusp::Open::Cells) => {}
-                    Err(cusp::Open::Exhausted) => return halt(Halt::Exhausted, open, out),
-                    Err(cusp::Open::Cancelled) => return halt(Halt::Cancelled, open, out),
+                    Err(cusp::Open::Exhausted) => return meeting.halt(Halt::Exhausted, out),
+                    Err(cusp::Open::Cancelled) => return meeting.halt(Halt::Cancelled, out),
                 }
             }
             // The ball's reach is chosen once, from the geometry, before anything is asked:
@@ -4563,14 +4479,14 @@ fn pair<'n, 'b: 'n>(
                 })
                 .fold(least, f64::max);
             if let Err(h) = walk.ended() {
-                return halt(h, open, out);
+                return meeting.halt(h, out);
             }
             let Local::Ball { at, r, .. } = corner::local(
                 &mut corner_reads,
                 body,
                 [a, b],
                 charted,
-                [&ba, &bb],
+                [ba, bb],
                 k.vertex,
                 k.gap,
                 allowed,
@@ -4630,7 +4546,7 @@ fn pair<'n, 'b: 'n>(
                 ),
             ];
             if let Err(h) = walk.ended() {
-                return halt(h, open, out);
+                return meeting.halt(h, out);
             }
             if found.iter().all(Option::is_none) {
                 continue;
@@ -4686,7 +4602,7 @@ fn pair<'n, 'b: 'n>(
                 hs
             });
             if let Err(h) = walk.ended() {
-                return halt(h, open, out);
+                return meeting.halt(h, out);
             }
             cuts.push(CornerCut::Holes(holes));
         }
@@ -4711,7 +4627,7 @@ fn pair<'n, 'b: 'n>(
             );
             let read = match read {
                 Ok(read) => read,
-                Err(h) => return halt(h, open, out),
+                Err(h) => return meeting.halt(h, out),
             };
             for ball in read {
                 balls.push((ball.at, ball.r));
@@ -4833,13 +4749,14 @@ fn pair<'n, 'b: 'n>(
         // of the faces within `allowed - gap` of a shared vertex is within the allowance of an
         // edge's end there, on one face or the other, so no crossing.
         let runs_on = !check_contact && !refused_at_once && pads == [0.0; 2] && {
+            let [box_a, box_b] = meeting.boxes;
             let span = span_of_box(box_a).min(span_of_box(box_b));
             at_corners
                 .iter()
                 .any(|&v| corner::runs_on([a, b], charted, v, span, allowed))
         };
         let held: Vec<(Point3, f64)> = if runs_on {
-            (corners_of().iter())
+            (meeting.corners().iter())
                 .filter(|k| k.gap < allowed)
                 .map(|k| (k.at, allowed - k.gap))
                 .collect()
@@ -4884,21 +4801,21 @@ fn pair<'n, 'b: 'n>(
                 match parted::parted([a, b], [ea, eb], &held, reach, parted::PAIRS, budget, stop) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(h) => return halt(h, open, out),
+                    Err(h) => return meeting.halt(h, out),
                 }
             }
             if !bands.is_empty() {
                 match apart_along_axis([sa, sb], [ea, eb], reach, &mut ranges, budget, stop) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(h) => return halt(h, open, out),
+                    Err(h) => return meeting.halt(h, out),
                 }
                 // perf: the net's clipped hulls once more for each ask left between a net and
                 // a cone (row PF1992)
                 match apart_across_meridian([sa, sb], [ea, eb], reach, budget, stop) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(h) => return halt(h, open, out),
+                    Err(h) => return meeting.halt(h, out),
                 }
             }
             // Two pieces of nets with a plane between them (module doc, "Asks apart").
@@ -4908,7 +4825,7 @@ fn pair<'n, 'b: 'n>(
                 match pieces.apart([sa, sb], [ea, eb], reach, budget, stop) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(h) => return halt(h, open, out),
+                    Err(h) => return meeting.halt(h, out),
                 }
             }
             // The crease proof where it was not tried before the strips (above).
@@ -4923,7 +4840,7 @@ fn pair<'n, 'b: 'n>(
                     budget,
                     &mut out.asked,
                 ) {
-                    return Ok(());
+                    return Err(Ended::Answered);
                 }
             }
             // perf: charge the cell proof to the pair's existing share for
@@ -4946,8 +4863,8 @@ fn pair<'n, 'b: 'n>(
                 aside = true;
                 match keep_for_last([a, b], &shared, budget, stop, &mut out.asked) {
                     Ok(()) => {}
-                    Err(HalvesEnd::Exhausted) => return halt(Halt::Exhausted, open, out),
-                    Err(HalvesEnd::Cancelled) => return halt(Halt::Cancelled, open, out),
+                    Err(HalvesEnd::Exhausted) => return meeting.halt(Halt::Exhausted, out),
+                    Err(HalvesEnd::Cancelled) => return meeting.halt(Halt::Cancelled, out),
                 }
             }
             let asked = match kept_as {
@@ -5048,16 +4965,16 @@ fn pair<'n, 'b: 'n>(
                                 crowned.insert(all.len(), c);
                             }
                             Ok(None) => {}
-                            Err(h) => return halt(h, open, out),
+                            Err(h) => return meeting.halt(h, out),
                         }
                     }
                     scopes.push((images, pad_a + pad_b));
                     all.push(widened(t, pad_a + pad_b));
                 }
-                Err(SsiError::Stopped) => return Err(CheckError::Cancelled),
+                Err(SsiError::Stopped) => return Err(CheckError::Cancelled.into()),
                 Err(SsiError::Budget(_)) => {
-                    out.undecided.push(open(Why::Exhausted));
-                    return Ok(());
+                    out.undecided.push(meeting.open(Why::Exhausted));
+                    return Err(Ended::Answered);
                 }
                 Err(cause) => {
                     out.undecided.push(Undecided::SsiRefused {
@@ -5065,7 +4982,7 @@ fn pair<'n, 'b: 'n>(
                         b: ib,
                         cause,
                     });
-                    return Ok(());
+                    return Err(Ended::Answered);
                 }
             }
         }
@@ -5159,7 +5076,7 @@ fn pair<'n, 'b: 'n>(
         }
         None => [None, None],
     };
-    let mut corners = corners_of().clone();
+    let mut corners = meeting.corners().to_vec();
     if let Err(h) = crossing_runs(
         body,
         [a.surface(), b.surface()],
@@ -5167,13 +5084,13 @@ fn pair<'n, 'b: 'n>(
         body.resolution().zone().mm(),
         &mut || spend(budget, stop),
     ) {
-        return halt(h, open, out);
+        return meeting.halt(h, out);
     }
     let pair = Pair {
         body,
         faces: [a, b],
-        bounds: [ba, bb],
-        caps: [box_a, box_b].map(span_of_box),
+        bounds: meeting.bounds.clone(),
+        caps: meeting.boxes.map(span_of_box),
         width: (NEAR * allowed * 0.25).max(f64::MIN_POSITIVE),
         allowed,
         settles: settles(allowed, claims.fold(off, f64::max)),
@@ -5219,10 +5136,10 @@ fn pair<'n, 'b: 'n>(
                         let p = c.curve.point(mid);
                         let radius = shallow::witness([a, b], p, allowed, budget, stop);
                         if stop.check().is_err() {
-                            return Err(CheckError::Cancelled);
+                            return Err(CheckError::Cancelled.into());
                         }
                         if budget.used() > budget.limit() {
-                            return halt(Halt::Exhausted, open, out);
+                            return meeting.halt(Halt::Exhausted, out);
                         }
                         let Some(shallow::Witness { radius, resolved }) = radius else {
                             continue;
@@ -5251,7 +5168,7 @@ fn pair<'n, 'b: 'n>(
                                 Ok((v, ..)) => {
                                     lo = lo.min((Ivl::from(v.lo) - Ivl::from(radius)).lo);
                                 }
-                                Err(h) => return halt(h, open, out),
+                                Err(h) => return meeting.halt(h, out),
                             }
                         }
                         if lo > allowed
@@ -5272,12 +5189,12 @@ fn pair<'n, 'b: 'n>(
                                     depth,
                                     allowed: Length::from_mm(allowed),
                                 });
-                                return Ok(());
+                                return Err(Ended::Answered);
                             }
                             // A narrow root does not settle the other rulings
                             // or the branches still to be scored below.
                             if !shallow_open {
-                                out.undecided.push(open(Why::Enclosure));
+                                out.undecided.push(meeting.open(Why::Enclosure));
                                 shallow_open = true;
                             }
                         }
@@ -5298,7 +5215,7 @@ fn pair<'n, 'b: 'n>(
                 );
                 let spans = match spans {
                     Ok(s) => s,
-                    Err(h) => return halt(h, open, out),
+                    Err(h) => return meeting.halt(h, out),
                 };
                 if spans.is_empty() {
                     continue;
@@ -5308,7 +5225,7 @@ fn pair<'n, 'b: 'n>(
                         Some(known) => known,
                         None => match beside::sides([a, b], (allowed, zone, size), budget, stop) {
                             Ok(read) => read,
-                            Err(h) => return halt(h, open, out),
+                            Err(h) => return meeting.halt(h, out),
                         },
                     };
                     let clear = known.as_ref().is_some_and(|k| k.clears(&c.curve));
@@ -5383,7 +5300,7 @@ fn pair<'n, 'b: 'n>(
         });
         for (s0, s1) in match spans {
             Ok(s) => s,
-            Err(h) => return halt(h, open, out),
+            Err(h) => return meeting.halt(h, out),
         } {
             items.push(Item {
                 claim,
@@ -5442,15 +5359,15 @@ fn pair<'n, 'b: 'n>(
     let before = items.len();
     // Two faces the closed forms' tolerance reads as one surface may stand the resolution apart
     // (module doc, "Exactly the resolution").
-    if coincident && shared.is_empty() && corners_of().is_empty() {
+    if coincident && shared.is_empty() && meeting.corners().is_empty() {
         match stand_apart([a, b], limit, budget, stop) {
-            Ok(Place::Two) => return Ok(()),
+            Ok(Place::Two) => return Err(Ended::Answered),
             Ok(Place::Open) => {
-                out.undecided.push(open(Why::Precision));
-                return Ok(());
+                out.undecided.push(meeting.open(Why::Precision));
+                return Err(Ended::Answered);
             }
             Ok(Place::One) => {}
-            Err(h) => return halt(h, open, out),
+            Err(h) => return meeting.halt(h, out),
         }
     }
     if coincident {
@@ -5477,7 +5394,7 @@ fn pair<'n, 'b: 'n>(
             // its complement, and faces that leave a shared edge apart are not one.
             let laid = match pair.laid(budget, stop) {
                 Ok(l) => l,
-                Err(h) => return halt(h, open, out),
+                Err(h) => return meeting.halt(h, out),
             };
             match laid {
                 Some((witness, depth)) => out.list.push(Finding::FacesCross {
@@ -5487,9 +5404,9 @@ fn pair<'n, 'b: 'n>(
                     depth,
                     allowed: Length::from_mm(allowed),
                 }),
-                None => out.undecided.push(open(Why::Enclosure)),
+                None => out.undecided.push(meeting.open(Why::Enclosure)),
             }
-            return Ok(());
+            return Err(Ended::Answered);
         }
     }
     // Two faces that part slowly from an edge they share: the shared piece is the tip of the wedge
@@ -5505,7 +5422,7 @@ fn pair<'n, 'b: 'n>(
             stop,
         );
         match part {
-            Err(h) => return halt(h, open, out),
+            Err(h) => return meeting.halt(h, out),
             Ok(false) => {}
             Ok(true) => items.truncate(before),
         }
@@ -5521,13 +5438,13 @@ fn pair<'n, 'b: 'n>(
             body,
             [a, b],
             &items,
-            corners_of(),
+            meeting.corners(),
             (allowed, res),
             budget,
             stop,
         );
         match less {
-            Err(h) => return halt(h, open, out),
+            Err(h) => return meeting.halt(h, out),
             Ok(None) => crossed,
             Ok(Some(left)) => {
                 items = left;
@@ -5547,7 +5464,7 @@ fn pair<'n, 'b: 'n>(
                 depth,
                 allowed: Length::from_mm(allowed),
             });
-            return Ok(());
+            return Err(Ended::Answered);
         }
         Outcome::Open { depth, why } => {
             out.undecided.push(Undecided::FacesCross {
@@ -5557,14 +5474,15 @@ fn pair<'n, 'b: 'n>(
                 allowed: Length::from_mm(allowed),
                 why,
             });
-            return Ok(());
+            return Err(Ended::Answered);
         }
     }
     if by_distance {
-        return near_touch(body, [a, b], (limit, size), budget, stop, out);
+        near_touch(body, [a, b], (limit, size), budget, stop, out)?;
+        return Err(Ended::Answered);
     }
     let Some(touch) = touch else {
-        return Ok(());
+        return Err(Ended::Answered);
     };
     let touch_open = |why| Undecided::ShellsTouch {
         a: ia,
@@ -5579,9 +5497,9 @@ fn pair<'n, 'b: 'n>(
         None
     } else {
         let (rims, at) = (edges.each_ref().map(|b| &***b), (allowed, size, limit));
-        match rims::ask(body, [a, b], rims, corners_of(), at, budget, stop) {
+        match rims::ask(body, [a, b], rims, meeting.corners(), at, budget, stop) {
             Ok(r) => Some(r),
-            Err(h) => return halt(h, touch_open, out),
+            Err(h) => return Ok(halt(h, touch_open, out)?),
         }
     };
     match &asked {
@@ -5618,7 +5536,7 @@ fn pair<'n, 'b: 'n>(
     }
     let pair = Pair {
         offset: 2.0 * allowed,
-        kept: kept(corners_of(), allowed),
+        kept: self::kept(meeting.corners(), allowed),
         ..pair
     };
     let mut touched = pair.touch(&items, &touch.points, budget, stop)?;
@@ -5630,7 +5548,7 @@ fn pair<'n, 'b: 'n>(
             pair.bounds.each_ref().map(|b| &***b),
             (allowed, size, limit),
         );
-        match rims::ask(body, [a, b], rims, corners_of(), at, budget, stop) {
+        match rims::ask(body, [a, b], rims, meeting.corners(), at, budget, stop) {
             Ok(r) => {
                 if matches!(r, rims::Rims::Clear) {
                     items.drain(..crossings);
@@ -5638,7 +5556,7 @@ fn pair<'n, 'b: 'n>(
                 }
                 Some(r)
             }
-            Err(h) => return halt(h, touch_open, out),
+            Err(h) => return Ok(halt(h, touch_open, out)?),
         }
     } else {
         asked
