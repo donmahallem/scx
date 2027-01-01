@@ -74,7 +74,8 @@ use crate::tags;
 use crate::wire::{Sink, Source};
 
 tags! {
-    /// A sweep's generator kind ([`Generator`]).
+    /// A sweep's generator kind ([`Generator`]). The other records' table, `GeneratorKind`, gives
+    /// the same kinds other codes, and both are in stored records: the two stay apart.
     pub(crate) enum GeneratorTag: "sweep_generator" {
         Line = 0, "line";
         Conic = 1, "conic";
@@ -115,10 +116,9 @@ tags! {
     }
 }
 
-/// Which reversals of a sweep its record states, in the order a writer tries them: none, `u`,
-/// `v`, both.
-pub(crate) const FLIPS: [[bool; 2]; 4] =
-    [[false, false], [true, false], [false, true], [true, true]];
+/// The reversals a record can state of a face it stores as its definition, in the order a writer
+/// tries them ([`first_flip`]): none, `u`, `v`, both.
+const FLIPS: [[bool; 2]; 4] = [[false, false], [true, false], [false, true], [true, true]];
 
 /// `p` reversed by `flips` (`u` first): an exact involution, its own inverse in the other
 /// order.
@@ -143,6 +143,36 @@ pub(crate) fn built(q: &Procedural) -> bool {
     q.rebuilds_exactly()
 }
 
+/// The reversals the record of `p` states, and `p` without them: the first of [`FLIPS`] that
+/// takes it back to a face `chosen` by its kind's record. `None` where none does.
+pub(crate) fn first_flip(
+    p: &Procedural,
+    mut chosen: impl FnMut(&Procedural) -> bool,
+) -> Option<([bool; 2], Procedural)> {
+    FLIPS
+        .iter()
+        .find_map(|&f| Some((f, flipped(p, f, false))).filter(|(_, q)| chosen(q)))
+}
+
+/// The face of a `record` that started at `at` and states `flips`: `base`, the face its
+/// definition builds, reversed by them. A record the writer would have stated an earlier choice
+/// of [`FLIPS`] in ([`first_flip`] with the same `chosen`) is not its own ([`not_canonical`]).
+pub(crate) fn canonical_face(
+    base: &Procedural,
+    flips: [bool; 2],
+    mut chosen: impl FnMut(&Procedural) -> bool,
+    at: usize,
+    record: &'static str,
+) -> Result<Surface, ReadError> {
+    let p = flipped(base, flips, true);
+    for &f in FLIPS.iter().take_while(|&&f| f != flips) {
+        if chosen(&flipped(&p, f, false)) {
+            return Err(not_canonical(at, record));
+        }
+    }
+    Ok(Surface::Procedural(Arc::new(p)))
+}
+
 /// A screw sweep's face: the reversals that take it back to the surface its definition
 /// builds (a reversed sweep's net is the net reversed, which can differ from the reversed
 /// definition's own net in the last bit), then that definition, as described in the
@@ -155,10 +185,7 @@ pub(crate) fn put_face<S: Sink>(w: &mut S, p: &Procedural) -> Result<(), WriteEr
     {
         return put_path_net(w, p);
     }
-    let base = FLIPS
-        .iter()
-        .find_map(|&f| Some((f, flipped(p, f, false))).filter(|(_, q)| built(q)));
-    let (Some(([fu, fv], q)), Definition::Sweep(_)) = (base, p.definition()) else {
+    let (Some(([fu, fv], q)), Definition::Sweep(_)) = (first_flip(p, built), p.definition()) else {
         return Err(no_record(w, "sweep"));
     };
     let Definition::Sweep(s) = q.definition() else {
@@ -174,10 +201,7 @@ pub(crate) fn put_face<S: Sink>(w: &mut S, p: &Procedural) -> Result<(), WriteEr
 /// that definition, its placement, its net, bound and why its fit stopped, as described in
 /// the [module](self) docs. A face no reversal takes there is `WriteCause::NoRecord`.
 fn put_path_net<S: Sink>(w: &mut S, p: &Procedural) -> Result<(), WriteError> {
-    let found = FLIPS
-        .iter()
-        .find_map(|&f| Some((f, flipped(p, f, false))).filter(|(_, q)| net_form(q)));
-    let Some(([fu, fv], q)) = found else {
+    let Some(([fu, fv], q)) = first_flip(p, net_form) else {
         return Err(no_record(w, "sweep"));
     };
     let Definition::Sweep(s) = q.definition() else {
@@ -273,15 +297,9 @@ fn same_bits(a: &Affine, b: &Affine) -> bool {
 pub(crate) fn take_face<R: Source>(r: &mut R, at: usize) -> Result<Surface, ReadError> {
     let flips = [r.bool()?, r.bool()?];
     let (base, with_net) = take_sweep(r, at)?;
-    let p = flipped(&base, flips, true);
     // a net form's choice is [`net_form`]'s, the others' [`built`]'s
     let chosen = |q: &Procedural| if with_net { net_form(q) } else { built(q) };
-    for &f in FLIPS.iter().take_while(|&&f| f != flips) {
-        if chosen(&flipped(&p, f, false)) {
-            return Err(not_canonical(at, "sweep"));
-        }
-    }
-    Ok(Surface::Procedural(Arc::new(p)))
+    canonical_face(&base, flips, chosen, at, "sweep")
 }
 
 /// A screw or path sweep's definition, as described in the [module](self) docs; `q` is the

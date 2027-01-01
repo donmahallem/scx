@@ -18,17 +18,15 @@
 //! again, would not give the same bits is `WriteCause::NoRecord`: nothing is written that
 //! would not read back to the bit.
 
-use std::sync::Arc;
-
 use scx_surface::{Definition, Procedural, Revolution, Surface};
 
 use crate::error::{ReadError, WriteError};
 use crate::generator;
 use crate::geom::{
-    face_range, face_refused, no_record, not_canonical, put_all, put_point, put_vec, take_n,
-    take_point, take_vec, unit_vec,
+    face_range, face_refused, no_record, put_all, put_point, put_vec, take_n, take_point, take_vec,
+    unit_vec,
 };
-use crate::sweep::{FLIPS, built, flipped};
+use crate::sweep::{built, canonical_face, first_flip};
 use crate::wire::{Sink, Source};
 
 /// A revolution's face: the reversals that take it back to the surface its definition
@@ -36,10 +34,7 @@ use crate::wire::{Sink, Source};
 /// reversal takes back (its definition does not build again to the same bits) is
 /// `WriteCause::NoRecord`.
 pub(crate) fn put_face<S: Sink>(w: &mut S, p: &Procedural) -> Result<(), WriteError> {
-    let base = FLIPS
-        .iter()
-        .find_map(|&f| Some((f, flipped(p, f, false))).filter(|(_, q)| built(q)));
-    let Some(([fu, fv], q)) = base else {
+    let Some(([fu, fv], q)) = first_flip(p, built) else {
         return Err(no_record(w, "revolution"));
     };
     let Definition::Revolution(r) = q.definition() else {
@@ -55,8 +50,8 @@ pub(crate) fn put_face<S: Sink>(w: &mut S, p: &Procedural) -> Result<(), WriteEr
 }
 
 /// The face [`put_face`] wrote: its definition built, then reversed as the record says. A
-/// record whose axis is not unit to the bit, or that states reversals an earlier choice of
-/// [`FLIPS`] would also have reached, is not the writer's (`ReadCause::NonCanonical`).
+/// record whose axis is not unit to the bit, or that states reversals an earlier choice would
+/// also have reached ([`canonical_face`]), is not the writer's (`ReadCause::NonCanonical`).
 pub(crate) fn take_face<R: Source>(r: &mut R, at: usize) -> Result<Surface, ReadError> {
     let flips = [r.bool()?, r.bool()?];
     let generator = generator::take(r)?;
@@ -68,11 +63,5 @@ pub(crate) fn take_face<R: Source>(r: &mut R, at: usize) -> Result<Surface, Read
     let range = face_range(lo, hi, at)?;
     let rev = Revolution::from_generator(&generator, range, origin, axis).map_err(refused)?;
     let base = Procedural::new(Definition::Revolution(rev)).map_err(refused)?;
-    let p = flipped(&base, flips, true);
-    for &f in FLIPS.iter().take_while(|&&f| f != flips) {
-        if built(&flipped(&p, f, false)) {
-            return Err(not_canonical(at, "revolution"));
-        }
-    }
-    Ok(Surface::Procedural(Arc::new(p)))
+    canonical_face(&base, flips, built, at, "revolution")
 }

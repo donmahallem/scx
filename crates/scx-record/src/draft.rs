@@ -20,8 +20,6 @@
 //! definition, built again and placed, does not give the same bits is
 //! `WriteCause::NoRecord`: nothing is written that would not read back to the bit.
 
-use std::sync::Arc;
-
 use scx_num::math::Affine;
 use scx_surface::{Definition, DraftWall, Procedural, Surface, UvMap};
 
@@ -32,7 +30,7 @@ use crate::geom::{
     take_vec, unit_vec,
 };
 use crate::offset::{put_place, take_place};
-use crate::sweep::{FLIPS, flipped};
+use crate::sweep::{canonical_face, first_flip};
 use crate::wire::{Sink, Source};
 
 /// The face a record of `w` reads back as before its reversals: `w`'s definition with no
@@ -68,10 +66,7 @@ fn reads_back(q: &Procedural) -> bool {
 /// back as, then its definition, as described in the [module](self) docs. A face no
 /// reversal takes back is `WriteCause::NoRecord`.
 pub(crate) fn put_face<S: Sink>(w: &mut S, p: &Procedural) -> Result<(), WriteError> {
-    let base = FLIPS
-        .iter()
-        .find_map(|&f| Some((f, flipped(p, f, false))).filter(|(_, q)| reads_back(q)));
-    let Some(([fu, fv], q)) = base else {
+    let Some(([fu, fv], q)) = first_flip(p, reads_back) else {
         return Err(no_record(w, "draft_wall"));
     };
     let Definition::DraftWall(d) = q.definition() else {
@@ -94,8 +89,8 @@ pub(crate) fn put_face<S: Sink>(w: &mut S, p: &Procedural) -> Result<(), WriteEr
 
 /// The face [`put_face`] wrote: its definition built, placed, then reversed as the record
 /// says. A record whose direction is not unit to the bit, that states the identity as a
-/// placement, or that states reversals an earlier choice of [`FLIPS`] would also have
-/// reached, is not the writer's (`ReadCause::NonCanonical`).
+/// placement, or that states reversals an earlier choice would also have reached
+/// ([`canonical_face`]), is not the writer's (`ReadCause::NonCanonical`).
 pub(crate) fn take_face<R: Source>(r: &mut R, at: usize) -> Result<Surface, ReadError> {
     let flips = [r.bool()?, r.bool()?];
     let generator = generator::take(r)?;
@@ -124,11 +119,5 @@ pub(crate) fn take_face<R: Source>(r: &mut R, at: usize) -> Result<Surface, Read
         }
         base = placed;
     }
-    let p = flipped(&base, flips, true);
-    for &f in FLIPS.iter().take_while(|&&f| f != flips) {
-        if reads_back(&flipped(&p, f, false)) {
-            return Err(not_canonical(at, "draft_wall"));
-        }
-    }
-    Ok(Surface::Procedural(Arc::new(p)))
+    canonical_face(&base, flips, reads_back, at, "draft_wall")
 }
