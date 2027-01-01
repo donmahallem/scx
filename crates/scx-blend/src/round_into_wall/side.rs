@@ -1,17 +1,23 @@
 // Written for solidcorex. Apache-2.0.
 //! What [`super::plan`] reads of one flat face beside a pick: the face itself ([`Ground`]), and the feet of the
 //! walls that stand on it ([`Footing`]).
+//!
+//! Every step of a plan reads the face as one [`Side`]. The steps that need no run of feet are here: the columns of
+//! walls carried on as their own solids ([`cone_columns`]).
 
 use std::collections::BTreeSet;
 
 use scx_brep::op::Cx;
 use scx_brep::{Brep, EdgeId, FaceId, VertexId};
 use scx_num::frame::{Frame, Sense};
+use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
+use scx_planar::Segment;
 use scx_surface::{Plane, Surface};
 
 use super::{
-    Carried, Cones, Foot, Groups, RoundWall, Wall, blended, carried_wall, ends, standing, wall_of,
+    ABOVE, Carried, Cones, Foot, Groups, REACH, RoundWall, Wall, WallColumn, blended, carried_wall,
+    ends, near_run, rect_of, standing, wall_of,
 };
 use crate::carry_on::concave_edge;
 use crate::fill_past_rim::frame_square_to;
@@ -246,4 +252,96 @@ impl Footing {
             curved,
         }))
     }
+}
+
+/// One flat face beside a pick with walls on it: what the steps of a plan read.
+pub(super) struct Side<'a> {
+    pub(super) asked: &'a Asked<'a>,
+    pub(super) ground: Ground<'a>,
+    /// The picks on the face.
+    pub(super) on_face: Vec<EdgeId>,
+    /// How far along the face's outward normal a box below reaches to be past the body.
+    pub(super) below: f64,
+}
+
+/// The columns of the walls `cones` carried on as their own solids.
+///
+/// # Errors
+///
+/// A spent budget, a stop or a defect.
+pub(super) fn cone_columns(
+    side: &Side<'_>,
+    cones: &[(EdgeId, Carried)],
+    cx: &mut Cx<'_>,
+) -> Result<Vec<WallColumn>, InsertError> {
+    let Asked {
+        body,
+        picked,
+        size,
+        tolerance,
+        ..
+    } = *side.asked;
+    let Ground { f, frame, .. } = side.ground;
+    let Side {
+        below, ref on_face, ..
+    } = *side;
+    let mut columns = Vec::new();
+    // a wall carried on as its own solid (a cone's foot, row PF5612): its column the
+    // band's box, the box of the foot within a size (the band's width) and of the
+    // face's picks within two (their band and a size to spare), over the box below and
+    // the column above, in the wall's solid; not where a pick lies inside that solid
+    // (it would be given back unblended)
+    for &(g, c) in cones {
+        if near_run(body, &[g], on_face, cx)? > REACH * size {
+            continue;
+        }
+        let (Some(a), Some(b)) = (
+            rect_of(body, &[g], &frame, size),
+            rect_of(body, on_face, &frame, 2.0 * size),
+        ) else {
+            continue;
+        };
+        let (lo, hi) = (
+            Point2::new(a[0].max(b[0]), a[1].max(b[1])),
+            Point2::new(a[2].min(b[2]), a[3].min(b[3])),
+        );
+        if !(hi.x > lo.x && hi.y > lo.y) {
+            continue;
+        }
+        let (c1, c3) = (Point2::new(hi.x, lo.y), Point2::new(lo.x, hi.y));
+        let rect = vec![
+            Segment::line(lo, c1),
+            Segment::line(c1, hi),
+            Segment::line(hi, c3),
+            Segment::line(c3, lo),
+        ];
+        let mut budget = cx.budget();
+        let mut inside_pick = Ok(false);
+        for &q in picked {
+            inside_pick = c.may_hold(body, q, tolerance, &mut budget, cx.stop);
+            if !matches!(inside_pick, Ok(false)) {
+                break;
+            }
+        }
+        cx.scratch.note_charged(budget.used());
+        if inside_pick? {
+            continue;
+        }
+        columns.push(WallColumn {
+            frame,
+            outer: rect.clone(),
+            holes: Vec::new(),
+            below,
+            above: ABOVE * size,
+            below_outline: rect,
+            tolerance,
+            face: f,
+            feet: vec![g],
+            ends: Vec::new(),
+            carried: Some(c),
+            leaning: None,
+            standing: Vec::new(),
+        });
+    }
+    Ok(columns)
 }

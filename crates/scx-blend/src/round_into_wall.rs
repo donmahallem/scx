@@ -118,7 +118,7 @@ mod run_into;
 mod side;
 mod standing;
 
-use side::{Asked, Footing, Ground, pick_tips};
+use side::{Asked, Footing, Ground, Side, cone_columns, pick_tips};
 
 use crate::balance::noted;
 use crate::behind_front::{Behind, Fold, behind, end_of};
@@ -3261,25 +3261,7 @@ fn plan(
             let Some(there) = Footing::of(&asked, &ground, cx)? else {
                 continue;
             };
-            let Ground {
-                natural,
-                origin,
-                up,
-                against,
-                frame,
-                clear,
-                held,
-                ..
-            } = ground;
-            let Footing {
-                round_walls,
-                feet,
-                walls,
-                cones,
-                planar,
-                slanted,
-                curved,
-            } = there;
+            let Ground { origin, up, .. } = ground;
             let corners = match corners {
                 Some(c) => c,
                 None => match body.bounding_box() {
@@ -3297,63 +3279,35 @@ fn plan(
                 .copied()
                 .filter(|&q| faces_of(body, q).contains(&f))
                 .collect();
-            // a wall carried on as its own solid (a cone's foot, row PF5612): its column the
-            // band's box, the box of the foot within a size (the band's width) and of the
-            // face's picks within two (their band and a size to spare), over the box below and
-            // the column above, in the wall's solid; not where a pick lies inside that solid
-            // (it would be given back unblended)
-            for &(g, c) in &cones {
-                if near_run(body, &[g], &on_face, cx)? > REACH * size {
-                    continue;
-                }
-                let (Some(a), Some(b)) = (
-                    rect_of(body, &[g], &frame, size),
-                    rect_of(body, &on_face, &frame, 2.0 * size),
-                ) else {
-                    continue;
-                };
-                let (lo, hi) = (
-                    Point2::new(a[0].max(b[0]), a[1].max(b[1])),
-                    Point2::new(a[2].min(b[2]), a[3].min(b[3])),
-                );
-                if !(hi.x > lo.x && hi.y > lo.y) {
-                    continue;
-                }
-                let (c1, c3) = (Point2::new(hi.x, lo.y), Point2::new(lo.x, hi.y));
-                let rect = vec![
-                    Segment::line(lo, c1),
-                    Segment::line(c1, hi),
-                    Segment::line(hi, c3),
-                    Segment::line(c3, lo),
-                ];
-                let mut budget = cx.budget();
-                let mut inside_pick = Ok(false);
-                for &q in picked {
-                    inside_pick = c.may_hold(body, q, tolerance, &mut budget, cx.stop);
-                    if !matches!(inside_pick, Ok(false)) {
-                        break;
-                    }
-                }
-                cx.scratch.note_charged(budget.used());
-                if inside_pick? {
-                    continue;
-                }
-                columns.push(WallColumn {
-                    frame,
-                    outer: rect.clone(),
-                    holes: Vec::new(),
-                    below,
-                    above: ABOVE * size,
-                    below_outline: rect,
-                    tolerance,
-                    face: f,
-                    feet: vec![g],
-                    ends: Vec::new(),
-                    carried: Some(c),
-                    leaning: None,
-                    standing: Vec::new(),
-                });
-            }
+            let side = Side {
+                asked: &asked,
+                ground,
+                on_face,
+                below,
+            };
+            columns.extend(cone_columns(&side, &there.cones, cx)?);
+            let Side {
+                ground:
+                    Ground {
+                        natural,
+                        against,
+                        frame,
+                        clear,
+                        held,
+                        ..
+                    },
+                on_face,
+                ..
+            } = side;
+            let Footing {
+                round_walls,
+                feet,
+                walls,
+                planar,
+                slanted,
+                curved,
+                ..
+            } = there;
             let found = if feet.is_empty() {
                 Vec::new()
             } else {
