@@ -725,25 +725,12 @@ fn cover_group(
         let Some(&(max, _)) = proved.get(&m) else {
             return Ok(false);
         };
-        budget.charge(UNIT)?;
-        let old = draft.face(m).ok_or_else(defect)?.surface().clone();
-        draft.edit_face(m, |rec| rec.surface = onto.clone());
-        if let Err(e) =
-            draft.write_pcurves_projecting(m, &doc, Length::from_mm(approx), budget, stop)
-        {
-            draft.edit_face(m, |rec| rec.surface = old);
-            round.left.insert(m, NotOneSurface::Pcurves(e));
+        let on = (&onto, rep_id, max);
+        if let Err(why) = move_covered(draft, m, on, approx, doc, budget, stop, report)? {
+            round.left.insert(m, why);
             return Ok(false);
         }
         moved = true;
-        report.covered.push(Covered {
-            face: m,
-            onto: rep_id,
-            max: Length::from_mm(max),
-            basis: Basis::Sampled {
-                owed: scx_num::cert::Owed::SurfaceCover,
-            },
-        });
         Ok(true)
     })?;
     // The group's surface grown, once a face is moved onto it: the faces on it as it was
@@ -756,6 +743,38 @@ fn cover_group(
     }
     round.settled.extend(settled);
     Ok(())
+}
+
+/// Face `m` moved onto a surface it is proved on ([`cover_against`]), given with the face it is of
+/// and the largest distance found: its pcurves projected, the move reported. All or nothing: a
+/// face the writer refuses stays as it was, with why.
+#[allow(clippy::too_many_arguments)]
+fn move_covered(
+    draft: &mut Draft,
+    m: FaceId,
+    (surface, onto, max): (&Surface, FaceId, f64),
+    approx: f64,
+    doc: Document,
+    budget: &mut Budget,
+    stop: &Stop,
+    report: &mut MergeReport,
+) -> Result<Result<(), NotOneSurface>, StitchError> {
+    budget.charge(UNIT)?;
+    let old = draft.face(m).ok_or_else(defect)?.surface().clone();
+    draft.edit_face(m, |rec| rec.surface = surface.clone());
+    if let Err(e) = draft.write_pcurves_projecting(m, &doc, Length::from_mm(approx), budget, stop) {
+        draft.edit_face(m, |rec| rec.surface = old);
+        return Ok(Err(NotOneSurface::Pcurves(e)));
+    }
+    report.covered.push(Covered {
+        face: m,
+        onto,
+        max: Length::from_mm(max),
+        basis: Basis::Sampled {
+            owed: scx_num::cert::Owed::SurfaceCover,
+        },
+    });
+    Ok(Ok(()))
 }
 
 /// A key that orders planes by their frame.
