@@ -1897,9 +1897,16 @@ impl GeomError {
         | Self::RailOff { edge, .. }
         | Self::JointAtOneFoot { edge, .. }
         | Self::JointPastRail { edge, .. }
+        | Self::HoldUndecided { edge, .. }
         | Self::Pcurve { edge, .. } = &mut self
         {
             *edge = to(*edge);
+        }
+        if let Self::PastFace { other, .. } | Self::Crossing { other, .. } = &mut self {
+            *other = to(*other);
+        }
+        if let Self::RollOn { cause } = &mut self {
+            *cause = cause.on(to);
         }
         self
     }
@@ -3448,7 +3455,8 @@ struct Ready {
     /// Which ends the trace is run on past before the net is built, so the net holds the end
     /// face's cut where it bulges past the rails' leaves (the pin's `extend_before` and
     /// `extend_after` at a corner that is no blend of several rounds): an End cut by one end
-    /// face or on its plane (row `BL7n-a`, every such end, row `PF1008`), and an End cut by
+    /// face or on its plane (row `BL7n-a`, every such end, row `PF1008`), an open end cut by
+    /// its free edges' plane (row `PF12158`), and an End cut by
     /// a chain of end faces that holds a face a rail ran past its end face onto (row
     /// `PF953`), whose cut crosses the edge between them past where the rails leave, or
     /// whose shared edges all meet the round past the rails' end stations ([`chain_past`]).
@@ -5001,7 +5009,17 @@ fn ready(
     let ahead = [0, 1].map(|end| {
         let kind = kinds.get(end).copied().flatten();
         let v = match ends.get(end) {
-            Some(EndAt::Cut(..) | EndAt::OnPlane(..) | EndAt::Square(..) | EndAt::Swept(..)) => {
+            // an open end's cut by its free edges' plane bows past the rails' ends as a cap's
+            // does (row PF12158)
+            // perf: PF12158: there a net is marched on past the rails' ends, a ball's by at most
+            // half the parameter span its trace had, and no farther than its other stops
+            Some(
+                EndAt::Cut(..)
+                | EndAt::OnPlane(..)
+                | EndAt::Square(..)
+                | EndAt::Swept(..)
+                | EndAt::OpenCut(..),
+            ) => {
                 return matches!(kind, Some(CornerKind::End(_))).then_some(0.0);
             }
             Some(EndAt::Cuts(v, chain)) => {
@@ -6286,7 +6304,8 @@ fn turn_past(body: &Brep, spine: &Spine, (t, end): (f64, usize), v: VertexId, to
 }
 
 /// The planes of the end faces that cut the net at `end` past its rails' ends: an end face
-/// cut (`Cut`, `OnPlane`) or a chain of them (`Cuts`), each a plane or a net proved one within `tol`
+/// cut (`Cut`, `OnPlane`) or a chain of them (`Cuts`), or the plane of an open end's free edges
+/// (`OpenCut`), each a plane or a net proved one within `tol`
 /// ([`crate::flat::proved_plane`], row `PF9238`: they say only how far the net runs on). Empty where
 /// the end is cut by none, or where any of them is no plane (a chamfer's net is then kept to its room
 /// alone, and a round's as [`crate::trace::past_end`] says).
@@ -6305,6 +6324,8 @@ fn end_planes(
     let faces: Vec<FaceId> = match end {
         EndAt::Cut(_, f) | EndAt::OnPlane(_, f) => vec![*f],
         EndAt::Cuts(_, chain) => chain.faces().to_vec(),
+        // no end face: the plane itself is known (row PF12158)
+        EndAt::OpenCut(_, plane) => return Ok(vec![*plane]),
         _ => Vec::new(),
     };
     let Some(acc) = Accuracy::new(Length::from_mm(tol)) else {
@@ -8241,7 +8262,7 @@ impl Ctx<'_> {
             }
             let Some(b) = face
                 .uv_box()
-                .zip(bounds(&feet))
+                .zip(Extent2d::hull(feet))
                 .map(|(a, b)| a.union(b))
                 .and_then(|b| padded(&b))
             else {
@@ -8958,7 +8979,7 @@ impl Ctx<'_> {
         }
         let d = fs.domain();
         let uv: Vec<Point2> = c.points().iter().map(|q| Point2::new(q[0], q[1])).collect();
-        let Some(over) = bounds(&uv) else {
+        let Some(over) = Extent2d::hull(uv) else {
             return rib;
         };
         let inside = |o: Extent1d, d: Extent1d| d.min() <= o.min() && o.max() <= d.max();
@@ -9079,20 +9100,16 @@ impl Ctx<'_> {
         };
         let re = re.ok_or(general)?;
         let (o, x, y) = (frame.origin(), Vec3::from(frame.x()), Vec3::from(frame.y()));
-        let [a, b] = p.map(|q| ((q - o).dot(x), (q - o).dot(y)));
+        let [a, b] = p.map(|q| Point2::new((q - o).dot(x), (q - o).dot(y)));
         // the cut between rail ends that cross the plane far apart bows out of the box the
         // two ends span (row `PF1087`: a round on the centre curve whose rail on a convex
         // round crosses the End's plane well back): the box reaches the chord's length past
         // them, which holds the cut of a section no wider than its chord
         let [p0, p1] = p;
         let reach = self.rib_reach().max((p1 - p0).length());
-        let raw = Extent2d::from_bounds(
-            a.0.min(b.0) - reach,
-            a.1.min(b.1) - reach,
-            a.0.max(b.0) + reach,
-            a.1.max(b.1) + reach,
-        )
-        .ok_or(general)?;
+        let raw = Extent2d::spanning(a, b)
+            .and_then(|e| e.expanded(reach))
+            .ok_or(general)?;
         let plane = Surface::Plane(Plane::new(frame));
         self.cut_through_on(surface, &re, f, (&plane, raw), p, None, true, budget)
     }
@@ -12151,7 +12168,7 @@ impl Ctx<'_> {
                 {
                     self.closes_round(f, v, q, reach)?;
                 }
-                let Some(b) = bounds(&[start, end]).and_then(|b| padded(&b)) else {
+                let Some(b) = Extent2d::hull([start, end]).and_then(|b| padded(&b)) else {
                     return Ok(None);
                 };
                 *slot = end;
@@ -12242,7 +12259,7 @@ impl Ctx<'_> {
                 *slot = nearest_turn(&wide, foot.at, raw.mid());
             }
         }
-        let Some(over) = bounds(&[feet[0], feet[1]])
+        let Some(over) = Extent2d::hull([feet[0], feet[1]])
             .map(|b| b.union(raw))
             .and_then(|b| padded(&b))
             .map(|b| scx_surface::short_of_poles(fs, b))
@@ -15677,19 +15694,6 @@ fn cliff_face(body: &Brep, plan: &Plan, v: VertexId, supports: [FaceId; 2]) -> O
     found
 }
 
-/// The box of `points`.
-pub(crate) fn bounds(points: &[Point2]) -> Option<Extent2d> {
-    let (mut lo, mut hi) = (
-        Point2::new(f64::INFINITY, f64::INFINITY),
-        Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
-    );
-    for p in points {
-        lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
-        hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
-    }
-    Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y)
-}
-
 /// The net's box `re` (its `u` the spine parameter) for the cut of a Join on another link's
 /// section across a sharp side edge (rows `PF1613`, `PF1671`, [`EndAt::JoinCut`]): widened at
 /// its end `end` by the spread of the rails' ends along the spine. One rail ends at the box's
@@ -15910,10 +15914,10 @@ fn nears(
 
 /// `b` widened by [`PAD`] of each side (and a little where a side has no width).
 pub(crate) fn padded(b: &Extent2d) -> Option<Extent2d> {
-    let (x, y) = (b.x_interval(), b.y_interval());
-    let px = PAD * x.length() + 1e-6;
-    let py = PAD * y.length() + 1e-6;
-    Extent2d::from_bounds(x.min() - px, y.min() - py, x.max() + px, y.max() + py)
+    b.expanded_vec(Vec2::new(
+        PAD * b.x_length() + 1e-6,
+        PAD * b.y_length() + 1e-6,
+    ))
 }
 
 /// The round's uv over its rails: the rails' pcurves at their ends and middles, padded
@@ -15926,7 +15930,7 @@ fn round_box(surface: &Surface, rails: &[FaceRail; 2]) -> Option<Extent2d> {
             uv.push(r.on_blend().point(t));
         }
     }
-    bounds(&uv).and_then(|b| padded_in_period(surface, &b))
+    Extent2d::hull(uv).and_then(|b| padded_in_period(surface, &b))
 }
 
 /// A net round's box `re` ([`round_box`]) at a crest of rail `k`, cut back to what the round's
@@ -19312,7 +19316,7 @@ mod walk_tests {
             ] {
                 assert!((fs.point(at(u, 0.0)) - to).length() < 1e-9, "{u}");
             }
-            let face = bounds(&[at(-2.0, 0.0), at(-1.0, 1.0)]);
+            let face = Extent2d::hull([at(-2.0, 0.0), at(-1.0, 1.0)]);
             let (mut budget, stop) = (Budget::unlimited(), Stop::new());
             let way = walked(&fs, || face, Point3::ORIGIN, q, REACH, &mut budget, &stop);
             ways.push(way.unwrap());

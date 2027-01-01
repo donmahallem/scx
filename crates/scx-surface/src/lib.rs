@@ -289,7 +289,7 @@ pub use procedural::{
     offset_screwed, revolution_axis, revolution_twin, same_revolution, screw_line, turning,
 };
 pub use project::{ProjectError, Projected, drop_curve, project_curve};
-pub use read::{one_period, read_as, read_stated};
+pub use read::{one_period, read_as, read_stated, up_to_cut};
 pub use recognize::{
     Candidate, NormalSide, RecognizeKinds, Recognized, RepairedPole, RepairedSide, RevolvedShape,
     RuledShape, Rulings, SurfaceShape, Written, candidates, leans_from_quadric, normals_oppose,
@@ -308,7 +308,7 @@ pub use stand_in::{StandIn, StandInError};
 pub use surface::{IsoU, NormalBend, Surface, SurfaceJets, principal_mean_and_gap};
 pub use swept_quadric::{
     Crossing, RevolvedHalf, Swept, SweptCurve, SweptError, axis_offset, conic_centre, extruded,
-    parameter_of, revolved, revolved_halves,
+    parameter_of, revolved, revolved_apart, revolved_halves,
 };
 pub use tangent_field::{CurveEnd, TangentField, TangentFieldError};
 pub use to_nurbs::restricted_from;
