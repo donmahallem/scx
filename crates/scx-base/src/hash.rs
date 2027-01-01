@@ -309,7 +309,9 @@ mod tests {
         assert_eq!(big64, mix(&[2, 1 << 56, 2 << 56, 16]));
         assert_eq!(little32, mix(&[2, 1 | 2 << 32, 8]));
         assert_eq!(big32, mix(&[2, 1 << 24 | 2 << 56, 8]));
-        let here = FixedState.hash_one([1usize, 2]);
+        // and the target's own is the one of its width and byte order
+        let here = hash([1usize, 2].map(usize::to_ne_bytes).as_flattened());
+        assert_eq!(FixedState.hash_one([1usize, 2]), here);
         assert!([little64, big64, little32, big32].contains(&here));
     }
 
