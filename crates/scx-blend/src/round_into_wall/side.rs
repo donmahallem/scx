@@ -4,8 +4,9 @@
 //!
 //! Every step of a plan reads the face as one [`Side`]. The steps that need no run of feet are here: the columns of
 //! walls carried on as their own solids ([`cone_columns`]).
+//! What a run comes to, if it gets no column, is a [`Left`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::op::Cx;
 use scx_brep::{Brep, EdgeId, FaceId, VertexId};
@@ -16,13 +17,15 @@ use scx_planar::Segment;
 use scx_surface::{Plane, Surface};
 
 use super::{
-    ABOVE, Carried, Cones, Deep, Foot, Groups, REACH, RoundWall, Wall, WallColumn, blended,
-    carried_wall, ends, near_run, rect_of, standing, wall_of,
+    ABOVE, Carried, Cones, Deep, Foot, Groups, REACH, Reached, RoundWall, Wall, WallColumn,
+    blended, carried_wall, ends, near_run, rect_of, standing, wall_of,
 };
+use crate::BlendOptions;
 use crate::carry_on::concave_edge;
 use crate::fill_past_rim::frame_square_to;
+use crate::flat::Halt;
 use crate::insert::InsertError;
-use crate::opening::{self};
+use crate::opening::{self, Bound};
 use crate::past_opening::faces_of;
 
 /// How deep the blend of a pick is on a face of its edge.
@@ -32,14 +35,18 @@ pub(super) type ReachOf<'a> = dyn Fn(EdgeId, FaceId, &mut Cx<'_>) -> Result<Deep
 pub(super) struct Asked<'a> {
     pub(super) body: &'a Brep,
     pub(super) picked: &'a [EdgeId],
+    pub(super) opts: &'a BlendOptions,
     pub(super) size: f64,
     pub(super) carry: Cones,
     pub(super) stand: bool,
+    pub(super) judged: &'a [Reached],
     pub(super) reach: &'a ReachOf<'a>,
     /// The picks joined end to end, read where `stand`.
     pub(super) groups: &'a Groups,
     /// Where the picks end ([`pick_tips`]).
     pub(super) tips: &'a BTreeSet<VertexId>,
+    /// The document's.
+    pub(super) resolution: f64,
     /// That of the columns ([`WallColumn::tolerance`]).
     pub(super) tolerance: f64,
 }
@@ -264,8 +271,45 @@ pub(super) struct Side<'a> {
     pub(super) ground: Ground<'a>,
     /// The picks on the face.
     pub(super) on_face: Vec<EdgeId>,
+    /// The corners of the body's box.
+    pub(super) corners: [Point3; 8],
     /// How far along the face's outward normal a box below reaches to be past the body.
     pub(super) below: f64,
+}
+
+/// A run's column, and the run's pieces seen in the face's frame.
+pub(super) type PlannedRun = (WallColumn, Vec<Segment>);
+
+/// The box taken away below a run: its outline, how far it reaches, and the picks blended first because they stand
+/// over it ([`WallColumn::standing`]).
+pub(super) type Below = (Vec<Segment>, f64, Vec<EdgeId>);
+
+/// Where the blend of each pick that a foot ends comes to its end ([`super::ends_on`]), by the foot and the pick.
+pub(super) type Ended = BTreeMap<[EdgeId; 2], Option<(Bound, bool)>>;
+
+/// Why a run gets no column.
+pub(super) enum Left {
+    /// It is passed over.
+    Out,
+    /// It is passed over and its feet are noted, as a planned leaning run's are: an upright run that holds one
+    /// of them is passed over too.
+    Noted,
+    /// Where a blend ends isn't known, or can't be made: the whole plan is empty, whatever its other runs give.
+    NoRoute,
+    /// The plan ends with this.
+    Failed(InsertError),
+}
+
+impl From<InsertError> for Left {
+    fn from(e: InsertError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<Halt> for Left {
+    fn from(h: Halt) -> Self {
+        Self::Failed(h.into())
+    }
 }
 
 /// The columns of the walls `cones` carried on as their own solids.

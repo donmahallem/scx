@@ -119,8 +119,8 @@ mod run_into;
 mod side;
 mod standing;
 
-use leaning::{LeaningRuns, leaning_runs};
-use side::{Asked, Footing, Ground, Side, cone_columns, pick_tips};
+use leaning::{LeaningRun, LeaningRuns, leaning_column, leaning_runs};
+use side::{Asked, Footing, Ground, Left, Side, cone_columns, pick_tips};
 
 use crate::balance::noted;
 use crate::behind_front::{Behind, Fold, behind, end_of};
@@ -3244,12 +3244,15 @@ fn plan(
     let asked = Asked {
         body,
         picked,
+        opts,
         size,
         carry,
         stand,
+        judged,
         reach: &reach,
         groups: &groups,
         tips: &tips,
+        resolution,
         tolerance,
     };
     for &e in picked {
@@ -3286,6 +3289,7 @@ fn plan(
                 asked: &asked,
                 ground,
                 on_face,
+                corners,
                 below,
             };
             columns.extend(cone_columns(&side, &there.cones, cx)?);
@@ -3301,6 +3305,23 @@ fn plan(
                 beside_feet,
                 mut leant,
             } = leaning_runs(&side, &there, &found, &mut loops, cx)?;
+            for ((run, read), rounds) in carried {
+                let walls = run.iter().map(|&(g, _)| g);
+                let feet: Vec<EdgeId> = walls
+                    .chain(rounds.iter().flat_map(|r| r.feet.iter().copied()))
+                    .collect();
+                let on = LeaningRun { run, rounds, feet };
+                match leaning_column(&side, &there, (&on, read), &beside_feet, &mut loops, cx) {
+                    Ok(planned) => {
+                        leant.extend(&on.feet);
+                        boxed.push(planned);
+                    }
+                    Err(Left::Out) => {}
+                    Err(Left::Noted) => leant.extend(&on.feet),
+                    Err(Left::NoRoute) => return Ok(Vec::new()),
+                    Err(Left::Failed(e)) => return Err(e),
+                }
+            }
             let Side {
                 ground:
                     Ground {
@@ -3314,260 +3335,7 @@ fn plan(
                 on_face,
                 ..
             } = side;
-            let Footing {
-                feet,
-                walls,
-                slanted,
-                ..
-            } = there;
-            for ((run, read), rounds) in carried {
-                let walls = run.iter().map(|&(g, _)| g);
-                let feet: Vec<EdgeId> = walls
-                    .chain(rounds.iter().flat_map(|r| r.feet.iter().copied()))
-                    .collect();
-                if !run.iter().any(|foot| slanted.contains(foot)) {
-                    continue;
-                }
-                // walls that start where a pick ends and cover none of it hold nothing of its blend: carried
-                // on through the face they would hold nearly all of it (row PF8833)
-                if !judged.iter().any(|r| r.side == f && feet.contains(&r.foot))
-                    && crate::side_trim::past_the_ends(body, f, &feet, &on_face)
-                {
-                    continue;
-                }
-                if near_run(body, &feet, &on_face, cx)? > REACH * size {
-                    // (between the places read an arc could come nearer: a run with rounds is left out
-                    // only where it is proved to be that far)
-                    let mut budget = cx.budget();
-                    let far = if rounds.is_empty() {
-                        Ok(true)
-                    } else {
-                        proved_far(body, &feet, &on_face, REACH * size, &mut budget, cx)
-                    };
-                    cx.scratch.note_charged(budget.used());
-                    if far? {
-                        continue;
-                    }
-                }
-                let read = if read.is_some() {
-                    read
-                } else {
-                    let mut budget = cx.budget();
-                    let on = (up, &frame, size);
-                    let read = leaning_walls(body, &run, on, (&mut budget, cx.stop));
-                    cx.scratch.note_charged(budget.used());
-                    read?
-                };
-                let Some((mut walls, mut outline)) = read else {
-                    continue;
-                };
-                // a round between walls that stand on their half-spaces' union is not carried on
-                if !rounds.is_empty() && !walls.convex {
-                    leant.extend(&feet);
-                    continue;
-                }
-                walls.rounds.clone_from(&rounds);
-                // (a run that several picks meet keeps all its walls' planes hold, for a station of
-                // one pick bounds nothing beside another)
-                let mut here = judged
-                    .iter()
-                    .filter(|r| r.side == f && feet.contains(&r.foot));
-                if let ([_], Some(beside), None) = (on_face.as_slice(), here.next(), here.next()) {
-                    let of = (&*run, &*rounds);
-                    let mut budget = cx.budget();
-                    let read = covered_until(body, of, walls.convex, beside, &mut budget, cx);
-                    cx.scratch.note_charged(budget.used());
-                    match read? {
-                        Covered::ByWalls => {}
-                        Covered::To(station) => walls.until = Some(station),
-                        // it would give back too much, or too little
-                        Covered::Unread => {
-                            leant.extend(&feet);
-                            continue;
-                        }
-                    }
-                }
-                let mut budget = cx.budget();
-                let arcs = outline_rounds(body, &rounds, (&frame, GROW * size), &mut budget, cx);
-                cx.scratch.note_charged(budget.used());
-                let Some(arcs) = arcs? else {
-                    leant.extend(&feet);
-                    continue;
-                };
-                outline.extend(arcs);
-                let mut budget = cx.budget();
-                let read = feet_of_run(&feet, &beside_feet, &mut budget, cx.stop);
-                cx.scratch.note_charged(budget.used());
-                let (of_run, at_ends) = read?;
-                // one flat wall on one straight foot that ends several picks holds the blend of each on its
-                // whole plane, which it is then the only bound of (row PF13424)
-                let alone = feet.len() == 1 && walls.round.is_empty() && walls.until.is_none();
-                walls.holds_all = alone
-                    && matches!(at_ends.as_slice(), [(_, [_, p]), rest @ ..]
-                        if rest.iter().any(|(_, [_, q])| q != p));
-                let mut spanned = outline.clone();
-                for &q in &on_face {
-                    let part = (walls.holds_all && goes_round(&beside_feet, q)).then_some(&corners);
-                    let under = run
-                        .iter()
-                        .filter_map(|&at| carried_under(body, (q, part), at, up, size));
-                    spanned.extend(
-                        under.map(|[a, z]| Segment::line(seen(&frame, a), seen(&frame, z))),
-                    );
-                }
-                // a pick that ends on a round ends on no plane: on the run as a whole, or not here
-                let on_round = |i: usize| i >= run.len();
-                let ends_on_round = at_ends.iter().any(|&(i, _)| on_round(i));
-                if ends_on_round && !(walls.convex && opts.wall_foot == WallFoot::Stop) {
-                    leant.extend(&feet);
-                    continue;
-                }
-                // where each end's blend ends, and as far on as it stops on a front's plane there
-                let mut ended = BTreeMap::new();
-                if walls.convex {
-                    for &(_, [g, q]) in &at_ends {
-                        let deep = reach(q, f, cx)?;
-                        let at = ((f, natural), [g, q]);
-                        let set = (opts, resolution);
-                        let mut end =
-                            ends_on(body, at, &of_run, (deep, size), set, &mut loops, cx)?;
-                        if matches!(end, Some((_, true))) {
-                            let own = (deep.most(), size, up);
-                            match stop_plane(body, [g, q], own, corners, &frame) {
-                                Some(on) => spanned.extend(on),
-                                // not known how far it holds the blend: no route
-                                None => end = None,
-                            }
-                        }
-                        ended.insert([g, q], end);
-                    }
-                }
-                // (a round's foot that leads back bounds the blend with a part of its arc alone)
-                let whole = |&(i, at): &(usize, [EdgeId; 2])| {
-                    let end = ended.get(&at).and_then(Option::as_ref);
-                    !on_round(i) || matches!(end, Some((Bound::Across { until: None, .. }, _)))
-                };
-                if !at_ends.iter().all(whole) {
-                    leant.extend(&feet);
-                    continue;
-                }
-                let Some(rect_corners) = box_around(&spanned, GROW * size) else {
-                    continue;
-                };
-                let [c0, _, c2, _] = rect_corners;
-                let rect = outline_of(&rect_corners);
-                let off_face = || picked.iter().filter(|q| !on_face.contains(q));
-                // the picks its feet end, and how each runs on past there
-                let ends_there = at_ends.iter().map(|&(_, at)| at);
-                let on: Vec<RunOn> = ends_there
-                    .filter_map(|at| runs_on(body, at, tolerance))
-                    .collect();
-                // the box below is taken away to the part's end past a wall that ends a picked
-                // edge, as the loops' (below; row PF6593), not where a pick stands over that
-                let far = run_on(&rect_corners, corners, &on, GROW * size, &frame);
-                let [f0, _, f2, _] = far;
-                let over_far = Over::Box([f0, f2]);
-                let nothing_over =
-                    lowest_pick(body, off_face(), &frame, over_far, tolerance, cx)?.is_none();
-                // it holds walls only, as the loops': up to two sizes short of the lowest
-                // picked edge over it, none where that leaves nothing
-                let (below_outline, below, standing) = if nothing_over {
-                    (outline_of(&far), below, Vec::new())
-                } else {
-                    let over = Over::Box([c0, c2]);
-                    let (below, on) =
-                        match lowest_pick(body, off_face(), &frame, over, tolerance, cx)? {
-                            None => (below, Vec::new()),
-                            Some(lowest) if lowest - 2.0 * size > tolerance => {
-                                (below.min(lowest - 2.0 * size), Vec::new())
-                            }
-                            Some(_) => {
-                                let off = ([clear.as_slice(), &held], &groups);
-                                let on =
-                                    all_standing(body, off, &on_face, &frame, over, tolerance, cx)?;
-                                match on {
-                                    Some(on) => (below, on),
-                                    None => continue,
-                                }
-                            }
-                        };
-                    (rect.clone(), below, on)
-                };
-                // the walls of the run that end a picked edge of the face
-                let mut ends = Vec::new();
-                for &(i, [g, q]) in &at_ends {
-                    let wall = walls.walls.get(i).copied();
-                    if wall.is_none() && !on_round(i) {
-                        continue;
-                    }
-                    let Some(on) = runs_on(body, [g, q], tolerance) else {
-                        continue;
-                    };
-                    let past = run_on(&rect_corners, corners, &[on], GROW * size, &frame);
-                    let past = (past != rect_corners).then(|| outline_of(&past));
-                    let Some(end) = EndWall::new(body, [g, q], (rect.clone(), past)) else {
-                        continue;
-                    };
-                    let mut others = Vec::new();
-                    let mut beside_it = Vec::new();
-                    let mut ran = Some(0.0);
-                    let mut on_plane = false;
-                    // (walls that stand on their half-spaces' union hold all past the
-                    // end's own plane)
-                    if walls.convex {
-                        match ended.remove(&[g, q]).flatten().map(|(end, _)| end) {
-                            // (flat walls: their feet are straight, and none leads back)
-                            Some(Bound::Across { until: Some(_), .. }) => {
-                                return Ok(Vec::new());
-                            }
-                            Some(Bound::Across { feet: by, past, .. }) => {
-                                ran = past;
-                                let rest = feet.iter().zip(&walls.walls).enumerate();
-                                let by: BTreeSet<EdgeId> = by.into_iter().collect();
-                                others.extend(
-                                    rest.filter(|&(j, (e, _))| j != i && by.contains(e))
-                                        .map(|(_, (_, &w))| w),
-                                );
-                                beside_it.extend(
-                                    rounds
-                                        .iter()
-                                        .filter(|r| r.feet.iter().any(|g| by.contains(g)))
-                                        .cloned(),
-                                );
-                            }
-                            Some(Bound::Around) => on_plane = true,
-                            // not known where the blend ends: no route, not one that
-                            // gives all of it back
-                            None => return Ok(Vec::new()),
-                        }
-                    }
-                    ends.push(EndWall {
-                        plane: wall,
-                        others,
-                        rounds: beside_it,
-                        ran,
-                        on_plane,
-                        ..end
-                    });
-                }
-                leant.extend(&feet);
-                let column = WallColumn {
-                    frame,
-                    outer: rect,
-                    holes: Vec::new(),
-                    below,
-                    above: ABOVE * size,
-                    below_outline,
-                    tolerance,
-                    face: f,
-                    feet,
-                    ends,
-                    carried: None,
-                    leaning: Some(walls),
-                    standing,
-                };
-                boxed.push((column, outline));
-            }
+            let Footing { feet, walls, .. } = there;
             // the picked edges whose ends' walls are planned, both ends together: the box below
             // takes both walls away, so one left out would be cut under (row PF6593). Where the
             // face closes to a point at either end (a wall's foot meets the edge at an acute
