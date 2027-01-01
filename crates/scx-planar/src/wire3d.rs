@@ -561,6 +561,9 @@ fn add_cycle_planes(edges: &[Edge3], pts: &[Point3], candidates: &mut Vec<Candid
         if let Some(l) = near.get_mut(e.b) {
             l.push(e.a);
         }
+        // Not `union_find::join`, which keeps the lower root: here the second node's root wins, and
+        // that is to stay. The roots set the order of the pieces, and the first of two pieces in one
+        // plane gives the plane its origin, the one a profile gets. Saved sketches hang on it.
         let (ra, rb) = (
             union_find::root(&mut parent, e.a),
             union_find::root(&mut parent, e.b),
