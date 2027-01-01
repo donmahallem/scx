@@ -18,10 +18,11 @@ use core::f64::consts::{FRAC_PI_2, PI};
 use scx_brep::op::PlainCx;
 
 use scx_brep::op::Scratch;
-use scx_brep::{Brep, Document};
+use scx_brep::{Brep, Document, FaceId};
 use scx_check::{Scope, Undecided, Why};
 use scx_make::loft::{
-    ApexFaces, HullFaces, LoftError, LoftRefusal, Section, loft_hull, loft_hull_to_point,
+    ApexFaces, HullFaces, Loft, LoftError, LoftRefusal, LoftRules, Section, loft, loft_hull,
+    loft_hull_to_point,
 };
 use scx_make::{Made, MakeError};
 use scx_mass::{Mass, MassSpec, RelAccuracy, mass};
@@ -354,11 +355,11 @@ fn assert_clean(b: &Brep, what: &str) {
     assert!(found.is_clean(), "{what}: {found:?}");
 }
 
-/// As [`assert_clean`], for a part of 10 m, but for two walls within 1e-7 rad of one plane that the
-/// check can't decide.
+/// As [`assert_clean`], for a part of 10 m with its walls cut in two, but for two walls within 1e-7
+/// rad of one plane that the check can't decide.
 ///
 /// Their corners are rounded at 1e-12 there, so the line in which their planes meet can stand up to
-/// 7e-4 off the edge they share, all along it, and the check's search for a crossing runs to its own
+/// 1e-4 off the edge they share, all along it, and the check's search for a crossing runs to its own
 /// limit. That goes for the same corners given to `polyhedron` as well: about one in twenty.
 #[track_caller]
 fn assert_nothing_found(b: &Brep, what: &str) {
@@ -388,10 +389,18 @@ fn limit(reach: f64) -> f64 {
     Document::default().resolution().zone().mm() / reach.max(1.0)
 }
 
+/// How far the corners of the wall between two sides `side` long stand off its plane, where one is
+/// turned by `by` from the other: by a quarter of what the side's end moves, two to one side and
+/// two to the other.
+fn stand_off(side: f64, by: f64) -> f64 {
+    side * by.abs() / 4.0
+}
+
 /// Two equal squares, the upper one turned by next to nothing. Under the limit their sides were
 /// taken for parallel, and the walls' planes missed a corner by up to 1.4 times the resolution,
-/// where the writer takes half of it. Four walls where it is less, and eight triangles where it is
-/// more: in several directions, both ways, and for parts of 0.1 mm, 20 mm and 10 m.
+/// where the writer takes half of it. Four walls where a plane takes the corners within the
+/// resolution, and eight triangles past it: in several directions, both ways, and for parts of
+/// 0.1 mm, 20 mm and 10 m.
 #[test]
 fn squares_turned_by_next_to_nothing_are_built() {
     for (half, h) in [(0.05, 0.05), (10.0, 10.0), (5000.0, 5000.0)] {
@@ -399,11 +408,11 @@ fn squares_turned_by_next_to_nothing_are_built() {
         let eps = limit(half * 2f64.sqrt());
         let mut cases: Vec<(f64, f64)> = Vec::new();
         for decade in [1e-9, 1e-8, 1e-7, 1e-6, 1e-5] {
-            cases.extend([1.0, 2.0, 5.0].map(|m| (0.3, m * decade)));
+            cases.extend([1.0, 3.0, 5.0].map(|m| (0.3, m * decade)));
         }
-        cases.push((0.3, 1e-4));
+        cases.extend([(0.3, 1e-4), (0.3, 1e-3)]);
         for along in [0.0, 0.7, 2.9] {
-            cases.extend([0.3, 0.4, 0.5, 0.7, 0.9, 1.0, 1.1, 2.0].map(|m| (along, m * eps)));
+            cases.extend([0.3, 0.7, 0.9, 1.0, 1.1, 2.0, 2.8, 2.9].map(|m| (along, m * eps)));
         }
         for (along, by) in cases {
             for by in [by, -by] {
@@ -411,21 +420,121 @@ fn squares_turned_by_next_to_nothing_are_built() {
                 let (a, b) = (turned(&p, along), turned(&p, along + by));
                 let m = hull(polygon(&a), 0.0, polygon(&b), h);
                 let m = m.unwrap_or_else(|e| panic!("{what}: {e}"));
-                if half < 1000.0 {
-                    assert_clean(&m.body, &what);
+                let want = if stand_off(2.0 * half, by) < 1e-5 {
+                    4
                 } else {
+                    8
+                };
+                if half > 1000.0 && want == 8 {
                     assert_nothing_found(&m.body, &what);
+                } else {
+                    assert_clean(&m.body, &what);
                 }
                 assert_volume(&m.body, exact(&a, &b, 0.0, h), &what);
-                // By the limit of the turn, and by half the resolution at the side's end.
-                let over = (by.abs() / eps).max(2.0 * half * by.abs() / 0.5e-5);
-                let walls = m.faces.walls.len();
-                if over < 0.99 {
-                    assert_eq!(walls, 4, "{what}");
-                } else if over > 1.01 {
-                    assert_eq!(walls, 8, "{what}");
-                } else {
-                    assert!(walls >= 4, "{what}");
+                assert_eq!(m.faces.walls.len(), want, "{what}");
+            }
+        }
+    }
+}
+
+/// The wall between two sides is one face up to the resolution and two past it, to a thousandth,
+/// for a square and for a long side over a short one. Each of its edges records how far it stands
+/// off the plane: half the distance between the wall's two diagonals, which the plane is between.
+#[test]
+fn a_wall_is_one_face_up_to_the_resolution_and_records_its_gap() {
+    let resolution = limit(1.0);
+    let rectangle = |x: f64, y: f64| vec![[-x, -y], [x, -y], [x, y], [-x, y]];
+    let cases = [
+        // The longest side and the one over it, and the turn at which the wall between them is at
+        // the resolution: for sides `l` and `m` it stands off by `l m turn / (2 (l + m))`.
+        (corners(10.0), corners(10.0), 20.0, 20.0),
+        (rectangle(50.0, 2.0), rectangle(50.0, 2.0), 100.0, 100.0),
+        (rectangle(50.0, 2.0), rectangle(5.0, 2.0), 100.0, 10.0),
+    ];
+    for (p, q, l, m) in cases {
+        let last = resolution * 2.0 * (l + m) / (l * m);
+        for along in [0.0, 0.7] {
+            for part in [0.0, 1e-3, 0.3, 0.6, 0.999, 1.001] {
+                for by in [part * last, -part * last] {
+                    let what = format!("{l} over {m} at {along}, {part} of the limit");
+                    let (a, b) = (turned(&p, along), turned(&q, along + by));
+                    let body = hull(polygon(&a), 0.0, polygon(&b), 10.0);
+                    let made = body.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_clean(&made.body, &what);
+                    // The two long walls; the short ones are in one plane for longer.
+                    let long = if l == 20.0 { 4 } else { 2 };
+                    let want = if part < 1.0 { 4 } else { 4 + long };
+                    assert_eq!(made.faces.walls.len(), want, "{what}");
+                    if part > 1.0 {
+                        continue;
+                    }
+                    let low: Vec<Point3> = a.iter().map(|c| Point3::new(c[0], c[1], 0.0)).collect();
+                    let high: Vec<Point3> =
+                        b.iter().map(|c| Point3::new(c[0], c[1], 10.0)).collect();
+                    for &f in &made.faces.walls {
+                        let uses = || {
+                            made.body
+                                .face(f)
+                                .unwrap()
+                                .loops()
+                                .flat_map(scx_brep::Loop::uses)
+                        };
+                        let on = |c: &Point3| {
+                            uses().any(|u| [u.start(), u.end()].iter().any(|v| v.point() == *c))
+                        };
+                        let k = (0..4)
+                            .find(|&k| on(&low[k]) && on(&low[(k + 1) % 4]))
+                            .unwrap();
+                        let next = (k + 1) % 4;
+                        let (d, e) = (high[next] - low[k], high[k] - low[next]);
+                        let apart = (low[next] - low[k]).dot(d.cross(e)) / d.cross(e).length();
+                        let off = apart.abs() / 2.0;
+                        for u in uses() {
+                            let gap = u.bound().map_or(0.0, |b| b.acc.length().mm());
+                            assert!((gap - off).abs() < 1e-12, "{what}: {gap:e}, not {off:e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The hull of two squares and the loft through them have the same walls: as many, on the same
+/// planes.
+#[test]
+fn a_hull_has_the_walls_of_the_loft() {
+    let p = corners(10.0);
+    for along in [0.0, 0.7] {
+        for by in [0.0, 1e-9, 3e-7, 7e-7, 1.5e-6, 1.99e-6] {
+            for by in [by, -by] {
+                let sections = [(0.0, along), (10.0, along + by)]
+                    .map(|(z, to)| Section::new(level(z), polygon(&turned(&p, to))));
+                let doc = Document::default();
+                let hull = loft_hull(&sections, &mut PlainCx::new().cx(&doc)).unwrap();
+                let loft = loft(
+                    &sections,
+                    &Loft::new(LoftRules::for_new_loft()),
+                    &mut PlainCx::new().cx(&doc),
+                )
+                .unwrap();
+                let walls = |b: &Brep, faces: &[FaceId]| -> Vec<(Point3, Vec3)> {
+                    let plane = |f: &FaceId| match b.face(*f).unwrap().surface() {
+                        Surface::Plane(p) => (p.frame().origin(), p.frame().z().as_vec()),
+                        other => panic!("a wall on {other:?}"),
+                    };
+                    faces.iter().map(plane).collect()
+                };
+                let (ours, theirs) = (
+                    walls(&hull.body, &hull.faces.walls),
+                    walls(&loft.body, &loft.faces.walls),
+                );
+                assert_eq!(ours.len(), theirs.len(), "{along}, {by:e}");
+                for (o, n) in ours {
+                    let same = |(p, m): &(Point3, Vec3)| {
+                        (n - *m).length() < 1e-14 && (*p - o).dot(n).abs() < 1e-13
+                    };
+                    assert!(theirs.iter().any(same), "{along}, {by:e}: {o:?} {n:?}");
                 }
             }
         }
@@ -440,7 +549,7 @@ fn a_wall_cut_in_two_folds_outward() {
         let p = corners(half);
         let eps = limit(half * 2f64.sqrt());
         for along in [0.0, 0.3, 0.7, 2.9] {
-            for by in [0.6, 0.9, -0.6, -0.9].map(|m| m * eps) {
+            for by in [2.9, 4.0, -2.9, -4.0].map(|m| m * eps) {
                 let (a, b) = (turned(&p, along), turned(&p, along + by));
                 let m = hull(polygon(&a), 0.0, polygon(&b), h);
                 let m = m.unwrap_or_else(|e| panic!("{half} at {along}, {by:e}: {e}"));
@@ -509,7 +618,7 @@ fn squares_turned_by_the_limit_itself_are_built() {
                 let m = hull(polygon(&a), 0.0, polygon(&b), 10.0);
                 let m = m.unwrap_or_else(|e| panic!("{along}, {by:e}: {e}"));
                 assert_valid(&m.body);
-                assert_eq!(m.faces.walls.len(), 8, "{along}, {by:e}");
+                assert_eq!(m.faces.walls.len(), 4, "{along}, {by:e}");
             }
         }
     }
@@ -594,8 +703,8 @@ fn rounded(core: &[[f64; 2]], r: f64, arc_first: bool) -> Vec<Segment> {
 
 /// Arcs beside the sides. Turned by more than the limit, each arc was cut by the other section's
 /// sides into a piece shorter than the resolution, which is no edge: for a radius of 0.1 up to a
-/// turn of 1e-4. The walls are two triangles a side and one cone a corner; where the piece is
-/// longer than that, it has a wall of its own.
+/// turn of 1e-4. The walls are one a side, or two triangles past the limit, and one cone a
+/// corner; where the piece is longer than that, it has a wall of its own.
 #[test]
 fn rounded_squares_turned_by_next_to_nothing_are_built() {
     for r in [0.1, 3.0] {
@@ -612,9 +721,8 @@ fn rounded_squares_turned_by_next_to_nothing_are_built() {
                     let m = hull(a, 0.0, b, 10.0).unwrap_or_else(|e| panic!("{what}: {e}"));
                     assert_valid(&m.body);
                     assert_volume(&m.body, exact(&p, &q, r, 10.0), &what);
-                    // Each side's end leaves the plane by this much.
-                    let off = 2.0 * (10.0 - r) * by.abs();
-                    let want = match (off < 0.5e-5, r * by.abs() < 1e-5) {
+                    let reach = (10.0 - r) * 2f64.sqrt() + r;
+                    let want = match (by.abs() < limit(reach), r * by.abs() < 1e-5) {
                         (true, _) => 8,
                         (_, true) => 12,
                         _ => 16,
@@ -623,6 +731,21 @@ fn rounded_squares_turned_by_next_to_nothing_are_built() {
                 }
             }
         }
+    }
+}
+
+/// Rounded squares of 10 m, turned by a little less than the limit and by a little more: one wall
+/// a side and two triangles. One plane past the limit would meet the arc's wall beside it again some
+/// 0.1 from their edge, and the full check can't decide that.
+#[test]
+fn rounded_squares_of_10_m_are_clean_on_both_sides_of_the_limit() {
+    let (core, r) = (corners(3500.0), 1500.0);
+    let eps = limit(3500.0 * 2f64.sqrt() + r);
+    for (by, want) in [(0.9 * eps, 8), (1.5 * eps, 12)] {
+        let (p, q) = (turned(&core, 0.28), turned(&core, 0.28 + by));
+        let m = hull(rounded(&p, r, false), 0.0, rounded(&q, r, false), 5000.0).unwrap();
+        assert_clean(&m.body, &format!("turned by {by:e}"));
+        assert_eq!(m.faces.walls.len(), want, "turned by {by:e}");
     }
 }
 

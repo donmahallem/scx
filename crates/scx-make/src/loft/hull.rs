@@ -9,8 +9,11 @@
 //!
 //! - **a side of either section** at an angle is a flat wall: a trapezoid when the other
 //!   section has a side there too (the two are parallel), else a triangle to the other's
-//!   corner or arc point. Two sides turned from each other by next to nothing are one wall only
-//!   where its plane takes all four corners, and two triangles where it doesn't;
+//!   corner or arc point. Two sides turned from each other by next to nothing are one wall too,
+//!   where its four corners are within the resolution of one plane: the wall, its plane and the
+//!   gap recorded on its edges are those of [`loft`](super::loft), which makes a
+//!   [`polyhedron`](crate::polyhedron) there. Past the resolution they are two triangles, and
+//!   beside an arc's wall from a turn of the resolution over the sections' reach on;
 //! - **an arc of either section** over an interval of angles is a ruled wall to the other's
 //!   corner (an oblique cone, its apex the corner) or to its arc over the same angles (a
 //!   cone or cylinder through two parallel circles);
@@ -44,23 +47,25 @@ use core::f64::consts::{FRAC_PI_2, PI, TAU};
 use scx_brep::op::Cx;
 use std::sync::Arc;
 
-use scx_brep::{Document, EdgeId, EdgeUse, FaceId, LoopRecord, UseGeom, VertexId};
+use scx_brep::{EdgeId, EdgeUse, FaceId, LoopRecord, UseGeom, VertexId};
 use scx_curve::{Curve, Curve2, Line, Line2};
+use scx_num::cert::Proofs;
+use scx_num::extent1d::Extent1d;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
-use scx_num::units::Resolution;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{KnotVector, NurbsCurve};
 use scx_nurbs_surface::{Net, NurbsSurface};
-use scx_surface::{Plane, Surface, pcurve_of};
+use scx_surface::{Plane, Surface};
 
 use super::error::{LoftDefect, LoftError, LoftRefusal};
 use super::section::{Kept, Piece, Section, area_centroid, closed, pieces_in};
 use crate::Made;
-use crate::assembly::{Assembly, unit};
+use crate::assembly::Assembly;
 use crate::error::{Defect, MakeError};
 use crate::face_nurbs::face_surface;
+use crate::polyhedron::RingPlane;
 
 /// The faces of a [`loft_hull`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,14 +140,13 @@ pub fn loft_hull(sections: &[Section; 2], cx: &mut Cx<'_>) -> Result<Made<HullFa
     let upper: Vec<Piece> = own.iter().map(|p| p.shifted(shift)).collect();
     let reach = lower.iter().chain(&upper).map(radius).fold(1.0, f64::max);
     // Two normal directions closer than this are one: a point no farther out than the reach
-    // moves by less than the resolution between them. A side can be twice the reach long, so
-    // whether two sides are one wall is asked of its plane (`Wall::is_one_plane`).
+    // moves by less than the resolution between them.
     let eps = res / reach;
     let lo = Support::new(0, &ccw(lower), eps)?;
     let hi = Support::new(1, &ccw(upper), eps)?;
     let place = Place { o, a, s, n, h };
-    let walls = walls(&lo, &hi, eps, &place, doc.resolution())?;
-    let built = build(&walls, &place, *doc)?;
+    let walls = walls(&lo, &hi, eps, &place, res);
+    let built = build(&walls, &place, cx)?;
     let end = built
         .end
         .ok_or(MakeError::Loft(LoftError::Defect(LoftDefect::Matching)))?;
@@ -213,8 +217,8 @@ pub fn loft_hull_to_point(
         n,
         h: rise.abs(),
     };
-    let walls = walls(&lo, &hi, eps, &place, doc.resolution())?;
-    let built = build(&walls, &place, *doc)?;
+    let walls = walls(&lo, &hi, eps, &place, res);
+    let built = build(&walls, &place, cx)?;
     Ok(Made {
         body: built.body,
         faces: ApexFaces {
@@ -688,76 +692,69 @@ impl Wall {
         !matches!(self.lower, Part::Arc { .. }) && !matches!(self.upper, Part::Arc { .. })
     }
 
-    /// The plane of a flat wall: along its side (the first section's where both have one), and
-    /// across to where the wall starts on the second section.
+    /// The plane of a flat wall. With one side it is through that and the other section's point;
+    /// with two it is the one its four corners are held to.
     fn plane(&self, place: &Place) -> Result<Plane, MakeError> {
-        let along = match (self.lower, self.upper) {
-            (Part::Side(p, q), _) | (_, Part::Side(p, q)) => place.dir(q - p),
+        let none = || MakeError::Defect(Defect::PlaneFrame);
+        let start = place.world(self.lower.start(), false);
+        let frame = match (self.lower, self.upper) {
+            (Part::Side(p, q), Part::Side(..)) => {
+                let held = self.held(place).ok_or_else(none)?;
+                Frame::new(held.origin, held.normal, place.dir(q - p))
+            }
+            (Part::Side(p, q), _) | (_, Part::Side(p, q)) => {
+                let along = place.dir(q - p);
+                let across = place.world(self.upper.start(), true) - start;
+                Frame::new(start, along.cross(across), along)
+            }
             _ => return Err(LoftError::Defect(LoftDefect::Matching).into()),
         };
-        let start = place.world(self.lower.start(), false);
-        let across = place.world(self.upper.start(), true) - start;
-        Frame::new(start, along.cross(across), along)
-            .map(Plane::new)
-            .ok_or(MakeError::Defect(Defect::PlaneFrame))
+        frame.map(Plane::new).ok_or_else(none)
     }
 
-    /// Whether the plane of a wall with two sides takes its fourth corner, where the other three
-    /// are in it: asked of the writer of the curves on a plane, by the two edges that end there.
-    /// It takes a curve within half the resolution (`Resolution::approx`) and records the gap.
-    fn is_one_plane(&self, place: &Place, res: Resolution) -> Result<bool, MakeError> {
-        let plane = Surface::Plane(self.plane(place)?);
-        let corner = place.world(self.upper.end(), true);
-        for from in [
-            place.world(self.upper.start(), true),
+    /// The plane the four corners of a wall with two sides are held to.
+    fn held(&self, place: &Place) -> Option<RingPlane> {
+        let ring = [
+            place.world(self.lower.start(), false),
             place.world(self.lower.end(), false),
-        ] {
-            if pcurve_of(&chord(from, corner)?, &plane, unit()?, res).is_err() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            place.world(self.upper.end(), true),
+            place.world(self.upper.start(), true),
+        ];
+        RingPlane::of(ring.into_iter(), place.world(self.lower.start(), false))
+    }
+
+    /// This triangle and the `next` one as one wall, and the turn between their sides; `None`
+    /// where they aren't two triangles on a side of each section.
+    fn with(&self, next: &Self) -> Option<(Self, f64)> {
+        let ((l @ Part::Side(..), Part::Point(_), Part::Point(_), u @ Part::Side(..))
+        | (Part::Point(_), u @ Part::Side(..), l @ Part::Side(..), Part::Point(_))) =
+            (self.lower, self.upper, next.lower, next.upper)
+        else {
+            return None;
+        };
+        let (d, e) = (l.end() - l.start(), u.end() - u.start());
+        let turn = fmath::atan2(d.cross(e), d.dot(e)).abs();
+        let one = Self { lower: l, upper: u };
+        Some((one, turn))
     }
 }
 
 /// The walls, counter-clockwise round the normal.
-///
-/// Two sides at one station that one plane doesn't take are two triangles, as at two stations:
-/// first the side whose normal comes first, to the other's start, then the other.
-fn walls(
-    lo: &Support,
-    hi: &Support,
-    eps: f64,
-    place: &Place,
-    res: Resolution,
-) -> Result<Vec<Wall>, MakeError> {
+fn walls(lo: &Support, hi: &Support, eps: f64, place: &Place, zone: f64) -> Vec<Wall> {
     let Stations { at, starts } = Stations::new(lo, hi, eps);
     let [below, above] = starts;
-    let zone = res.zone().mm();
     let below = lo.stretches(&below, &at, zone);
     let above = hi.stretches(&above, &at, zone);
     let mut out = Vec::with_capacity(2 * at.len());
     for (a, b) in below.iter().zip(&above) {
+        // Two sides at one station are in one plane to half the resolution: no side is longer
+        // than twice the reach, and the corners stand off by a quarter of side times turn.
         let wall = Wall {
             lower: a.at,
             upper: b.at,
         };
-        match (a.at, b.at) {
-            (Part::Side(p, q), Part::Side(u, v)) if !wall.is_one_plane(place, res)? => {
-                if (q - p).cross(v - u) < 0.0 {
-                    let lower = Part::Point(p);
-                    out.push(Wall { lower, ..wall });
-                    let upper = Part::Point(v);
-                    out.push(Wall { upper, ..wall });
-                } else {
-                    let upper = Part::Point(u);
-                    out.push(Wall { upper, ..wall });
-                    let lower = Part::Point(q);
-                    out.push(Wall { lower, ..wall });
-                }
-            }
-            (Part::Point(_), Part::Point(_)) => {}
-            _ => out.push(wall),
+        if !(a.at.is_point() && b.at.is_point()) {
+            out.push(wall);
         }
         let on = Wall {
             lower: a.on,
@@ -767,7 +764,41 @@ fn walls(
             out.push(on);
         }
     }
-    Ok(out)
+    joined(&out, place, zone)
+}
+
+/// The `walls` with two triangles side by side made one wall where a plane takes its corners
+/// within `zone`. Of a side between two others, with the one that turns less from it.
+///
+/// Not beside a ruled wall. That one is tangent to the sides, so a plane that stands off their common
+/// edge by `d` meets it again at the root of `2 r d` from there, far past the zone for a large arc.
+fn joined(walls: &[Wall], place: &Place, zone: f64) -> Vec<Wall> {
+    let count = walls.len();
+    let flat = |j: usize| walls.get(j % count).is_some_and(Wall::flat);
+    let pairs = walls.iter().zip(walls.iter().cycle().skip(1)).enumerate();
+    let mut pairs: Vec<(f64, usize, Wall)> = pairs
+        .filter(|(j, _)| flat(j + count - 1) && flat(j + 2))
+        .filter_map(|(j, (wall, next))| {
+            let (one, turn) = wall.with(next)?;
+            (one.held(place)?.off <= zone).then_some((turn, j, one))
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<Option<Wall>> = walls.iter().copied().map(Some).collect();
+    let mut free = vec![true; count];
+    for (_, j, one) in pairs {
+        let next = (j + 1) % count;
+        if free.get(j) != Some(&true) || free.get(next) != Some(&true) {
+            continue;
+        }
+        for (k, wall) in [(j, Some(one)), (next, None)] {
+            if let (Some(slot), Some(free)) = (out.get_mut(k), free.get_mut(k)) {
+                *slot = wall;
+                *free = false;
+            }
+        }
+    }
+    out.into_iter().flatten().collect()
 }
 
 /// Where the sections lie: the first's origin, the shared axes and the rise `h` along `n`.
@@ -792,12 +823,6 @@ impl Place {
 
 fn xyz(p: Point3) -> [f64; 3] {
     [p.x, p.y, p.z]
-}
-
-/// The straight edge's curve from `p` to `q`, over [`unit`].
-fn chord(p: Point3, q: Point3) -> Result<Curve, MakeError> {
-    let line = Line::new(p, q - p).map_err(|e| MakeError::Defect(Defect::Curve(e)))?;
-    Ok(Curve::Line(line))
 }
 
 /// The rational quadratic of a part over the angles of its wall's arc: knots, weights, and
@@ -865,7 +890,8 @@ struct Built {
 }
 
 /// The body of `walls` between the two caps (one, when the second section is a point).
-fn build(walls: &[Wall], place: &Place, doc: Document) -> Result<Built, MakeError> {
+fn build(walls: &[Wall], place: &Place, cx: &mut Cx<'_>) -> Result<Built, MakeError> {
+    let doc = *cx.doc;
     let count = walls.len();
     let bad = || MakeError::from(LoftError::Defect(LoftDefect::Matching));
     if count == 0 {
@@ -916,9 +942,10 @@ fn build(walls: &[Wall], place: &Place, doc: Document) -> Result<Built, MakeErro
             .flatten()
             .ok_or_else(bad)
     };
-    let unit = unit()?;
+    let unit = Extent1d::new(0.0, 1.0).ok_or(MakeError::Defect(Defect::Interval))?;
     let straight = |asm: &mut Assembly<'_>, p: Point3, q: Point3, ends: [VertexId; 2]| {
-        asm.edge(chord(p, q)?, unit, ends)
+        let line = Line::new(p, q - p).map_err(|e| MakeError::Defect(Defect::Curve(e)))?;
+        asm.edge(Curve::Line(line), unit, ends)
     };
     let mut rulings: Vec<EdgeId> = Vec::with_capacity(count);
     for j in 0..count {
@@ -971,6 +998,7 @@ fn build(walls: &[Wall], place: &Place, doc: Document) -> Result<Built, MakeErro
     }
     let rim = |side: usize, j: usize| rims.get(side).and_then(|l| l.get(j)).copied().flatten();
     let mut faces = Vec::with_capacity(count);
+    let mut budget = cx.budget();
     for j in 0..count {
         let w = wall(j)?;
         let face = match nets.get(j).and_then(Option::as_ref) {
@@ -984,7 +1012,15 @@ fn build(walls: &[Wall], place: &Place, doc: Document) -> Result<Built, MakeErro
                     lp.push((e, Sense::Reversed));
                 }
                 lp.push((ruling(j)?, Sense::Reversed));
-                asm.face(Surface::Plane(w.plane(place)?), &[lp])?
+                // An edge more than half the resolution off the plane has no exact pcurve there.
+                asm.face_fitted(
+                    Surface::Plane(w.plane(place)?),
+                    &[lp],
+                    &[],
+                    Proofs::Prove,
+                    &mut budget,
+                    cx.stop,
+                )?
             }
             Some(r) => {
                 let [low, high] = &r.points;
@@ -1039,6 +1075,7 @@ fn build(walls: &[Wall], place: &Place, doc: Document) -> Result<Built, MakeErro
         };
         faces.push(face);
     }
+    cx.scratch.note_charged(budget.used());
     let cap = |up: bool, z: Vec3| {
         let o = place.world(Point2::new(0.0, 0.0), up);
         Frame::new(o, z, place.a)
