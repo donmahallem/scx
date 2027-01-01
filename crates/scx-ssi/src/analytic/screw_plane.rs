@@ -41,7 +41,8 @@
 //! across its rim). The net turns each row about the screw's axis on exact arcs, so its point
 //! at `(t, v)` stands as far from the axis as the profile's point `P(v)` does; for a profile
 //! line in a half plane through the axis that distance is affine in `s`,
-//! `rho(s) = rho_o + s (rho_d - rho_o)`. A cone on the same axis, radius `r + k h` at the
+//! `rho(s) = rho_m + (s - s_m) beta`, measured at the middle `s_m` of the window asked for, which
+//! is off the axis where the rows or the line's origin may not be. A cone on the same axis, radius `r + k h` at the
 //! height `h` along its axis, is the line `rho = r + k h` in that half plane, and
 //! `f = (rho - r - k h) / sqrt(1 + k^2)` is the signed distance from it there. The height is
 //! `w h = z . X_h - w (z . o)` on the net, so `w f` is affine in `s` with quadratic
@@ -55,7 +56,7 @@
 //! to the axis, and a wedge's two half planes through the axis, each linear in the point as
 //! the plane's sides are: both for a wedge of less than half a turn, either for a wider one), and the profile's distance from the
 //! axis stays above nought; a profile line off the half plane adds its bound on the bend of
-//! `rho` (`s^2 |b_perp|^2 / 2 rho`) to each curve's deviation, and the axes' miss twice. A
+//! `rho` (`(s - s_m)^2 |b_perp|^2 / 2 rho`) to each curve's deviation, and the axes' miss twice. A
 //! whole ruling on the cone (a flank of the cone's own slope) goes the general way. The cone's
 //! pcurve is not given (its `u` is no rational function of the point): the curve only, as the
 //! cylinder's helices (`screw.rs`).
@@ -159,6 +160,16 @@ impl Ruled {
     pub(super) fn reach_between(&self, s: [f64; 2], cutter: f64) -> f64 {
         let (_, along) = self.across();
         self.farthest(cutter) + (s[0].abs().max(s[1].abs()) * along.length())
+    }
+
+    /// As [`Self::reach_between`], of the part between the places `s` alone: what is worked out
+    /// from that part's own two rows is this large, however far the wall runs on.
+    pub(super) fn reach_within(&self, s: [f64; 2], cutter: f64) -> f64 {
+        let (o, along) = self.across();
+        s.iter()
+            .map(|&s| (o + along * s).to_vec().length())
+            .fold(cutter, f64::max)
+            + (s[1] - s[0]).abs() * along.length()
     }
 
     /// The farther end's distance from the origin, or `cutter` if that is more.
@@ -401,31 +412,34 @@ impl Cutter<'_> {
                 }
                 let misaligned = off + tilt * reach;
                 // The profile's distance from the screw's axis, affine in `s` where the line
-                // lies in a half plane through the axis: `|a + s b|` against `|a| + s beta`.
+                // lies in a half plane through the axis: `|a + (s - mid) b|` against
+                // `|a| + (s - mid) beta`, `a` at the window's middle. The rows lie at the ends
+                // of the wall's range, and one of them may be on the axis or beyond it where
+                // the window is not: its constant is then the affine function's value there,
+                // nought or less, and no distance.
                 let radial = |x: Vec3| x - z * x.dot(z);
-                let (a, b) = (radial(origin - o), radial(direction));
-                let rho_o = a.length();
-                if !(rho_o > 0.0) {
+                let mid = 0.5 * (v[0] + v[1]);
+                let (a, b) = (radial(origin + direction * mid - o), radial(direction));
+                let rho = a.length();
+                if !(rho > 0.0) {
                     return None;
                 }
-                let beta = b.dot(a) / rho_o;
-                let across = (b - a * (beta / rho_o)).length();
-                let least = v
-                    .iter()
-                    .map(|&x| rho_o + x * beta)
-                    .fold(f64::INFINITY, f64::min);
+                let beta = b.dot(a) / rho;
+                let across = (b - a * (beta / rho)).length();
+                let affine = |x: f64| rho + (x - mid) * beta;
+                let least = affine(v[0]).min(affine(v[1]));
                 if !(least > 0.0) {
                     return None;
                 }
-                let most_v = v[0].abs().max(v[1].abs());
-                let bend = (most_v * across) * (most_v * across) / (2.0 * least);
+                let half = 0.5 * (v[1] - v[0]).abs();
+                let bend = (half * across) * (half * across) / (2.0 * least);
                 // `f = (rho - r - k h) / sqrt(1 + k^2)`, `h = z_c . (X - o_c)`.
                 let s = 1.0 / (1.0 + k * k).sqrt();
                 let zc = rev.axes.z;
                 let base = k * zc.dot(rev.axes.o.to_vec()) - r;
                 Some(Level {
                     n: zc * (-k * s),
-                    c: [s * (rho_o + base), s * (rho_o + beta + base)],
+                    c: [s * (affine(0.0) + base), s * (affine(1.0) + base)],
                     reach,
                     deviation: bend + 2.0 * misaligned,
                 })

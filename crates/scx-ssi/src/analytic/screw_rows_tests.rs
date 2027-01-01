@@ -65,14 +65,14 @@ fn res() -> Resolution {
     Resolution::new(Length::from_mm(TOL)).unwrap()
 }
 
-/// The wall over `x` in `[lo, hi]`.
-fn flank(s: Stated, [lo, hi]: [f64; 2]) -> (Arc<Procedural>, Extent2d) {
+/// The wall over `x` in `[lo, hi]`, of one that runs over `x` in `whole`.
+fn flank(s: Stated, whole: [f64; 2], [lo, hi]: [f64; 2]) -> (Arc<Procedural>, Extent2d) {
     let turn = Extent1d::new(0.0, 2.0 * TAU).unwrap();
     let m = Screw::new(Point3::ORIGIN, Vec3::Z, PITCH, turn, None, res()).unwrap();
     let d = Vec3::new(1.0, 0.0, 0.5) * s.per;
     let line = Line::new(Point3::new(5.0, 0.0, 0.0) - d * s.from, d).unwrap();
     let v = |x: f64| s.from + x / s.per;
-    let range = Extent1d::new(v(0.0), v(1.0)).unwrap();
+    let range = Extent1d::new(v(whole[0]), v(whole[1])).unwrap();
     let wall = Procedural::new(Sweep::new(&Curve::Line(line), range, m).unwrap()).unwrap();
     let over = Extent2d::from_bounds(0.0, v(lo), 2.0 * TAU, v(hi)).unwrap();
     (Arc::new(wall), over)
@@ -149,7 +149,12 @@ fn off_flank(p: Point3) -> f64 {
 /// The section of the flank stated by `s`, over `x` in `over`, by `cut`: how many curves, each
 /// checked against the exact faces.
 fn checked(s: Stated, over: [f64; 2], cut: &Cut) -> usize {
-    let (wall, we) = flank(s, over);
+    checked_part(s, [0.0, 1.0], over, cut)
+}
+
+/// As [`checked`], of a wall that runs over `x` in `whole`.
+fn checked_part(s: Stated, whole: [f64; 2], over: [f64; 2], cut: &Cut) -> usize {
+    let (wall, we) = flank(s, whole, over);
     let a = Accuracy::new(Length::from_mm(TOL)).unwrap();
     let w = Surface::Procedural(wall.clone());
     let got = intersect(&w, &we, &cut.surface, &cut.over, [a, a], res());
@@ -201,4 +206,19 @@ fn a_flank_whose_line_has_almost_no_length_is_cut_where_it_lies() {
 #[test]
 fn a_flank_whose_line_starts_far_away_is_cut_where_it_lies() {
     as_the_plain_one(&FAR[1..]);
+}
+
+/// A millimetre of a wall a hundred metres long: what the cylinder's section allows for the
+/// rounding goes by the part asked for, not by the square of the wall's length.
+#[test]
+fn a_short_part_of_a_long_flank_is_cut_by_a_cylinder_as_the_part_alone() {
+    let [cylinder, ..] = cuts();
+    for whole in [[-3e4, 1.0], [-1e5, 1.0]] {
+        for over in [[0.0, 1.0], [0.25, 0.75]] {
+            let alone = checked(PLAIN, over, &cylinder);
+            assert!(alone > 0);
+            let part = checked_part(PLAIN, whole, over, &cylinder);
+            assert_eq!(part, alone, "{whole:?} {over:?}");
+        }
+    }
 }
