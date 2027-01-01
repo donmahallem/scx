@@ -29,6 +29,16 @@
 //! but that wedge where `k_a + k_b > 0`. A line has `k = 0`. Where the sum is zero the two run on
 //! as one to the second order, and the corner is refused ([`CornersError::EqualBends`]).
 //!
+//! **A turn nearly straight back.** With an angle `g` left between the two, the arriving segment, run
+//! back, is `g s - (k_a + k_b) s^2 / 2` further left than the leaving one. Where `g` and the bends
+//! agree on the side, the turn is the angle. Where they don't, the two cross again a little way on,
+//! and it depends on how far apart they get before that, the thickness of the lens between the tip
+//! and the crossing: thinner than the region's resolution it counts as not there, so the bends
+//! decide and the turn is `pi` or `-pi`, as if it were straight back. At the resolution and above it
+//! the angle decides. It does too where the shorter of the two ends before they have crossed and
+//! parted again: an ellipse's arc and its chord are all lens, and the material is in it. Equal bends
+//! are refused where the two are nowhere the resolution apart.
+//!
 //! **An inward arc** is an arc or ellipse arc turning against the loop (reversed sense): an
 //! inside corner's fillet. The whole turning of the outline closes: the joint turns plus the
 //! arcs' signed sweeps add up to a full turn, `2 pi` (the turning number of a simple closed
@@ -86,9 +96,9 @@ pub enum CornersError {
         /// The segment's index in the outer loop.
         segment: usize,
     },
-    /// The outline turns straight back where segment `joint` starts, and it and the segment before
-    /// it bend alike there: neither their tangents nor their curvatures tell a convex tip from an
-    /// inside corner.
+    /// The outline turns straight back where segment `joint` starts, or so nearly that it makes less
+    /// than the resolution, and it and the segment before it bend alike there: neither their tangents
+    /// nor their curvatures tell a convex tip from an inside corner.
     EqualBends {
         /// The index of the segment that leaves the joint, as [`Turn::joint`].
         joint: usize,
@@ -191,8 +201,9 @@ pub struct Turn {
     /// Where the joint is.
     pub at: Point2,
     /// The signed turn from the arriving tangent to the leaving one (radians, `[-pi, pi]`):
-    /// positive convex, negative inside, zero smooth. Where the outline turns straight back it is
-    /// pi for a convex tip and -pi for an inside corner, by the way the two segments bend.
+    /// positive convex, negative inside, zero smooth. Where the outline turns straight back, to
+    /// within the resolution, it is pi for a convex tip and -pi for an inside corner, by the way the
+    /// two segments bend.
     pub angle: f64,
     /// The sideways deviation the turn makes over the shorter adjacent side, `|angle|` times
     /// the shorter chord (mm). The turn is a corner, not a smooth joint, when this exceeds the
@@ -237,13 +248,7 @@ pub fn corners(region: &Region) -> Result<Corners, CornersError> {
     let mut turns = Vec::new();
     if n > 1 {
         for (a, (next, b)) in segs.iter().zip(segs.iter().enumerate().cycle().skip(1)) {
-            let (t0, t1) = (a.derivative_at(1.0), b.derivative_at(0.0));
-            let angle = match straight_back(a, b, [t0, t1]) {
-                None => fmath::atan2(cross(t0, t1), t0.dot(t1)),
-                Some(Tip::Horn) => PI,
-                Some(Tip::Notch) => -PI,
-                Some(Tip::Alike) => return Err(CornersError::EqualBends { joint: next }),
-            };
+            let angle = turn(a, b, zone).ok_or(CornersError::EqualBends { joint: next })?;
             let reach = angle.abs() * chord(a).min(chord(b));
             turns.push(Turn {
                 joint: next,
@@ -269,97 +274,121 @@ fn chord(s: &Segment) -> f64 {
     s.start().distance(s.end())
 }
 
-/// Where the outline turns straight back: what lies between the two segments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tip {
-    /// The material: a convex corner.
-    Horn,
-    /// What is not the material: an inside corner.
-    Notch,
-    /// Their bends are equal, so they don't tell.
-    Alike,
-}
-
-/// What rounding takes from a tangent, as a part of the sizes it is made of ([`rounding`]).
-///
-/// A coordinate that was turned by an angle and moved is off by up to `2.5 eps` of the point's
-/// size (the sine, the product, the sum, the move), so the vector from one such point to another by
-/// `8 eps` of the two sizes. Reading the tangent there puts about `17 eps` on the angle along an
-/// arc (its end's angle, the sweep and their sum). Together that is `17 eps` of `1 + size / r` at
-/// most, and this is twice as much.
-const ROUNDING: f64 = 32.0 * f64::EPSILON;
-
-/// What is between `a` and `b` where the outline turns straight back from one to the other, their
-/// tangents `[t0, t1]` at the joint opposite to within their [`rounding`]; `None` where it doesn't.
-///
-/// That limit can't take a corner that is open for one that isn't. Bends that say the opposite of
-/// so small an angle `w` bring the segments together again, and up to there they are less than `w`
-/// times their length apart: for arcs, under `2e-13` of the coordinates' size. That is far inside
-/// the resolution, where a region's segments have to keep apart.
-fn straight_back(a: &Segment, b: &Segment, [t0, t1]: [Vec2; 2]) -> Option<Tip> {
-    if t0.dot(t1) >= 0.0 {
-        return None;
+/// The turn from `a` to `b` at the resolution `zone`: the angle from tangent to tangent, and where
+/// that is nearly straight back and the bends say the opposite within `zone`, `pi` or `-pi` by them
+/// (the module's "A turn nearly straight back"). `None` for equal bends within `zone`.
+fn turn(a: &Segment, b: &Segment, zone: f64) -> Option<f64> {
+    let (t0, t1) = (a.derivative_at(1.0), b.derivative_at(0.0));
+    let (cross, dot) = (cross(t0, t1), t0.dot(t1));
+    let angle = fmath::atan2(cross, dot);
+    if dot >= 0.0 {
+        return Some(angle);
     }
-    let at = b.start();
-    let ([turn_a, bend_a], [turn_b, bend_b]) = (rounding(a, at, t0), rounding(b, at, t1));
-    if cross(t0, t1).abs() > (turn_a + turn_b) * (t0.length() * t1.length()) {
-        return None;
+    let bends = [curvature(a, 1.0), curvature(b, 0.0)];
+    // twice the sine of half the angle left to straight back
+    let open = 2.0 * fmath::cos(0.5 * angle);
+    let lens = Lens::new(open, bends);
+    // No two points of the segments as far along are further apart than this, whatever the bends.
+    let swung = open * a.length_bound().min(b.length_bound());
+    if lens.thickness.min(swung) >= zone {
+        return Some(angle);
     }
-    let (ka, kb) = (curvature(a, 1.0), curvature(b, 0.0));
-    let (sum, off) = (ka + kb, ka.abs() * bend_a + kb.abs() * bend_b);
-    Some(if sum < -off {
-        Tip::Horn
+    let [ka, kb] = bends;
+    let sum = ka + kb;
+    let off = ka.abs() * bend_rounding(a, b.start()) + kb.abs() * bend_rounding(b, b.start());
+    let tip = if sum < -off {
+        PI
     } else if sum > off {
-        Tip::Notch
+        -PI
     } else {
-        Tip::Alike
+        return None;
+    };
+    // The bends speak of what is past the crossing. There the two get the resolution apart again only
+    // from 1.2 times as far on, `(1 + sqrt(2)) / 2`; a segment that ends at the crossing or before
+    // it, as an arc and its chord do, has nothing there.
+    let parts = farthest(a, b.start()).min(farthest(b, b.start())) > 1.1 * lens.length;
+    Some(if parts && angle * tip < 0.0 {
+        tip
+    } else {
+        angle
     })
 }
 
-/// How far rounding may have turned `s`'s tangent `along` at its end `p` (radians), and the part of
-/// its curvature there it may have taken.
+/// How far from its end `p` the segment gets, by its middle and its other end: a long arc comes back.
+fn farthest(s: &Segment, p: Point2) -> f64 {
+    let ends = s.start().distance(p).max(s.end().distance(p));
+    ends.max(s.point_at(0.5).distance(p))
+}
+
+/// What two segments have between them from a tip to where they cross again, each taken for the
+/// circle, or the line, that bends as it does at the tip: for lines and arcs that is exact.
+struct Lens {
+    /// How far apart the two get.
+    thickness: f64,
+    /// How far from the tip they cross.
+    length: f64,
+}
+
+impl Lens {
+    /// The lens at a tip with `open` left to straight back, twice the sine of half that angle `g`,
+    /// between an arriving segment of curvature `ka` and a leaving one of `kb`.
+    ///
+    /// Run from the tip the two have the curvatures `-ka` and `kb`. Circles of signed radii `p` and
+    /// `q` that cross at the angle `g` have their centres `d` apart, `d^2 = (p - q)^2 + p q open^2`,
+    /// and are `|d - |p - q||` apart between the crossings, which are `2 |p q| sin g / d` from one
+    /// another. Written with curvatures, for a line to be the circle of curvature 0, and without the
+    /// difference, which would cancel. Two lines don't meet again: neither number is finite.
+    fn new(open: f64, [ka, kb]: [f64; 2]) -> Self {
+        let sum = ka + kb;
+        let root = (sum * sum - ka * kb * open * open).max(0.0).sqrt();
+        let sine = open * (1.0 - 0.25 * open * open).max(0.0).sqrt();
+        Self {
+            thickness: open * open / (sum.abs() + root),
+            length: 2.0 * sine / root,
+        }
+    }
+}
+
+/// What rounding takes from a curvature, as a part of it and of the sizes it is made of
+/// ([`bend_rounding`]).
 ///
-/// A vector of length `l` that is off by `e` is turned by `e / l`: a line's by its length, an arc's
-/// by its radius. On an ellipse `c + A cos t + B sin t` an end at `d` from the centre that is off by
-/// `e` turns the tangent by up to `sqrt(2) e d / |T|^2`, `T` its derivative by `t`, and the
-/// curvature `|A| |B| / |T|^3` changes by less than three times `e d / l^2` of it, `l` the shorter
-/// semi-axis.
-fn rounding(s: &Segment, p: Point2, along: Vec2) -> [f64; 2] {
+/// A coordinate that was turned by an angle and moved is off by up to `2.5 eps` of the point's size
+/// (the sine, the product, the sum, the move), so a radius by `8 eps` of the sizes of its two ends.
+/// On an ellipse there is also the place on it, whose angle is read to about `17 eps`. This is twice
+/// the larger.
+const ROUNDING: f64 = 32.0 * f64::EPSILON;
+
+/// The part of its curvature at its end `p` that rounding may have taken from `s`; a line has none
+/// to take from.
+///
+/// An arc's radius `r` that is off by `e` changes `1 / r` by `e / r` of it. On an ellipse
+/// `c + A cos t + B sin t` an end at `d` from the centre that is off by `e` changes the curvature
+/// `|A| |B| / |T|^3`, `T` the derivative by `t`, by less than three times `e d / l^2` of it, `l` the
+/// shorter semi-axis.
+fn bend_rounding(s: &Segment, p: Point2) -> f64 {
     let size = |q: Point2| q.x.abs() + q.y.abs();
-    let (from, turn, bend) = match *s {
+    let (centre, per) = match *s {
         Segment::Ellipse {
             centre,
             major,
             ratio,
             ..
         } => {
-            let d = p.distance(centre);
-            // the derivative is by the fraction of the sweep
-            let sweep = s.ellipse_angles().map_or(PI, |(_, sweep)| sweep);
-            let speed = along * (1.0 / sweep);
             let least = major.length() * ratio.min(1.0);
-            (centre, d / speed.dot(speed), d / (least * least))
+            (centre, p.distance(centre) / (least * least))
         }
-        Segment::Arc { centre, .. } => {
-            let per = 1.0 / p.distance(centre);
-            (centre, per, per)
-        }
-        _ => {
-            let far = if s.start() == p { s.end() } else { s.start() };
-            let per = 1.0 / p.distance(far);
-            (far, per, per)
-        }
+        Segment::Arc { centre, .. } => (centre, 1.0 / p.distance(centre)),
+        _ => return 0.0,
     };
-    let sizes = size(p) + size(from);
-    [
-        ROUNDING * (1.0 + sizes * turn),
-        3.0 * ROUNDING * (1.0 + sizes * bend),
-    ]
+    3.0 * ROUNDING * (1.0 + (size(p) + size(centre)) * per)
 }
 
 /// The curvature of `s` at its parameter `at`, positive where it turns left the way it runs; not a
 /// number, which decides nothing, where its derivatives are not finite.
 fn curvature(s: &Segment, at: f64) -> f64 {
+    if matches!(s, Segment::Line { .. }) {
+        return 0.0;
+    }
     match s.derivatives(at, 2).as_deref() {
         Some([d, dd]) => {
             let speed = d.length();
@@ -447,7 +476,9 @@ impl Corners {
     /// The outline's whole turning, joint turns plus the arcs' sweeps (radians). A simple
     /// closed counter-clockwise curve turns exactly once, `2 pi`; a straight-sided outline
     /// has no arc sweeps, and an ellipse arc's sweep is not summed (a conic's turning is not
-    /// its centre angle), so the identity holds for lines and circular arcs.
+    /// its centre angle), so the identity holds for lines and circular arcs. A tip that the
+    /// bends decide ([`Turn::angle`]) is counted as a half turn, which takes from the identity the
+    /// angle by which the tip is past straight back.
     #[must_use]
     pub fn total_turning(&self) -> f64 {
         self.turns.iter().map(|t| t.angle).sum::<f64>() + self.arc_sweeps
@@ -804,12 +835,10 @@ pub fn reach_through_rounds(
 mod tests {
     use super::*;
 
-    /// What the two segments are told to have between them, asked directly: a region refuses a
-    /// segment laid back on the one before it, since the two touch.
-    fn told(a: &Segment, b: &Segment) -> Option<Tip> {
-        straight_back(a, b, [a.derivative_at(1.0), b.derivative_at(0.0)])
-    }
+    const ZONE: f64 = 1e-5;
 
+    /// Asked below the region, which refuses a segment laid back on the one before it, since the
+    /// two touch.
     #[test]
     fn a_segment_laid_back_on_itself_has_equal_bends() {
         for degrees in 0..360_u32 {
@@ -823,15 +852,68 @@ mod tests {
                 let (centre, tip) = (at(0.0, 0.0), at(3.0, 0.0));
                 let line = Segment::line(centre, tip);
                 let back = Segment::line(tip, at(1.1, 0.0));
-                assert_eq!(told(&line, &back), Some(Tip::Alike), "{case}");
+                assert_eq!(turn(&line, &back, ZONE), None, "{case}");
                 for (sense, way) in [(Sense::Forward, 1.0), (Sense::Reversed, -1.0)] {
                     let there = Segment::arc(centre, at(3.0, -1.3 * way), tip, sense);
                     let back = Segment::arc(centre, tip, at(3.0, -0.4 * way), sense.reversed());
-                    assert_eq!(told(&there, &back), Some(Tip::Alike), "{case}");
+                    assert_eq!(turn(&there, &back, ZONE), None, "{case}");
                     // run on, it doesn't turn back
                     let on = Segment::arc(centre, tip, at(3.0, 0.4 * way), sense);
-                    assert_eq!(told(&there, &on), None, "{case}");
+                    assert!(turn(&there, &on, ZONE).unwrap().abs() < 1e-8, "{case}");
                 }
+            }
+        }
+    }
+
+    /// The lens of the unit circle and a chord is `1 - cos g` thick and `2 sin g` long, and that of
+    /// two circles is what their centres' distance leaves between them.
+    #[test]
+    fn a_lens_is_as_thick_and_long_as_its_circles_leave_it() {
+        let near = |got: f64, want: f64| (got - want).abs() < 1e-13 * (1.0 + want.abs());
+        for g in [1e-3_f64, 0.1, 0.7, 1.5] {
+            let (sin, cos) = fmath::sin_cos(g);
+            let open = 2.0 * fmath::sin(0.5 * g);
+            for bends in [[0.0, 1.0], [1.0, 0.0], [0.0, -1.0], [-1.0, 0.0]] {
+                let lens = Lens::new(open, bends);
+                assert!(near(lens.thickness, 1.0 - cos), "{g} {bends:?}");
+                assert!(near(lens.length, 2.0 * sin), "{g} {bends:?}");
+            }
+            // from the tip on, one of radius p and one of radius q turned by g into it
+            for [p, q] in [[1.0, 2.0], [2.0, 1.0], [-1.0, 2.0], [3.0, -2.5], [1.5, 1.5]] {
+                let lens = Lens::new(open, [-1.0 / p, 1.0 / q]);
+                let apart = fmath::hypot(p * sin, p * cos - q);
+                assert!(
+                    near(lens.thickness, (apart - (p - q).abs()).abs()),
+                    "{g} {p} {q}"
+                );
+            }
+        }
+    }
+
+    /// Exactly as thick as the resolution the lens is there, and one double thinner it is not.
+    #[test]
+    fn a_lens_as_thick_as_the_resolution_is_there() {
+        let tip = Point2::ORIGIN;
+        let below = Segment::arc(
+            Point2::new(0.0, -1.0),
+            tip,
+            Point2::new(0.6, -0.2),
+            Sense::Reversed,
+        );
+        for open in [1e-9, 1e-4, 4e-3] {
+            // the line leaves the tip under the circle, and comes out above it
+            let line = Segment::line(tip, Point2::new(0.9, -0.9 * open));
+            for (a, b, angle_says, bends_say) in [
+                (line.reversed(), below, -PI, PI),
+                (below.reversed(), line, PI, -PI),
+            ] {
+                let (t0, t1) = (a.derivative_at(1.0), b.derivative_at(0.0));
+                let angle = fmath::atan2(cross(t0, t1), t0.dot(t1));
+                let left = 2.0 * fmath::cos(0.5 * angle);
+                let thick = Lens::new(left, [curvature(&a, 1.0), curvature(&b, 0.0)]).thickness;
+                assert!((angle - angle_says).abs() < 1.01 * open, "{open}");
+                assert_eq!(turn(&a, &b, thick), Some(angle), "{open}");
+                assert_eq!(turn(&a, &b, thick.next_up()), Some(bends_say), "{open}");
             }
         }
     }
