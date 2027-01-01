@@ -11,6 +11,9 @@
 //!
 //! Circles of two sizes on the two convex edges, the concave one sharp, are a turn and
 //! mitred (row `PF933`, `unequal_turn.rs`).
+//!
+//! **Five and six rounds** at one corner ([`Spokes`]), by the minimum-variation fill: the same
+//! volume taken apart from the corner, each round's wall square to its edge.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,7 +22,10 @@
     clippy::panic
 )]
 
-use scx_blend::{BlendAsk, BlendOptions, Blended, InsertError, Order2Fill, Size, blend_with};
+use scx_blend::{
+    BlendAsk, BlendOptions, Blended, FillError, InsertError, Order2Fill, PlanarFillRefusal,
+    SetBack, Size, blend_with,
+};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape};
 use scx_check::{Class, Contacts, Scope};
@@ -306,4 +312,103 @@ fn the_minimum_variation_fill_asked_for_meets_rounds_of_both_convexities() {
     let own = (planes + rounds + fill_flux(b, &got, out)) / 3.0;
     let v = vol(b);
     assert!((v / own - 1.0).abs() < 1e-9, "{v} {own}");
+}
+
+/// A solid whose corner at the origin has an edge to each of `ends`, anticlockwise from above: a
+/// plane between two neighbours, a wall square to each edge at its end, and a floor 20 below.
+struct Spokes {
+    ends: Vec<Vec3>,
+    body: Brep,
+    /// Its volume, from its faces' corners.
+    volume: f64,
+}
+
+impl Spokes {
+    fn new(ends: &[[f64; 3]]) -> Self {
+        let n = ends.len();
+        let ends: Vec<Vec3> = ends.iter().copied().map(Vec3::from_array).collect();
+        // where three planes meet, each a normal and its product with the plane's points
+        let meet = |[a, b, c]: [(Vec3, f64); 3]| {
+            let (bc, ca, ab) = (b.0.cross(c.0), c.0.cross(a.0), a.0.cross(b.0));
+            (bc * a.1 + ca * b.1 + ab * c.1) * (1.0 / a.0.dot(bc))
+        };
+        // beside face `m`, between the edges `m - 1` and `m`: their walls and a third plane
+        let beside = |m: usize, third: Option<f64>| {
+            let (a, b) = (ends[(m + n - 1) % n], ends[m]);
+            let third = third.map_or_else(|| (a.cross(b), 0.0), |z| (Vec3::new(0.0, 0.0, 1.0), z));
+            meet([(a, a.dot(a)), (b, b.dot(b)), third])
+        };
+        let mut at = vec![Vec3::default()];
+        at.extend(&ends);
+        at.extend((0..n).map(|m| beside(m, None)));
+        at.extend((0..n).map(|m| beside(m, Some(-20.0))));
+        let end = |m: usize| 1 + m % n;
+        let rim = |m: usize| 1 + n + m % n;
+        let low = |m: usize| 1 + 2 * n + m % n;
+        let mut faces: Vec<Vec<usize>> = Vec::new();
+        faces.extend((0..n).map(|m| vec![0, end(m + n - 1), rim(m), end(m)]));
+        faces.extend((0..n).map(|m| vec![low(m), low(m + 1), rim(m + 1), end(m), rim(m)]));
+        faces.push((0..n).rev().map(low).collect());
+        // the tetrahedra from the origin to each face's fan
+        let fan = |f: &Vec<usize>| -> f64 {
+            let of = |i: usize| at[f[i]].cross(at[f[i + 1]]).dot(at[f[0]]);
+            (1..f.len() - 1).map(of).sum()
+        };
+        let volume = faces.iter().map(fan).sum::<f64>() / 6.0;
+        let points: Vec<Point3> = at.iter().map(|&x| Point3::ORIGIN + x).collect();
+        let faces: Vec<&[usize]> = faces.iter().map(Vec::as_slice).collect();
+        let body = crate::two_end_faces::polyhedron(&points, &faces);
+        Self { ends, body, volume }
+    }
+
+    /// G2 rounds of radius `r` on every edge at the corner, set back by `setback`, filled by the
+    /// minimum-variation fill.
+    fn blend(&self, r: f64, setback: f64) -> Result<Blended, InsertError> {
+        let edges: Vec<EdgeId> = self
+            .ends
+            .iter()
+            .map(|&e| edge_at(&self.body, Point3::ORIGIN + e * 0.5))
+            .collect();
+        let corner = self.body.vertices().find(|v| v.point() == Point3::ORIGIN);
+        let corner = corner.unwrap().id();
+        let back = |&edge: &EdgeId| SetBack {
+            edge,
+            vertex: Some(corner),
+            distance: mm(setback),
+        };
+        let opts = BlendOptions {
+            setbacks: edges.iter().map(back).collect(),
+            order2_fill: Order2Fill::MinimumVariation,
+            ..BlendOptions::default()
+        };
+        let asks: Vec<BlendAsk> = edges.iter().map(|&e| ask(e, r, G2)).collect();
+        run_with(&self.body, &asks, &opts)
+    }
+}
+
+/// Six edges 60 degrees apart from above, in turn a hollow falling 0.6 and a ridge falling 0.1 for
+/// each unit out.
+fn six() -> Spokes {
+    let h = 10.0 * 3.0_f64.sqrt();
+    Spokes::new(&[
+        [20.0, 0.0, -12.0],
+        [10.0, h, -2.0],
+        [-10.0, h, -12.0],
+        [-20.0, 0.0, -2.0],
+        [-10.0, -h, -12.0],
+        [10.0, -h, -2.0],
+    ])
+}
+
+/// Six G2 rounds of radius 0.5, convex and concave in turn, set back by 2: no map of degree 6, the
+/// one tried, meets the conditions on the six faces.
+#[test]
+fn six_rounds_convex_and_concave_in_turn_are_refused() {
+    let six = six();
+    sound(&six.body);
+    assert!((vol(&six.body) / six.volume - 1.0).abs() < 1e-10);
+    let Err(InsertError::Fill { cause, .. }) = six.blend(0.5, 2.0) else {
+        panic!("the corner is filled");
+    };
+    assert_eq!(cause, FillError::Planar(PlanarFillRefusal::NoInteriorMap));
 }
