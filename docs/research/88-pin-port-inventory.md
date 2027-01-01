@@ -180208,7 +180208,15 @@ was refused (`SharedWhy::NoneRunsOn`). The module docs of `crates/scx-offset/src
   bends touch along the line alone: two solids of one body, with an edge of four faces. To the outside and to both sides they overlap, counted once.
 - **A crease in two edges of one line** (PF10683; first box of issue 1410) was refused as `Corner`: a vertex met by two edges of one crease and by nothing else goes to
   where the plane square to the crease there crosses the crease's image. Two bends of different heights need it.
-- **Still refused:** a bend of two walls of different heights, by itself as among others (`Corner`).
+- **A bend of two walls of different heights** (issue 3623) has its mitre as far as both walls go and the higher one's square end above, by itself as
+  among others: `uneven_bend.rs`. The wall may go on in a neighbour with no crease between (a floor in two halves).
+  Such bends are found on the sheet before any layer is made: a straight rim runs on where its far end is nearer to the line than the resolution.
+  One that leans further is the ordinary thicken's, as before.
+- **Still refused:** a ring of walls with one such bend; a wall that ends, or has a hole, nearer to the bend than the strip its solid needs; to the inside,
+  a lower wall whose top falls or rises from the bend, where the bend is under a right angle and the wall isn't the same to both sides, or where a
+  foot of the two walls is slanted too (`Corner`).
+- **solidcore** (pin ad0b97bd24) builds two walls of different heights to one side with the same volumes, the slanted foot included, and also the ring and the
+  slanted top with a slanted foot, which are refused here. Half to each side it loses most of the higher wall (docs/12, `uneven-bend-thickened-to-both-sides-loses-a-wall`).
 - **solidcore** sews such walls two by two in the order given, so which make a bend, and the side, go by that order.
 - **Table**, volumes from the section by hand (areas of four-sided figures, less what they share), full check, exact and sampled proofs: the issue's walls in 24 orders and
   with each of the 16 choices of faces turned; 57 drawn fans of four and six walls, walls 0.05, 0.5 and 3, sizes 1/100, 1 and 100, 1,848 tries. None wrong, none refused.
@@ -181483,3 +181491,96 @@ A conic chamfer whose two leaning ends meet in a point is still refused at exact
 **Tests.** `foot_beside_overhang.rs` (five ways to lie, planes and nets, chamfers and rounds, one and both edges, a hollow, the three end styles, 9.99 to 10.01 degrees, and 10 itself at x = 0 and 1000 in three frames), and two on `oblique_reach` in `room.rs`, its budget and stop among them.
 
 **Not covered.** An edge that is an arc or another curve: its trace is as long as before, since the cotangent holds for a straight edge alone. A front that stands back under the rib: from over 10 to between 13.5 and 14 degrees a chamfer of .9 with the front .5 back cuts a groove through the block (#4137), before this change and after it. A front .001 back is refused on nets.
+
+## PF13144 as built (12-31): a wall past the fill of a hollow edge under an overhang (#3857)
+
+- **Was:** a post hangs over a box's front, and the hollow edge between the front and the post's underside is chamfered
+  or rounded. The front meets the post in a short upright edge at each side, from the box's top down to the fill's foot. A
+  wall thicker than the chamfer's size by the root of two, or than the round's radius, puts the moved top below the
+  moved foot. The offset face by face refused that edge (`EdgeVanishes`). With a chamfer under a cylinder the
+  shell was then put together from the faces' sides (`scx-offset`, `terms.rs`) and left out a piece of the cavity, with
+  nothing said: 17668.541 for 17631.614. With a round, and with splines, it was refused.
+- **Now, the edge** (`replace/ear.rs`): an edge whose ends pass each other stays an edge of its two faces where the solid
+  at its two corners says so and the faces move the way that leaves it, and runs the other way; the front has an ear where
+  it had a notch. A hollow edge stays where no face at it moves out of the solid, a convex one where none moves into it: a
+  bar's end wall under a roof that gets steeper has the same corners as such a groove, and there the faces part. What is solid
+  is read from which edges at the corner are convex; a face that touches another along its edge is told by how the two
+  bend. Where the two faces part, the edge flips as before. Ends that just meet make one corner.
+- **Now, the terms:** a term that keeps both sides of a concave pair is tried too. It joins the cavity where it adds to it and
+  is proved inside the body; where a Boolean leaves that open the reading is given up. This cures a chamfer under
+  a cylinder that hangs over by 1.3, walls 1.2 and 2 (17404.479 for 17381.688), which the edge's rule doesn't reach.
+  That a cavity of terms lacks nothing is still not proved. The choice of these terms and all that is built of them are on
+  one budget, what the certificate and the cavity of the other terms leave, and a stop ends them where it is set.
+- **Compared**, for the families named here only, main 40e3be1075 with this change at ef253ff628, all with the full check and volumes by hand: 2,188 shells inward (cylinder, cone, square
+  and turned square; chamfer and round; exact, sampled and in splines) and 576 outward. 228 that were wrong and 625 that were
+  refused are right now, none that was right is lost, and outward nothing changed.
+- **Still refused, by name:** the walls to the outside that use up the fill, as solidcore does, but for a chamfer under a
+  square post in planes, which builds as before; a round with a wall that takes the whole underside, and in planes and cylinders a round under a square post with
+  a wall thinner than the radius by a hair (1 for 0.999). A round with such a wall can come out with two edges the full check finds
+  too near each other; both as before.
+- **On the budget:** 1,521 shells of the cylinder (its seam at two places, five overhangs) and the square post, on a grant of `1 << 30`,
+  against main d15e41b913: 360 that were wrong and 247 that were refused are right, 507 are right on both, 173 refused on both,
+  the 234 outward ones as before. With the new terms on the budget and before it was so, every one is the same.
+- sampled: none. retries: none. slow-downs: 99 of the 1,521 try the added terms, two each for four concave pairs. Against main
+  they take 1.42 times the work and 1.20 times the time in the middle (at most 1.49 and 1.54); 56 of them were wrong there. The chamfer of
+  1 under a post that hangs over by 1.3, wall 2, exact: 23,581 units for 16,390, and 94 ms for 72.
+- Tests: `scx-offset/tests/shell_under_bevel.rs` and `wall_past_round_under_post.rs` (#4148, all but its round of 3 with a wall of 3), and the corner's table in `replace/ear.rs`.
+
+## PF13366 as built (12-31), issue #4096: a tunnel that changes its slope is shelled
+- **What was wrong.** Where the tunnel's two halves meet, the moved rounds touch in one point, on the seam of one of them, and two curves cross there. One round is a net, and its error (1e-7) turns the curves aside: they pass the touch by up to 1e-3 or so. The walk ended each on the touch from just inside the disc in which the surfaces are proved within the resolution of each other. There the curve is still turning, and may be on the other side of the seam than the arm it belongs to. The limit that keeps a span on its side of the seam then cut the span's velocity, the span left the surfaces by 1e-5 and more, and the shell was refused ("not one to each of its arms").
+- **Now**, only at a stated end with a proved disc (`scx_ssi::general`): (1) the last span arrives along the seam, or a knot line spans are cut at, where its arm would come from beyond (`March::arriving_on_its_side`); (2) it is taken only where its control points stay in the cell of its ends, else the walk goes on over the seam (a knot line between the ends alone is no reason: the span is cut there); (3) it is read piece by piece across a knot where the net is not three times differentiable (`rough_pieces`), as it is not split there; (4) a touch the caller tells of is asked for a disc 4, then 2 times the least, then the least (`stated_touch`), and a wider one is taken only if it is proved, its ends are counted, no other told point is in twice its size, and a vertex can hold it within `MAX_ACCURACY_RATIO`.
+- **Table.** 986 shells: slopes 0.05, 0.25, 0.5, 1 rising and 0.25, 0.5, 1 falling, rounds 0.5 to 2.9, walls 0.05 to 1, three open sides, both modes. Right, that is clean under the full check and within 1e-6 of the volume by hand: 812, before 609. No volume of a body that was built is off by more than 1.1e-6 of itself.
+- **Left.** 138 rising tunnels whose ceiling loses its flat strip (wall and round together about 3 or more) are refused as a change of topology: PF13495. 20 are refused at the touch or in a region beside it, 16 of them at a slope of 0.05: in those traced the surfaces are within the resolution of each other far along the seam. 15 have the right volume and a full check that does not decide one pair of faces beside the touch: on the base 8 of these were undecided too, in 6 the check found a sharp trim, which is gone, and one was clean (slope 1, round 1, wall 0.2, far end open, Prove).
+- **Counted work.** A disc now pays for the pieces its forms are enclosed in, so a stated node tells about 200 units more. Up to three discs are asked at a told touch.
+- Tests: `tunnel_kink_shell` (the issue's rows, small and steep slopes, three pieces, other sides open or none, turned, spline copies), `crossed_on_seam` (the four arcs against both surfaces, either order, the width of the disc, the exact grant and every smaller one, a stop). sampled: none new. retries: none; the discs are asked before any walk. slow-downs: a told touch 0.40 to 0.55 ms at slopes of 0.25 and 1, 0.76 to 2.8 ms at 0.05 (test build).
+
+## PF10214 as built (12-31): a hole that touches a straight side in the planar Boolean (#1239)
+
+- **Was:** a sheet's flat is cut by `boolean_with_sources`, and a hole whose outline touches the side of a strip at one
+  point was refused as undecided. A circle: its loop, traced apart from the outer one, closed on itself at the shared
+  point. A run of cubics: the point the hole was placed by lay within the resolution of the side.
+- **The pin** meets the two edges in `boolean_2d`: `test_and_split_two_edges` splits both at each single point within the
+  tolerance and glues the new vertices.
+- **Now** two loops that pass one vertex pinch there (`shared_vertices`), a hole is placed by its point farthest from its
+  pinches (`clear_probe`), and a drawn line and arc, or two arcs, within the resolution touch at one point (`touch`).
+- **Cubics** (`boolean/beside.rs`) are arranged as chords, whose sag can be far above the resolution. Each is cut where its
+  gap to a line, an arc or a circle of the other operand is stationary. A gap proved thinner than the resolution there,
+  with what the stored coordinates leave open of it, is the contact. Exactly the resolution is not thinner: the point is
+  kept beside its foot on the side, with the two crossings, and so is one that rounding leaves open. A coordinate counts
+  by its part across the side only, so `x` has none in the depth below a level side.
+- **A flat curve** has many even chord ends within the resolution of the side, and each glued the side to it. A run of them
+  is one meeting now, and they are left out of it. A run with two lowest points apart is undecided. A run that holds an
+  end of the curve or of the side meets there; one that holds two such ends is a shared stretch and is left as it was.
+- **Far from the origin** a crossing settles to the rounding of its coordinates (`profiles.rs`), not to a fixed 1e-13 that
+  they can't hold; the cut stayed where the chord had crossed, 4.3e-4 of area off for a dip of 1e-3.
+- **Callers.** `boolean` and `boolean_chorded` give the pinched region too, which research 79 (SK12) had left open. Who makes
+  a solid or a face of one takes no pinched region: a sheet's Boolean (`PlanarUndecided`), a round's column, a joint's
+  sheet and the sweeps (`Pinched`) refuse it; a shell and a thickening leave it to their general route, which answers. Two discs that touch
+  from outside are two faces now, and a prism of them names the two regions (`RegionsTouch`).
+- **Checked** by the number and the places of the meetings as well as the area, against main 5ee4dd327b: 32,736 operations
+  with circles and cubics of radius 1 to 27, 4,007 won and none lost; 7,992 with one flat cubic, none wrong, 201 refused.
+- **Left:** a circle that dips the resolution to within rounding is built as one touch or refused, as on main (106 of the
+  32,736). A cubic held off by the resolution to within rounding can be refused (28), and so can a pinched region whose
+  two sides stay within the resolution of each other for some 100 mm (183 of the 7,992). A side with a joint of its own
+  within some 1e-2 of the curve's own joint is still often built with one meeting missing or misplaced, up to 4e-4 of
+  area: 4,471 of 51,840 operations, 4,465 of them wrong on main too. There 3,648 are won and 15 lost, 6 of these wrong.
+- sampled: none new. retries: none.
+- Tests: scx-planar `tests/touch_beside_a_line.rs`: circles and runs of cubics, on a joint and between two, from inside and
+  outside, both operand orders, turned and far from the origin, areas by the segment's closed form; flat cubics with the
+  places of their meetings; a row of bumps. A shell and a sweep whose section the Boolean itself pinches.
+
+## PF13459 as built (2026-12-31), issue #4170: a round with no room beside a rounded corner is refused by name
+
+A hole cut open by a block's end, beside a top edge that is rounded: a round of its rim was built at sizes at which its ball is stuck between the hole's wall and the block's side before the end face, with a clean check and no message. On the issue's part (block 60 x 50 x 30, corner 3, hole 2.5 about (7, -1.75)) that is every size from 2.4112 up to 3.
+
+- **The rule.** Refused from the size where the ball gets stuck up to the corner's own radius. From that radius up nothing rolls in the corner's round and the two rounds trim each other, as on main before (PF12262, 12-29). The step at the corner's radius comes from that ruling: below it a ball rolls in the earlier round, and a stuck one has no answer; at it and above nothing rolls. A stuck ball is not trimmed: that would be a second method behind the same size.
+- **Why stuck.** A ball that touches the corner's round and the wall is inside the side the corner runs down into; where it touches that side it can't go on, both being upright. There is no sharp far edge to keep (D123). The pin refuses 2 to 4 in both styles, naming 1.866062, the size whose foot stays on the flat.
+- **The limit** (`round_room.rs`) is in closed form for a wall that is a cylinder or a plane: the ball that touches the wall and, on the end face, the side at the corner round's lower edge (45.8125 / 19 = 2.411184 here). It uses the corner's round up at the end, so one resolution less is named. The corner's radius is compared within half a resolution, as `over_round` does.
+- **The refusal** tells both sizes: the one that still fits, and the corner's radius from which it builds again (`FitSite::from`, a new public field). Each is built before it is told, which is all the advice promises, and left out where it is not: on a wall of one thickness a round of the corner's radius is refused too.
+- **One check** for a rim and for the straight edge of a wall, before anything is built. A straight wall 4.5 thick with a corner of 3 told 2.25 as a bound that was itself refused; it now tells 2.24999.
+- **Judged** only where one end face's edges lead from the flat over a convex round, whole or split, to a flat side, all square to one another, and where the room narrows up to the end or stays the same. A corner that is no circle, a leaning wall and a chamfer are left as they were.
+- **Table.** 363 rounds on main: holes at seven depths and walls of four tapers, corners 0.5, 1 and 3, sizes 1.2 to 6. 34 of the bodies built had a ball that is stuck. 32 of them are at the corner's radius or above, and take off what the two rounds trimmed by each other do, by an integral without a kernel (within 1e-6 mm3): they stay. Two are below it (2.7 beside a corner of 3) and are refused now.
+- **Recorded row changed:** `pt-f42bab1c55cb5bed#0`, a round of 2.5 beside a corner of 3 on a narrowing wall, from unsupported to refused as too large. The pin's own derivation puts the largest ball there at 1.6056, and it refuses the size.
+- **Left:** some sizes under the limit that were refused before still are. A round under the limit whose foot changes near the end face still keeps it on the flat there (0.037 mm3 short at 2.4 on the issue's part): #2724.
+- sampled: none. retries: none. splits: none. slow-downs: the edges at two vertices of each face at each open end of a round (a plain box edge: 164 to 191 units of work); where it refuses, two blends, at the two sizes named, the larger first and the other on what it leaves of the operation's budget. Not timed.
+- Tests: `scx-blend/tests/round_room.rs`, `scx-blend/src/round_room.rs`.

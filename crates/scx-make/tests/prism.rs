@@ -879,21 +879,13 @@ fn a_prism_refuses_pieces_that_touch_after_the_union() {
         touch(&[a.clone(), square([10.0, 10.0], [20.0, 20.0])]),
         Some((0, 1))
     );
-    // Two circles tangent at a point: the planar union cannot certify a tangency of two
-    // circles (its `Undecided`), so this is refused by the union rather than as touching
-    // pieces. The pin refuses it too (`is_err`).
+    // Two circles tangent at a point touch as the squares do. The pin refuses it too (`is_err`).
     assert_eq!(
-        prism_of(
-            &[
-                circle_shape([0.0, 0.0], 5.0),
-                circle_shape([10.0, 0.0], 5.0)
-            ],
-            2.0
-        )
-        .map(|m| m.faces.regions),
-        Err(MakeError::Unsupported(Unsupported::RegionUnion(
-            scx_planar::RegionBooleanError::Undecided
-        )))
+        touch(&[
+            circle_shape([0.0, 0.0], 5.0),
+            circle_shape([10.0, 0.0], 5.0)
+        ]),
+        Some((0, 1))
     );
     // An overlapping third region joins the first; the corner touch remains.
     assert_eq!(
@@ -928,6 +920,23 @@ fn a_budget_spent_in_the_union_of_a_prisms_regions_is_told_as_itself() {
     };
     let squares = [0.0, 1.0].map(|at| square([at, at], [at + 2.0, at + 2.0]));
     assert_eq!(kind(&squares, 0), ErrorKind::Exhausted);
-    let circles = [0.0, 10.0].map(|x| circle_shape([x, 0.0], 5.0));
-    assert_eq!(kind(&circles, u64::MAX), ErrorKind::Unsupported);
+    // A tip 1.5e-5 past a side of the other region: where it stands is undecided at the resolution,
+    // as in scx-planar's `a_tip_past_a_line_under_twice_the_zone_is_cut_at_the_finer_band`.
+    let e = 1.5e-5;
+    let pts = [
+        [e - 6.0, -3.0],
+        [e, 0.0],
+        [e - 6.0, 3.0],
+        [e - 10.0, 3.0],
+        [e - 10.0, -3.0],
+    ];
+    let side = |i: usize| Seg::Line {
+        start: pts[i],
+        end: pts[(i + 1) % 5],
+    };
+    let tip = Shape {
+        loops: vec![(0..5).map(side).collect()],
+    };
+    let beside = [tip, square([0.0, -100.0], [100.0, 100.0])];
+    assert_eq!(kind(&beside, u64::MAX), ErrorKind::Unsupported);
 }
