@@ -880,20 +880,24 @@ fn a_joint_whose_boolean_is_undecided_is_not_supported() {
 }
 
 /// A plate with the tube's bore (radius 8) and a hole of radius 0.5 that touches the circle a wall
-/// thickness outside the tube (radius 12) from inside, in three directions: on the circles' seams
-/// and off them. What the plate covers of the band beside the tube touches itself there.
+/// thickness outside the tube (radius 12) from inside, in three directions. What the plate covers
+/// of the band beside the tube touches itself there. Along the axes the touch is exact and found as
+/// one. In the slanted direction the hole's centre is rounded, and whether the two touch is not
+/// decided. Neither is a fault of the sheet.
 #[test]
 fn a_joint_where_the_sheet_touches_itself_is_not_supported() {
     let c = Point2::new(3.0, -4.0);
-    for out in [(1.0, 0.0), (0.0, 1.0), (0.6, 0.8)] {
+    let pinched = BodyqUnsupported::JointPinched { circle: 0 };
+    let undecided = BodyqUnsupported::Joint { circle: 0 };
+    for (out, cause) in [
+        ((1.0, 0.0), pinched),
+        ((0.0, 1.0), pinched),
+        ((0.6, 0.8), undecided),
+    ] {
         let beside = c + Vec2::new(out.0, out.1) * 11.5;
         let plate = square(30.0, vec![hole(c, 8.0), hole(beside, 0.5)]);
         let e = join(&[plate], &[], 0.0, &[tube(c)]).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Unsupported, "{out:?}: {e:?}");
-        assert_eq!(
-            e,
-            BodyqError::Unsupported(BodyqUnsupported::JointPinched { circle: 0 }),
-            "{out:?}"
-        );
+        assert_eq!(e, BodyqError::Unsupported(cause), "{out:?}");
     }
 }
