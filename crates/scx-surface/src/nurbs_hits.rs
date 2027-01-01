@@ -2318,8 +2318,8 @@ struct Edge {
     /// Where `|delta|` is past this, the piece is farther than `tol` from the face. Negative
     /// where every `|delta|` is.
     far: f64,
-    /// Whether the feet's reach past the side is enclosed to a small part of `tol`
-    /// ([`EDGE_PARTS`]): cutting the piece tells no more.
+    /// Whether the feet's reach past the side is proved above 0 and enclosed to a small part of
+    /// `tol` ([`EDGE_PARTS`]): cutting the piece tells no more.
     narrow: bool,
 }
 
@@ -5779,7 +5779,10 @@ impl<'a> Search<'a> {
                 (up_to(Ivl::from(least), b) + Ivl::from(b)).hi.min(self.tol)
             }
         });
-        let narrow = out - Ivl::from(least).sqrt().lo <= self.tol / EDGE_PARTS;
+        // With no least reach above 0 (feet on both sides of the side's line, or partials that
+        // give no height) the piece is cut on, however small the most is: its halves may lie on
+        // one side each.
+        let narrow = least > 0.0 && out - Ivl::from(least).sqrt().lo <= self.tol / EDGE_PARTS;
         let edge = (near.is_finite() && far.is_finite()).then_some(Edge { near, far, narrow });
         (edge, k)
     }
