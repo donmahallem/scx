@@ -49,15 +49,20 @@ pub fn contains<P: Copy + Into<Point2>>(ring: &[P], p: Point2) -> bool {
     inside
 }
 
-/// The vector area of the closed ring `ring` in space (Newell's method): `½ Σ p_i × p_{i+1}`.
-/// Its direction is the normal the ring turns about and its length the area it encloses when
-/// flat; its dot with a unit vector is the area seen along it, positive where the ring runs
-/// counter-clockwise about that vector.
+/// The vector area of the closed ring `ring` in space (Newell's method), zero for fewer than
+/// three points. Its direction is the normal the ring turns about and its length the area it
+/// encloses when flat; its dot with a unit vector is the area seen along it, positive where the
+/// ring runs counter-clockwise about that vector.
+///
+/// The points are taken from the first one, as in [`signed_area`].
 #[must_use]
 pub fn vector_area(ring: &[Point3]) -> Vec3 {
-    ring.iter()
-        .zip(ring.iter().cycle().skip(1))
-        .fold(Vec3::ZERO, |s, (a, b)| s + a.to_vec().cross(b.to_vec()))
+    let Some((&first, rest)) = ring.split_first() else {
+        return Vec3::ZERO;
+    };
+    rest.iter()
+        .zip(rest.iter().skip(1))
+        .fold(Vec3::ZERO, |s, (&a, &b)| s + (a - first).cross(b - first))
         * 0.5
 }
 
@@ -225,6 +230,28 @@ mod tests {
             far.reverse();
             let back = signed_area(&far);
             assert!((back + area).abs() < 1e-3, "{back}, not {}", -area);
+        }
+    }
+
+    /// The same for a ring in space, on each of the three coordinate planes: a 10 mm square
+    /// seen from either side.
+    #[test]
+    fn a_small_ring_far_out_keeps_its_vector_area() {
+        let (far, flat) = ([450_000_095.0, 5_500_000_095.0], 1_200_000_000.0);
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
+            .map(|[x, y]| [far[0] + x, far[1] + y]);
+        // the plane's two axes and its normal, a right-handed turn of x, y and z
+        for turn in 0..3 {
+            let place = |u: f64, v: f64, w: f64| {
+                let mut at = [u, v, w];
+                at.rotate_right(turn);
+                at
+            };
+            let mut ring = square.map(|[u, v]| Point3::from(place(u, v, flat)));
+            let normal = Vec3::from(place(0.0, 0.0, 100.0));
+            assert_eq!(vector_area(&ring), normal);
+            ring.reverse();
+            assert_eq!(vector_area(&ring), -normal);
         }
     }
 
