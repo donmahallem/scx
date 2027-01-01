@@ -68,6 +68,7 @@ use scx_num::cert::{MarkSampled, Owed, Proofs, Site};
 use scx_num::error::ErrorKind;
 use scx_num::extent2d::Extent2d;
 use scx_num::interval::{Ivl, cmax, cmin};
+use scx_num::key_bits;
 use scx_num::units::Resolution;
 use scx_num::vector2d::Point2;
 
@@ -643,7 +644,7 @@ impl Rat {
     fn key(&self) -> Vec<u64> {
         let p = self.points.iter().flat_map(|p| [p.x, p.y]);
         p.chain(self.weights.iter().copied())
-            .map(|x| (x + 0.0).to_bits())
+            .map(key_bits)
             .collect()
     }
 
