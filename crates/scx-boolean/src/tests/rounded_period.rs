@@ -1,7 +1,7 @@
 // Written for solidcorex. Apache-2.0.
 //! A wall on a net closed round the z axis whose knots start so far out that the first and the period,
-//! rounded, end a whole quarter of the turn before the last knot. A face over that quarter is cut
-//! there as on knots from 0 to 1.
+//! rounded, end a whole quarter of the turn before the last knot, or whose last less the period comes a
+//! quarter after the first. A face over that quarter is cut there as on knots from 0 to 1.
 
 use scx_brep::{Brep, Document};
 use scx_num::budget::{Budget, Stop};
@@ -10,7 +10,7 @@ use scx_num::units::Length;
 use scx_num::vector3d::Vec3;
 use scx_nurbs_surface::ParamAxis;
 use scx_testkit::bodies::made::block;
-use scx_testkit::bodies::{ROUNDED_SHORT, quarter_arcs, round_net, round_sheet};
+use scx_testkit::bodies::{ROUNDED_LATE, ROUNDED_SHORT, quarter_arcs, round_net, round_sheet};
 
 use super::{pt, run};
 use crate::faceface::face_face;
@@ -32,32 +32,38 @@ fn cuts(wall: &Brep, tool: &Brep) -> Vec<f64> {
         .collect()
 }
 
-/// A wall 6 high that is no cylinder, its last quarter bulged, and a block whose corner edge stands
-/// inside it: two of the block's sides cut that quarter in an upright line each, whichever way the net
-/// runs, wherever it starts, and however far out its knots do.
+/// A wall 6 high that is no cylinder, its net's last quarter bulged or its first, and a block whose
+/// corner edge stands inside it: two of the block's sides cut that quarter in an upright line each,
+/// whichever way the net runs, wherever it starts, and however far out its knots do.
 #[test]
 fn a_wall_is_cut_past_its_rounded_period() {
     let doc = Document::default();
-    for quarter in 0..4 {
+    // the middle of the quarter and its bulge, the block's corner and its side from there, and the parts
+    // of the net's turn that hold the quarter
+    let last = ((7, 6.0), ([1.0, 3.0], [1.0, 0.0]), [[2, 4], [3, 4]]);
+    let first = ((1, -6.0), ([-1.0, 3.0], [0.0, 1.0]), [[0, 2], [0, 1]]);
+    for (quarter, (bulge, (corner, side), parts)) in
+        (0..4).flat_map(|quarter| [(quarter, last), (quarter, first)])
+    {
         let mut ring = quarter_arcs(5.0, 0);
-        ring[7][0] = 6.0;
+        ring[bulge.0][0] = bulge.1;
         let rows = [2.0, 8.0].map(|z| {
             ring.map(|p| {
                 let [x, y] = turned(p, quarter);
                 [x, y, z]
             })
         });
-        let [x, y] = turned([1.0, 3.0], quarter);
-        let [along, up] = turned([1.0, 0.0], quarter);
+        let [x, y] = turned(corner, quarter);
+        let [along, up] = turned(side, quarter);
         let frame = Frame::new(pt([x, y, -5.0]), Vec3::Z, Vec3::new(along, up, 0.0)).unwrap();
         let tool = block(&frame, [20.0; 3].map(Length::from_mm), &doc)
             .unwrap()
             .body;
         for axis in [ParamAxis::U, ParamAxis::V] {
-            for corners in [[0.0, 0.25, 0.5, 0.75, 1.0], ROUNDED_SHORT] {
+            for corners in [[0.0, 0.25, 0.5, 0.75, 1.0], ROUNDED_SHORT, ROUNDED_LATE] {
                 let net = round_net(axis, corners, &rows).unwrap();
-                for from in [2, 3] {
-                    let over = [corners[from], corners[4]];
+                for part in parts {
+                    let over = part.map(|k: usize| corners[k]);
                     let (wall, _) = round_sheet(&net, axis, over, &doc).unwrap();
                     let what = format!("{axis:?} {corners:?} from {quarter}, over {over:?}");
                     for got in [cuts(&wall, &tool), cuts(&tool, &wall)] {

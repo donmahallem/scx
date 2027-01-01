@@ -2288,15 +2288,20 @@ mod tests {
         }
     }
 
-    /// What is read of a wall over the turn from the third of the knots `corners` to the one at `to`, its
-    /// net closed along `axis` and the last control column but one at `(x, 5)`; and where its uv box
-    /// ends. With `x = 5` it is a cylinder.
-    fn part_of_turn(axis: ParamAxis, corners: [f64; 5], to: usize, x: f64) -> (f64, Read) {
+    /// What is read of a wall over the turn from one of the knots `corners` to another, the two at `part`,
+    /// its net closed along `axis` and the last control column but one at `(x, 5)`; and where its uv box
+    /// starts and ends. With `x = 5` it is a cylinder.
+    fn part_of_turn(
+        axis: ParamAxis,
+        corners: [f64; 5],
+        part: [usize; 2],
+        x: f64,
+    ) -> ([f64; 2], Read) {
         let mut ring = quarter_arcs(5.0, 0);
         ring[7][0] = x;
         let rows = [2.0, 8.0].map(|z| ring.map(|[x, y]| [x, y, z]));
         let net = round_net(axis, corners, &rows).unwrap();
-        let over = [corners[2], corners[to]];
+        let over = part.map(|k| corners[k]);
         let (body, _) = round_sheet(&net, axis, over, &scx_brep::Document::default()).unwrap();
         let face = body
             .faces()
@@ -2306,11 +2311,11 @@ mod tests {
         let mut budget = Budget::new(1_000_000);
         let read = read(ops, Side::A, face, &mut budget, &Stop::new()).unwrap();
         let ends = face.uv_box().unwrap();
-        let end = match axis {
-            ParamAxis::U => ends.x_max(),
-            ParamAxis::V => ends.y_max(),
+        let ends = match axis {
+            ParamAxis::U => ends.x_interval(),
+            ParamAxis::V => ends.y_interval(),
         };
-        (end, read)
+        ([ends.min(), ends.max()], read)
     }
 
     /// Knots from `-2^40` to `2^-14`, whose period rounds to one that ends at 0, a quarter short.
@@ -2323,24 +2328,35 @@ mod tests {
     /// A wall over the second half of the turn, its net's knots from `-2^40` to `2^-14`: the period
     /// rounds to one that ends at 0, a quarter short, and the face's uv box reaches the last knot all
     /// the same. The wall is given as much of the cylinder as with knots from 0 to 1. One that does
-    /// end at 0 has its box end there, and is given its quarter.
+    /// end at 0 has its box end there, and is given its quarter. And the walls from the first knot on.
     #[test]
     fn a_wall_past_a_rounded_period_is_given_all_of_its_part() {
         for axis in [ParamAxis::U, ParamAxis::V] {
-            let given = |corners: [f64; 5], to: usize| {
-                let (end, read) = part_of_turn(axis, corners, to, 5.0);
+            let given = |corners: [f64; 5], part: [usize; 2]| {
+                let (ends, read) = part_of_turn(axis, corners, part, 5.0);
                 let r = read.reading().unwrap();
                 let turn = upright().from_step(Point2::new(TAU, 0.0)).x;
-                (end, r.over.x_interval().length() / turn, r.open)
+                (ends, r.over.x_interval().length() / turn, r.open)
             };
             // half a turn is not open, and is given the whole of it
-            for (to, share, open) in [(4, 1.0, false), (3, 0.25, true)] {
-                let (_, near, near_open) = given(QUARTERS, to);
-                let (end, round, far_open) = given(far_quarters(), to);
-                assert_eq!(end, far_quarters()[to], "the box ends where the wall does");
-                assert_eq!([near_open, far_open], [open; 2], "to corner {to}");
+            for (part, share, open) in [
+                ([2, 4], 1.0, false),
+                ([2, 3], 0.25, true),
+                ([0, 2], 1.0, false),
+                ([0, 1], 0.25, true),
+            ] {
+                let (_, near, near_open) = given(QUARTERS, part);
+                let (ends, round, far_open) = given(far_quarters(), part);
+                // the end of the two that is at the net's own, or at the rounded place
+                let end = usize::from(part[0] != 0);
+                let to = far_quarters()[part[end]];
+                assert_eq!(
+                    ends[end], to,
+                    "the box of {part:?} ends where the wall does"
+                );
+                assert_eq!([near_open, far_open], [open; 2], "{part:?}");
                 for x in [near, round] {
-                    assert!((x - share).abs() < 1e-9, "to corner {to}: {near}, {round}");
+                    assert!((x - share).abs() < 1e-9, "{part:?}: {near}, {round}");
                 }
             }
         }
@@ -2353,9 +2369,9 @@ mod tests {
     fn a_wall_that_leaves_the_cylinder_past_the_rounded_period_is_not_read_as_one() {
         for axis in [ParamAxis::U, ParamAxis::V] {
             for corners in [QUARTERS, far_quarters()] {
-                let (_, read) = part_of_turn(axis, corners, 4, 5.1);
+                let (_, read) = part_of_turn(axis, corners, [2, 4], 5.1);
                 assert!(read.reading().is_none(), "{axis:?} {corners:?}");
-                let (_, read) = part_of_turn(axis, corners, 3, 5.1);
+                let (_, read) = part_of_turn(axis, corners, [2, 3], 5.1);
                 assert!(read.reading().unwrap().gap < 1e-9, "{axis:?} {corners:?}");
             }
         }
