@@ -16,14 +16,17 @@ use scx_planar::Segment;
 use scx_surface::{Plane, Surface};
 
 use super::{
-    ABOVE, Carried, Cones, Foot, Groups, REACH, RoundWall, Wall, WallColumn, blended, carried_wall,
-    ends, near_run, rect_of, standing, wall_of,
+    ABOVE, Carried, Cones, Deep, Foot, Groups, REACH, RoundWall, Wall, WallColumn, blended,
+    carried_wall, ends, near_run, rect_of, standing, wall_of,
 };
 use crate::carry_on::concave_edge;
 use crate::fill_past_rim::frame_square_to;
 use crate::insert::InsertError;
 use crate::opening::{self};
 use crate::past_opening::faces_of;
+
+/// How deep the blend of a pick is on a face of its edge.
+pub(super) type ReachOf<'a> = dyn Fn(EdgeId, FaceId, &mut Cx<'_>) -> Result<Deep, InsertError> + 'a;
 
 /// What a plan is asked ([`super::plan`]), and what is read once for all its faces.
 pub(super) struct Asked<'a> {
@@ -32,6 +35,7 @@ pub(super) struct Asked<'a> {
     pub(super) size: f64,
     pub(super) carry: Cones,
     pub(super) stand: bool,
+    pub(super) reach: &'a ReachOf<'a>,
     /// The picks joined end to end, read where `stand`.
     pub(super) groups: &'a Groups,
     /// Where the picks end ([`pick_tips`]).

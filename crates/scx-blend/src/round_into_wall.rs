@@ -113,11 +113,13 @@ use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 use scx_planar::{Region, RegionBooleanError, RegionOp, Segment, nurbs_segments};
 use scx_surface::{Plane, Surface};
 
+mod leaning;
 mod other_ends;
 mod run_into;
 mod side;
 mod standing;
 
+use leaning::{LeaningRuns, leaning_runs};
 use side::{Asked, Footing, Ground, Side, cone_columns, pick_tips};
 
 use crate::balance::noted;
@@ -3245,6 +3247,7 @@ fn plan(
         size,
         carry,
         stand,
+        reach: &reach,
         groups: &groups,
         tips: &tips,
         tolerance,
@@ -3286,6 +3289,18 @@ fn plan(
                 below,
             };
             columns.extend(cone_columns(&side, &there.cones, cx)?);
+            let found = if there.feet.is_empty() {
+                Vec::new()
+            } else {
+                chains(body, &there.feet).unwrap_or_default()
+            };
+            // the face's runs that can be planned, each with its pieces
+            let mut boxed: Vec<(WallColumn, Vec<Segment>)> = Vec::new();
+            let LeaningRuns {
+                carried,
+                beside_feet,
+                mut leant,
+            } = leaning_runs(&side, &there, &found, &mut loops, cx)?;
             let Side {
                 ground:
                     Ground {
@@ -3300,100 +3315,11 @@ fn plan(
                 ..
             } = side;
             let Footing {
-                round_walls,
                 feet,
                 walls,
-                planar,
                 slanted,
-                curved,
                 ..
             } = there;
-            let found = if feet.is_empty() {
-                Vec::new()
-            } else {
-                chains(body, &feet).unwrap_or_default()
-            };
-            // the face's runs that can be planned, each with its pieces
-            let mut boxed: Vec<(WallColumn, Vec<Segment>)> = Vec::new();
-            // the runs with a leaning wall (row PF6516): its feet and the square planar ones
-            // that close no loop
-            let mut open = slanted.clone();
-            if !slanted.is_empty() {
-                let in_loop = |g: EdgeId| {
-                    found
-                        .iter()
-                        .any(|c| c.closed && c.edges.iter().any(|&(x, _)| x == g))
-                };
-                open.extend(planar.iter().filter(|(g, _)| !in_loop(*g)));
-            }
-            let mut leant: Vec<EdgeId> = Vec::new();
-            // the picks beside the feet of those runs
-            let mut budget = cx.budget();
-            let beside_feet = if slanted.is_empty() {
-                Ok(BTreeMap::new())
-            } else {
-                picks_beside(
-                    body,
-                    f,
-                    on_face.iter().copied(),
-                    &mut loops,
-                    &mut budget,
-                    cx.stop,
-                )
-            };
-            cx.scratch.note_charged(budget.used());
-            let beside_feet = beside_feet?;
-            let (joined, left_out) = if slanted.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                // (at a sharp edge the contact line lies farther in than the size; asked only beside
-                // curved walls)
-                let mut blend = [0.0_f64; 2];
-                for &q in on_face.iter().filter(|_| !curved.is_empty()) {
-                    blend[0] = blend[0].max(reach(q, f, cx)?.most());
-                    for w in faces_of(body, q) {
-                        blend[1] = blend[1].max(reach(q, w, cx)?.most());
-                    }
-                }
-                let mut budget = cx.budget();
-                let set = (size, blend, &frame);
-                let read = rounded_runs(body, up, (&open, &curved), &on_face, set, &mut budget, cx);
-                cx.scratch.note_charged(budget.used());
-                read?
-            };
-            leant.extend(left_out);
-            let mut carried: Vec<(ReadRun, Vec<Rounded>)> = Vec::new();
-            if round_walls {
-                let mut picks = PicksOn {
-                    deep: Vec::with_capacity(on_face.len()),
-                    ends: BTreeSet::new(),
-                };
-                for &q in &on_face {
-                    picks.deep.push((q, reach(q, f, cx)?.most()));
-                    picks.ends.extend(ends(body, q).into_iter().flatten());
-                }
-                let mut budget = cx.budget();
-                let mut read = Ok(());
-                for RoundedRun { walls: run, rounds } in joined {
-                    if !rounds.is_empty() {
-                        carried.push(((run, None), rounds));
-                        continue;
-                    }
-                    let on = (up, &frame, size);
-                    match carried_run(body, run, on, &picks, &mut budget, cx) {
-                        Ok(more) => carried.extend(more.into_iter().map(|run| (run, Vec::new()))),
-                        Err(e) => {
-                            read = Err(e);
-                            break;
-                        }
-                    }
-                }
-                cx.scratch.note_charged(budget.used());
-                read?;
-            } else {
-                let runs = joined.into_iter();
-                carried.extend(runs.map(|run| ((run.walls, None), run.rounds)));
-            }
             for ((run, read), rounds) in carried {
                 let walls = run.iter().map(|&(g, _)| g);
                 let feet: Vec<EdgeId> = walls
