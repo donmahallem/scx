@@ -110,6 +110,17 @@ pub const ROUNDED_SHORT: [f64; 5] = [
     6.103_515_625e-5,
 ];
 
+/// [`ROUNDED_SHORT`] the other way round, `-2^-14, 0, 2^-14, 2^39, 2^40`: here the last knot less the
+/// period, rounded, comes to 0, a quarter of the turn after the first. The first and the period come
+/// to the last knot.
+pub const ROUNDED_LATE: [f64; 5] = [
+    -6.103_515_625e-5,
+    0.0,
+    6.103_515_625e-5,
+    549_755_813_888.0,
+    1_099_511_627_776.0,
+];
+
 #[cfg(test)]
 mod tests {
     use core::f64::consts::FRAC_PI_2;
@@ -128,6 +139,8 @@ mod tests {
             (ParamAxis::V, [0.0, 0.25, 0.5, 0.75, 1.0]),
             (ParamAxis::U, ROUNDED_SHORT),
             (ParamAxis::V, ROUNDED_SHORT),
+            (ParamAxis::U, ROUNDED_LATE),
+            (ParamAxis::V, ROUNDED_LATE),
         ] {
             for quarter in 0..4 {
                 let rows = [0.0, 3.0].map(|z| quarter_arcs(2.0, quarter).map(|[x, y]| [x, y, z]));
@@ -160,5 +173,18 @@ mod tests {
         assert_eq!((first + (last - first), before), (0.0, 0.0));
         assert_eq!(last, powi(2.0, -14));
         assert_eq!(first, -powi(2.0, 40));
+        // the last less the period is the first here, so only the one end is rounded
+        assert_eq!(last - (last - first), first);
+    }
+
+    #[test]
+    fn the_period_of_the_late_knots_rounds_to_a_start_after_the_first() {
+        assert_eq!(
+            ROUNDED_LATE,
+            core::array::from_fn(|i| 0.0 - ROUNDED_SHORT[4 - i])
+        );
+        let [first, after, _, _, last] = ROUNDED_LATE;
+        assert_eq!((last - (last - first), after), (0.0, 0.0));
+        assert_eq!(first + (last - first), last);
     }
 }
