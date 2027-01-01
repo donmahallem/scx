@@ -451,7 +451,7 @@ impl<'d> Assembly<'d> {
 }
 
 /// `[0, 1]`, a straight edge's interval.
-fn unit() -> Result<Extent1d, MakeError> {
+pub(crate) fn unit() -> Result<Extent1d, MakeError> {
     Extent1d::new(0.0, 1.0).ok_or(MakeError::Defect(Defect::Interval))
 }
 

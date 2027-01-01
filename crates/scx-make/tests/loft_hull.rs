@@ -19,6 +19,7 @@ use scx_brep::op::PlainCx;
 
 use scx_brep::op::Scratch;
 use scx_brep::{Brep, Document};
+use scx_check::{Scope, Undecided, Why};
 use scx_make::loft::{
     ApexFaces, HullFaces, LoftError, LoftRefusal, Section, loft_hull, loft_hull_to_point,
 };
@@ -291,6 +292,380 @@ fn sections_in_one_plane_are_refused() {
     );
 }
 
+fn turned(p: &[[f64; 2]], by: f64) -> Vec<[f64; 2]> {
+    let (s, c) = by.sin_cos();
+    p.iter()
+        .map(|[x, y]| [c * x - s * y, s * x + c * y])
+        .collect()
+}
+
+fn corners(h: f64) -> Vec<[f64; 2]> {
+    vec![[-h, -h], [h, -h], [h, h], [-h, h]]
+}
+
+/// The polygon's sides, each its start and its step.
+fn sides(p: &[[f64; 2]]) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + '_ {
+    let next = p.iter().cycle().skip(1);
+    p.iter()
+        .zip(next)
+        .map(|(a, b)| (*a, [b[0] - a[0], b[1] - a[1]]))
+}
+
+/// The mixed area of two convex polygons: how far `p` reaches out past each side of `q`, times half
+/// that side. Of a polygon and itself it is the area.
+fn mixed(p: &[[f64; 2]], q: &[[f64; 2]]) -> f64 {
+    let out = |d: [f64; 2]| {
+        p.iter()
+            .map(|c| c[0] * d[1] - c[1] * d[0])
+            .fold(f64::MIN, f64::max)
+    };
+    sides(q).map(|(_, d)| out(d)).sum::<f64>() / 2.0
+}
+
+fn perimeter(p: &[[f64; 2]]) -> f64 {
+    sides(p).map(|(_, d)| d[0].hypot(d[1])).sum()
+}
+
+/// The hull of `p` and of `q` over it by `h`, each rounded by `r`: `h (A + B + W) / 3`, the
+/// prismatoid rule with the mid section written out.
+fn exact(p: &[[f64; 2]], q: &[[f64; 2]], r: f64, h: f64) -> f64 {
+    let round = |a: f64, around: f64| a + around * r + PI * r * r;
+    let (lp, lq) = (perimeter(p), perimeter(q));
+    let (a, b) = (round(mixed(p, p), lp), round(mixed(q, q), lq));
+    h * (a + b + round(mixed(p, q), (lp + lq) / 2.0)) / 3.0
+}
+
+/// The volume is `want` but for walls that stand off by half the resolution.
+#[track_caller]
+fn assert_volume(b: &Brep, want: f64, what: &str) {
+    let got = measure(b);
+    let off = 0.5e-5 * got.area + 1e-9 * want;
+    assert!(
+        (got.volume - want).abs() <= off,
+        "{what}: {} vs {want}",
+        got.volume
+    );
+}
+
+#[track_caller]
+fn assert_clean(b: &Brep, what: &str) {
+    let found =
+        scx_check::check(b, &mut PlainCx::new().cx(&Document::default()), Scope::Full).unwrap();
+    assert!(found.is_clean(), "{what}: {found:?}");
+}
+
+/// As [`assert_clean`], for a part of 10 m, but for two walls within 1e-7 rad of one plane that the
+/// check can't decide.
+///
+/// Their corners are rounded at 1e-12 there, so the line in which their planes meet can stand up to
+/// 7e-4 off the edge they share, all along it, and the check's search for a crossing runs to its own
+/// limit. That goes for the same corners given to `polyhedron` as well: about one in twenty.
+#[track_caller]
+fn assert_nothing_found(b: &Brep, what: &str) {
+    let found =
+        scx_check::check(b, &mut PlainCx::new().cx(&Document::default()), Scope::Full).unwrap();
+    let normal = |f| match b.face(f).unwrap().surface() {
+        Surface::Plane(p) => p.frame().z().as_vec(),
+        other => panic!("{what}: a wall on {other:?}"),
+    };
+    let known = |u: &Undecided| match *u {
+        Undecided::FacesCross {
+            a,
+            b,
+            why: Why::Ceiling,
+            ..
+        } => normal(a).cross(normal(b)).length() < 1e-7,
+        _ => false,
+    };
+    assert!(
+        found.list.is_empty() && found.undecided.iter().all(known),
+        "{what}: {found:?}"
+    );
+}
+
+/// The limit under which two normals are one: the resolution over how far the sections reach.
+fn limit(reach: f64) -> f64 {
+    Document::default().resolution().zone().mm() / reach.max(1.0)
+}
+
+/// Two equal squares, the upper one turned by next to nothing. Under the limit their sides were
+/// taken for parallel, and the walls' planes missed a corner by up to 1.4 times the resolution,
+/// where the writer takes half of it. Four walls where it is less, and eight triangles where it is
+/// more: in several directions, both ways, and for parts of 0.1 mm, 20 mm and 10 m.
+#[test]
+fn squares_turned_by_next_to_nothing_are_built() {
+    for (half, h) in [(0.05, 0.05), (10.0, 10.0), (5000.0, 5000.0)] {
+        let p = corners(half);
+        let eps = limit(half * 2f64.sqrt());
+        let mut cases: Vec<(f64, f64)> = Vec::new();
+        for decade in [1e-9, 1e-8, 1e-7, 1e-6, 1e-5] {
+            cases.extend([1.0, 2.0, 5.0].map(|m| (0.3, m * decade)));
+        }
+        cases.push((0.3, 1e-4));
+        for along in [0.0, 0.7, 2.9] {
+            cases.extend([0.3, 0.4, 0.5, 0.7, 0.9, 1.0, 1.1, 2.0].map(|m| (along, m * eps)));
+        }
+        for (along, by) in cases {
+            for by in [by, -by] {
+                let what = format!("a square of {} at {along}, turned by {by:e}", 2.0 * half);
+                let (a, b) = (turned(&p, along), turned(&p, along + by));
+                let m = hull(polygon(&a), 0.0, polygon(&b), h);
+                let m = m.unwrap_or_else(|e| panic!("{what}: {e}"));
+                if half < 1000.0 {
+                    assert_clean(&m.body, &what);
+                } else {
+                    assert_nothing_found(&m.body, &what);
+                }
+                assert_volume(&m.body, exact(&a, &b, 0.0, h), &what);
+                // By the limit of the turn, and by half the resolution at the side's end.
+                let over = (by.abs() / eps).max(2.0 * half * by.abs() / 0.5e-5);
+                let walls = m.faces.walls.len();
+                if over < 0.99 {
+                    assert_eq!(walls, 4, "{what}");
+                } else if over > 1.01 {
+                    assert_eq!(walls, 8, "{what}");
+                } else {
+                    assert!(walls >= 4, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// A wall is cut in two along the fold that stands out, whichever way the square is turned. Along
+/// the other one the body is hollow there by about the resolution, which its volume doesn't tell.
+#[test]
+fn a_wall_cut_in_two_folds_outward() {
+    for (half, h) in [(10.0, 10.0), (5000.0, 5000.0)] {
+        let p = corners(half);
+        let eps = limit(half * 2f64.sqrt());
+        for along in [0.0, 0.3, 0.7, 2.9] {
+            for by in [0.6, 0.9, -0.6, -0.9].map(|m| m * eps) {
+                let (a, b) = (turned(&p, along), turned(&p, along + by));
+                let m = hull(polygon(&a), 0.0, polygon(&b), h);
+                let m = m.unwrap_or_else(|e| panic!("{half} at {along}, {by:e}: {e}"));
+                assert_eq!(m.faces.walls.len(), 8, "{half} at {along}, {by:e}");
+                let low = a.iter().map(|c| Point3::new(c[0], c[1], 0.0));
+                let high = b.iter().map(|c| Point3::new(c[0], c[1], h));
+                let all: Vec<Point3> = low.chain(high).collect();
+                for &f in &m.faces.walls {
+                    let Surface::Plane(plane) = m.body.face(f).unwrap().surface() else {
+                        panic!("a wall between two sides is flat");
+                    };
+                    let (o, n) = (plane.frame().origin(), plane.frame().z().as_vec());
+                    let inward = (Point3::new(0.0, 0.0, h / 2.0) - o).dot(n).signum();
+                    for &c in &all {
+                        let depth = inward * (c - o).dot(n);
+                        assert!(depth > -1e-7, "{half} at {along}, {by:e}: {depth:e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A square of 20 with its lower side bent by `bend` in the middle.
+fn bent(bend: f64) -> Vec<[f64; 2]> {
+    let (s, c) = bend.sin_cos();
+    vec![
+        [-10.0, -10.0],
+        [0.0, -10.0],
+        [10.0 * c, 10.0 * s - 10.0],
+        [10.0, 10.0],
+        [-10.0, 10.0],
+    ]
+}
+
+/// A side whose normal is between those of a side bent by just more than the limit, and within the
+/// limit of both. It is at one normal with one of them, and both halves are kept.
+#[test]
+fn a_square_under_a_side_bent_past_the_limit_is_built() {
+    let eps = limit(200f64.sqrt());
+    for along in [0.0, 0.3] {
+        for part in [0.1, 0.5, 0.9] {
+            let a = turned(&corners(10.0), along + part * eps);
+            let b = turned(&bent(1.05 * eps), along);
+            let what = format!("at {along}, turned by {part} of the limit");
+            let m = hull(polygon(&a), 0.0, polygon(&b), 10.0);
+            let m = m.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_clean(&m.body, &what);
+            assert_volume(&m.body, exact(&a, &b, 0.0, 10.0), &what);
+        }
+    }
+}
+
+/// At the limit itself, double by double: whether two sides are at one normal was asked again for
+/// each wall, and answered both ways.
+#[test]
+fn squares_turned_by_the_limit_itself_are_built() {
+    let p = corners(10.0);
+    let eps = limit(200f64.sqrt());
+    for k in 0..8 {
+        let along = 0.157 * f64::from(k) + 0.01;
+        for way in [-1.0, 1.0] {
+            for j in -5..=5 {
+                let by = way * (eps + f64::from(j) * 8e-17);
+                let (a, b) = (turned(&p, along), turned(&turned(&p, by), along));
+                let m = hull(polygon(&a), 0.0, polygon(&b), 10.0);
+                let m = m.unwrap_or_else(|e| panic!("{along}, {by:e}: {e}"));
+                assert_valid(&m.body);
+                assert_eq!(m.faces.walls.len(), 8, "{along}, {by:e}");
+            }
+        }
+    }
+}
+
+/// Other polygons over each other, turned and moved, one with a side bent by about the limit.
+#[test]
+fn other_polygons_turned_by_next_to_nothing_are_built() {
+    let ring = |n: u32, r: f64| -> Vec<[f64; 2]> {
+        (0..n)
+            .map(|i| {
+                let (s, c) = (2.0 * PI * f64::from(i) / f64::from(n)).sin_cos();
+                [r * c, r * s]
+            })
+            .collect()
+    };
+    let sagging = |by: f64| {
+        vec![
+            [-10.0, -10.0],
+            [0.0, -10.0 - 5.0 * by],
+            [10.0, -10.0],
+            [10.0, 10.0],
+            [-10.0, 10.0],
+        ]
+    };
+    let long = vec![[-50.0, -2.0], [50.0, -2.0], [50.0, 2.0], [-50.0, 2.0]];
+    let pairs = [
+        ("triangles", ring(3, 12.0), ring(3, 12.0)),
+        ("hexagons", ring(6, 10.0), ring(6, 7.0)),
+        ("a triangle and a hexagon", ring(3, 12.0), ring(6, 12.0)),
+        ("a long side over a short one", corners(5.0), long.clone()),
+        ("a short side over a long one", long, corners(5.0)),
+        ("one side bent by 1e-6", sagging(1e-6), corners(10.0)),
+        ("one side bent by 5e-7", corners(10.0), sagging(5e-7)),
+    ];
+    for (name, p, q) in pairs {
+        for along in [0.0, 1.1] {
+            for by in [1e-7, 2e-7, 4e-7, 6e-7, 8e-7, 1.5e-6] {
+                for by in [by, -by] {
+                    let what = format!("{name} at {along}, turned by {by:e}");
+                    let a = turned(&p, along);
+                    let b: Vec<[f64; 2]> = turned(&q, along + by)
+                        .iter()
+                        .map(|[x, y]| [x + 1.0, y - 0.5])
+                        .collect();
+                    let m = hull(polygon(&a), 0.0, polygon(&b), 10.0);
+                    let m = m.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_clean(&m.body, &what);
+                    assert_volume(&m.body, exact(&a, &b, 0.0, 10.0), &what);
+                }
+            }
+        }
+    }
+}
+
+/// The square `core` with its corners rounded by `r` about them, from its first side on, or from
+/// the arc after it.
+fn rounded(core: &[[f64; 2]], r: f64, arc_first: bool) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let steps: Vec<_> = sides(core).collect();
+    let n = steps.len();
+    let point = |c: [f64; 2], d: [f64; 2]| {
+        let l = d[0].hypot(d[1]);
+        Point2::new(c[0] + r * d[1] / l, c[1] - r * d[0] / l)
+    };
+    for i in 0..n {
+        let ((a, d), (b, e)) = (steps[i], steps[(i + 1) % n]);
+        out.push(Segment::line(point(a, d), point(b, d)));
+        let centre = Point2::new(b[0], b[1]);
+        out.push(Segment::arc(
+            centre,
+            point(b, d),
+            point(b, e),
+            Sense::Forward,
+        ));
+    }
+    if arc_first {
+        out.rotate_left(1);
+    }
+    out
+}
+
+/// Arcs beside the sides. Turned by more than the limit, each arc was cut by the other section's
+/// sides into a piece shorter than the resolution, which is no edge: for a radius of 0.1 up to a
+/// turn of 1e-4. The walls are two triangles a side and one cone a corner; where the piece is
+/// longer than that, it has a wall of its own.
+#[test]
+fn rounded_squares_turned_by_next_to_nothing_are_built() {
+    for r in [0.1, 3.0] {
+        let core = corners(10.0 - r);
+        for (k, by) in [3e-7, 5e-7, 1e-6, 3e-6, 1e-5, 5e-5, 5e-4]
+            .into_iter()
+            .enumerate()
+        {
+            for along in [0.0, 0.4, 2.1] {
+                for by in [by, -by] {
+                    let what = format!("rounded by {r} at {along}, turned by {by:e}");
+                    let (p, q) = (turned(&core, along), turned(&core, along + by));
+                    let (a, b) = (rounded(&p, r, k % 2 == 1), rounded(&q, r, k % 3 == 1));
+                    let m = hull(a, 0.0, b, 10.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_valid(&m.body);
+                    assert_volume(&m.body, exact(&p, &q, r, 10.0), &what);
+                    // Each side's end leaves the plane by this much.
+                    let off = 2.0 * (10.0 - r) * by.abs();
+                    let want = match (off < 0.5e-5, r * by.abs() < 1e-5) {
+                        (true, _) => 8,
+                        (_, true) => 12,
+                        _ => 16,
+                    };
+                    assert_eq!(m.faces.walls.len(), want, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// A circle over a square, in any direction. The point of the circle at the walk's first normal was
+/// read again a turn later, and the last wall didn't always end where the first one starts.
+#[test]
+fn a_turned_square_to_a_round_is_built() {
+    for k in 0..24 {
+        let along = 0.13 * f64::from(k) + 0.05;
+        let p = turned(&corners(10.0), along);
+        let m = hull(polygon(&p), 0.0, disk(0.0, 0.0, 6.0), 10.0);
+        let m = m.unwrap_or_else(|e| panic!("{along}: {e}"));
+        assert_valid(&m.body);
+        assert_eq!(planes(&m.body, &m), 4, "{along}");
+        let want = 10.0 * (400.0 + 36.0 * PI + 240.0) / 3.0;
+        assert_near(measure(&m.body).volume, want, 1e-9, "volume");
+    }
+}
+
+/// Two circles whose seams stand in different directions make the same frustum. Seams 2e-6 apart
+/// are nearer than the resolution on the small circle and farther on the large one, and the way
+/// round is the long one there.
+#[test]
+fn circles_with_their_seams_apart_are_built() {
+    let apart = (0..24).map(|k| 0.26 * f64::from(k) + 0.05);
+    for seam in apart.chain([2e-6, -2e-6]) {
+        let (s, c) = seam.sin_cos();
+        let (o, x) = (Point3::new(0.0, 0.0, 9.0), Vec3::new(c, s, 0.0));
+        let top = Frame::new(o, Vec3::new(0.0, 0.0, 1.0), x).unwrap();
+        let m = loft_hull(
+            &[
+                Section::new(level(0.0), disk(0.0, 0.0, 6.0)),
+                Section::new(top, disk(0.0, 0.0, 4.0)),
+            ],
+            &mut PlainCx::new().cx(&Document::default()),
+        );
+        let m = m.unwrap_or_else(|e| panic!("{seam:e}: {e}"));
+        assert_valid(&m.body);
+        let want = PI * 3.0 * (36.0 + 24.0 + 16.0);
+        assert_volume(&m.body, want, "volume");
+    }
+}
+
 /// A slot drawn from the middle of a side is the slot drawn from its end. It has no corner to start
 /// at, and the walls left out the half the drawing starts with.
 #[test]
@@ -332,6 +707,30 @@ fn a_slot_drawn_from_the_middle_of_a_side_is_whole() {
         walls.push(p.faces.walls.len());
     }
     assert_eq!(walls, [4, 4]);
+}
+
+/// To a point, with one side bent by about the limit, and by the limit itself double by double: one
+/// wall for it or two, and none left out, from whichever side the drawing starts.
+#[test]
+fn a_side_bent_by_about_the_limit_is_whole_to_a_point() {
+    let eps = limit(200f64.sqrt());
+    let about = [0.5, 0.9, 1.1, 1.9, 3.0].map(|m| (m * eps, Some(if m < 1.0 { 4 } else { 5 })));
+    let at = (-20..=20).map(|j| (eps + f64::from(j) * 2e-17, None));
+    for (bend, want) in about.into_iter().chain(at) {
+        for along in [0.0, 0.638, 1.0, 1.58, 2.5] {
+            for first in [0, 4] {
+                let what = format!("{along} from {first}, bent by {bend:e}");
+                let mut p = turned(&bent(bend), along);
+                p.rotate_left(first);
+                let m = to_point(polygon(&p), Point3::new(0.0, 0.0, 10.0));
+                let m = m.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_valid(&m.body);
+                assert_volume(&m.body, 10.0 * mixed(&p, &p) / 3.0, &what);
+                let walls = m.faces.walls.len();
+                assert!(want.is_none_or(|w| w == walls), "{what}: {walls}");
+            }
+        }
+    }
 }
 
 /// An arc that starts a little off the side before it, by less than the limit, is taken as smooth
