@@ -105,7 +105,6 @@ use scx_forms::fill::basis::{TensorBasis, Term};
 use scx_forms::fill::linkage::{Jet, MAX_CONTINUITY};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Owed;
-use scx_num::consts::GAUSS_LEGENDRE_6;
 use scx_num::fmath;
 use scx_num::frame::Sense;
 use scx_num::ordered_solve::{Normal, SolveError};
@@ -167,6 +166,18 @@ const FOLD_SAMPLES: usize = 24;
 const PAST_SAMPLES: usize = 8;
 /// The point search's first grid (the pin's `nearest` grid).
 const NEAREST_GRID: usize = 24;
+/// Six-point Gauss-Legendre nodes and weights on `[-1, 1]` (the pin's `GAUSS6`), to 15 digits: up to
+/// 13 units in the last place off `scx_num::consts::GAUSS_LEGENDRE_6`. Kept apart because rounding
+/// chooses the net where a ring's equations are nearly singular, and other digits choose another
+/// (`scx-repair`'s `rims_of_one_or_two_arcs_read_their_edges_held_form`, its snow rim).
+const GAUSS6: [(f64, f64); 6] = [
+    (-0.932_469_514_203_152, 0.171_324_492_379_170),
+    (-0.661_209_386_466_265, 0.360_761_573_048_139),
+    (-0.238_619_186_083_197, 0.467_913_934_572_691),
+    (0.238_619_186_083_197, 0.467_913_934_572_691),
+    (0.661_209_386_466_265, 0.360_761_573_048_139),
+    (0.932_469_514_203_152, 0.171_324_492_379_170),
+];
 
 /// What [`iso_fill`] is asked for besides its sides.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3301,7 +3312,7 @@ fn gram(kv: &KnotVector, m: usize) -> Result<Vec<Vec<Vec<f64>>>, PatchError> {
         let (Some(&lo), Some(&hi)) = (w.first(), w.get(1)) else {
             continue;
         };
-        for (x, wt) in GAUSS_LEGENDRE_6 {
+        for (x, wt) in GAUSS6 {
             let t = 0.5 * (lo + hi) + 0.5 * (hi - lo) * x;
             let weight = 0.5 * (hi - lo) * wt;
             let jet = kv
