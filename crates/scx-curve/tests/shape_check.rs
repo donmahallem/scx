@@ -708,22 +708,32 @@ fn a_corner_that_fills_a_span_and_clears_the_tolerance_passes() {
     }
 }
 
-/// A straight quadratic that slows down to `least` at its simple knot and speeds up again fails
-/// test 12 there below the tolerance, `5.0e-4`, and passes above it. The speed's rate jumps from
-/// -10 to 10 and has no zero.
+/// A straight quadratic that slows down from 12 to `least` at its simple knot and speeds up to 6
+/// again fails test 12 there below the tolerance, `4.0e-4`, and passes above it. The speed's rate
+/// jumps from -12 to 3 and has no zero. Certified and sampled, and run backwards.
 #[test]
 fn a_least_speed_at_a_simple_knot_is_read() {
-    let knots = [0., 0., 0., 1., 2., 2., 2.];
-    for (least, slow) in [(2e-4, true), (4.9e-4, true), (5.1e-4, false)] {
-        let xs = [0., 5., 5. + least, 10. + least];
-        let want = if slow {
-            ShapeVerdict::Fails {
-                test: ShapeTest::Speed,
-                at: 1.0,
+    let knots = [0., 0., 0., 1., 3., 3., 3.];
+    let mut wrong = Vec::new();
+    for (least, slow) in [(2e-4, true), (3.9e-4, true), (4.1e-4, false)] {
+        let xs = [0., 6., 6. + 1.5 * least, 12. + 1.5 * least];
+        let forward = curve(2, &knots, &xs.map(|x| [x, 0., 0.]));
+        let back = Arc::new(forward.reversed());
+        for (c, knot) in [(forward, 1.0), (back, -1.0)] {
+            for proofs in [Proofs::Prove, Proofs::Sample] {
+                let v = run_in(&c, proofs);
+                let right = match v {
+                    ShapeVerdict::Fails { test, at } => {
+                        let off = if proofs == Proofs::Prove { 0.0 } else { 1e-6 };
+                        slow && test == ShapeTest::Speed && f64::abs(at - knot) <= off
+                    }
+                    _ => !slow && v == ShapeVerdict::Passes,
+                };
+                if !right {
+                    wrong.push(format!("{least:e} at {knot}, {proofs:?}: {v:?}"));
+                }
             }
-        } else {
-            ShapeVerdict::Passes
-        };
-        assert_eq!(run(curve(2, &knots, &xs.map(|x| [x, 0., 0.]))), want);
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
