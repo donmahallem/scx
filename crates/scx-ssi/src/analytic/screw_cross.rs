@@ -5,8 +5,8 @@
 //!
 //! The net is affine in the profile's `v` at each net parameter `t` ([`super::screw_plane`]):
 //! with the boundary rows `X_0(t)` and `X_1(t)` at `v_0` and `v_1` (homogeneous `X_h / w`,
-//! one weight `w`), a point is `X_0 + s (X_1 - X_0)` for `s` in `[0, 1]`. A cylinder of
-//! radius `R` on the axis `C + h z` holds the points whose part `P x = x - z (z . x)` across
+//! one weight `w`; read between the net's own edges, [`Ruled`]), a point is
+//! `X_0 + s (X_1 - X_0)` for `s` in `[0, 1]`. A cylinder of radius `R` on the axis `C + h z` holds the points whose part `P x = x - z (z . x)` across
 //! the axis is `R` long, so with `U = P (X_0h - C w)` and `V = P (X_1h - X_0h)`
 //!
 //! `w^2 (rho^2 - R^2) = G(t, s) = a s^2 + b s + c`, `a = V . V`, `b = 2 U . V`,
@@ -71,7 +71,7 @@ use scx_nurbs::{Approach, KnotVector, NurbsCurve};
 use scx_surface::{Cylinder, Definition, Generator, Motion, Procedural, Surface};
 
 use super::coaxial::{Form, Revolution};
-use super::screw_plane::{Cutter, clip_curve};
+use super::screw_plane::{Cutter, Ruled, clip_curve};
 use super::section::Order;
 use super::{Contact, GivenPcurve, Intersection, IntersectionCurve};
 
@@ -189,16 +189,17 @@ fn section(
     if !(v1 > v0 && u1 > u0) {
         return None;
     }
-    let rows = [m.path(origin).ok()?, m.path(origin + direction).ok()?];
-    let spans = spans_of(&rows, [v0, v1], (rev.axes.o, rev.axes.z), r)?;
-    // The rounding of the rows' points, and of `G` (squares of lengths as far as the reach).
-    let reach = [origin, origin + direction]
-        .iter()
-        .map(|p| p.to_vec().length())
-        .fold(rev.reach + rev.axes.o.to_vec().length(), f64::max)
-        + (v0.abs().max(v1.abs()) * direction.length());
+    let line = Ruled::new(origin, direction, range);
+    let places = [line.place(v0), line.place(v1)];
+    let spans = spans_of(&line.rows(m)?, places, (rev.axes.o, rev.axes.z), r)?;
+    // The rounding of the rows' points and of the wall's `v`, as large as the line is stated.
+    let cutter_reach = rev.reach + rev.axes.o.to_vec().length();
+    let reach = line.reach([v0, v1], cutter_reach);
     let rounding = 64.0 * f64::EPSILON * reach;
-    let g_round = 64.0 * f64::EPSILON * (reach + r) * (reach + r);
+    // The rounding of `G`, squares of lengths worked out from the rows' points alone: of the
+    // wall's size. By the line's own origin far away the squares would pass any tolerance.
+    let g_reach = line.reach_between(places, cutter_reach) + r;
+    let g_round = 64.0 * f64::EPSILON * g_reach * g_reach;
     let room = tol - wall.bound() - rounding;
     if !(room > 0.0) {
         return None;
@@ -253,11 +254,12 @@ fn section(
     })
 }
 
-/// The rows' spans over `[v_0, v_1]` with `G`'s coefficients against the cylinder on the axis
-/// `(o, z)` of radius `r`; `None` where the rows do not split alike.
+/// The rows' spans between the places `[s0, s1]` ([`Ruled::place`]) with `G`'s coefficients
+/// against the cylinder on the axis `(o, z)` of radius `r`; `None` where the rows do not split
+/// alike.
 fn spans_of(
     rows: &[NurbsCurve<3>; 2],
-    [v0, v1]: [f64; 2],
+    [s0, s1]: [f64; 2],
     (o, z): (Point3, Vec3),
     r: f64,
 ) -> Option<Vec<Span>> {
@@ -280,13 +282,13 @@ fn spans_of(
             return None;
         }
         let pairs = [(a[0], b[0]), (a[1], b[1]), (a[2], b[2])];
-        let row = |v: f64| -> [[f64; 3]; 3] {
+        let row = |s: f64| -> [[f64; 3]; 3] {
             pairs.map(|(p, q)| {
                 let (p, q) = (Vec3::from_array(p.0), Vec3::from_array(q.0));
-                (p * (1.0 - v) + q * v).to_array()
+                (p * (1.0 - s) + q * s).to_array()
             })
         };
-        let (x0, x1) = (row(v0), row(v1));
+        let (x0, x1) = (row(s0), row(s1));
         let w = a.map(|p| p.1);
         let u: [Vec3; 3] = [(x0[0], w[0]), (x0[1], w[1]), (x0[2], w[2])]
             .map(|(x, wk)| across(Vec3::from_array(x) - o.to_vec() * wk));
@@ -325,6 +327,7 @@ fn spans_of(
 /// What the pieces of one pair share.
 struct Ctx<'a> {
     spans: &'a [Span],
+    /// The window along the line, in the wall's own parameter.
     v: [f64; 2],
     wall: &'a Procedural,
     cutter: Cutter<'a>,
