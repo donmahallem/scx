@@ -4,7 +4,8 @@
 //! of an overdetermined one ([`least_squares`], Householder QR; [`triangular_factor`] its
 //! triangle, for several over one matrix). The two solves follow solidcore's
 //! (`blend_setback.rs`, `affine_solutions` and `least_squares`). The square solves are
-//! [`crate::matrix`]'s.
+//! [`crate::matrix`]'s, and [`cholesky_factor`] is the factor of a symmetric positive definite
+//! matrix.
 
 use crate::limits::fits;
 use crate::matrix::Matrix;
@@ -115,6 +116,42 @@ pub fn affine_solutions(a: &Matrix, b: &[f64], tolerance: f64) -> Option<AffineS
     }
     (finite(&origin) && directions.iter().all(|z| finite(z)))
         .then_some(AffineSolutions { origin, directions })
+}
+
+/// Puts the lower triangle `L` of `A = L Lᵀ` in the place of the lower triangle of `a`, the
+/// symmetric `A` of `n` rows, row after row; what is above the diagonal is not read and stays.
+/// Each entry loses its products in the order of the columns. No pivoting, which a positive
+/// definite matrix does not need.
+///
+/// `false` where a pivot is not positive and finite, so `A` is not positive definite (or too
+/// near to it for the rounding), or where `a` is not `n` by `n`. `a` has no meaning then.
+#[must_use]
+pub fn cholesky_factor(a: &mut [f64], n: usize) -> bool {
+    if n.checked_mul(n) != Some(a.len()) {
+        return false;
+    }
+    for i in 0..n {
+        let Some((done, rest)) = a.split_at_mut_checked(i * n) else {
+            return false;
+        };
+        for (j, row) in done.chunks_exact(n).enumerate() {
+            let (Some((left, [x, ..])), Some((above, [d, ..]))) =
+                (rest.split_at_mut_checked(j), row.split_at_checked(j))
+            else {
+                return false;
+            };
+            *x = left.iter().zip(above).fold(*x, |v, (l, m)| v - l * m) / d;
+        }
+        let Some((left, [x, ..])) = rest.split_at_mut_checked(i) else {
+            return false;
+        };
+        let pivot = left.iter().fold(*x, |v, l| v - l * l);
+        if !(pivot > 0.0 && pivot.is_finite()) {
+            return false;
+        }
+        *x = pivot.sqrt();
+    }
+    true
 }
 
 /// The `x` at which `|A x - b|` is least, by Householder QR: `None` for fewer rows than
@@ -613,6 +650,57 @@ mod tests {
             .chunks(a.num_columns())
             .map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum())
             .collect()
+    }
+
+    /// `L Lᵀ` of a lower triangle of whole numbers gives the triangle back with no rounding, and
+    /// what was above the diagonal is still there.
+    #[test]
+    fn a_cholesky_factor_is_the_triangle_the_matrix_was_made_of() {
+        for n in 0..7usize {
+            let triangle = |i: usize, j: usize| match i.cmp(&j) {
+                core::cmp::Ordering::Less => 0.0,
+                core::cmp::Ordering::Equal => (i + 1) as f64,
+                core::cmp::Ordering::Greater => (i * 5 + j * 3) as f64 % 7.0 - 3.0,
+            };
+            let above = |i: usize, j: usize| (100 * i + j) as f64;
+            let mut a = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    a[i * n + j] = if j > i {
+                        above(i, j)
+                    } else {
+                        (0..n).map(|k| triangle(i, k) * triangle(j, k)).sum()
+                    };
+                }
+            }
+            assert!(cholesky_factor(&mut a, n), "{n}");
+            for i in 0..n {
+                for j in 0..n {
+                    let want = if j > i { above(i, j) } else { triangle(i, j) };
+                    assert_eq!(a[i * n + j], want, "{n}: {i} {j}");
+                }
+            }
+        }
+    }
+
+    /// A pivot that is zero, negative, NaN or infinite, in the first row or after it, and a
+    /// slice of another size.
+    #[test]
+    fn a_matrix_with_no_cholesky_factor_is_refused() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(!cholesky_factor(&mut [bad], 1), "{bad}");
+            assert!(!cholesky_factor(&mut [1.0, 0.0, 0.0, bad], 2), "{bad}");
+        }
+        // singular, and indefinite with a positive diagonal
+        assert!(!cholesky_factor(&mut [1.0, 1.0, 1.0, 1.0], 2));
+        assert!(!cholesky_factor(&mut [1.0, 2.0, 2.0, 1.0], 2));
+        // an entry beside the diagonal that is no number, or whose square overflows
+        for bad in [f64::NAN, f64::INFINITY, 1.0e200] {
+            assert!(!cholesky_factor(&mut [1.0, bad, bad, 1.0], 2), "{bad}");
+        }
+        for (len, n) in [(0, 1), (3, 2), (5, 2), (0, usize::MAX)] {
+            assert!(!cholesky_factor(&mut vec![1.0; len], n), "{len} {n}");
+        }
     }
 
     /// Two independent equations and their sum in four unknowns: a rank of 2, so two
