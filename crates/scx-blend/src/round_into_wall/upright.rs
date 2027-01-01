@@ -99,7 +99,7 @@ pub(super) fn upright_column(
     let run: Vec<EdgeId> = chain.iter().map(|&(g, _)| g).collect();
     let mut budget = cx.budget();
     let read = feet_of_run(&run, &BTreeMap::new(), &mut budget, cx.stop);
-    cx.scratch.note_charged(budget.used());
+    cx.scratch.note_charged(budget.uncounted());
     let (of_run, _) = read?;
     // carried on with a leaning wall it runs on into (above)
     if run.iter().any(|g| leant.contains(g)) {
@@ -205,7 +205,7 @@ fn ends_at_picks(
             }
             let mut budget = cx.budget();
             let concave = concave_edge(body, g, size, &mut budget, cx);
-            cx.scratch.note_charged(budget.used());
+            cx.scratch.note_charged(budget.uncounted());
             let mut next_blended = false;
             for w in faces_of(body, g) {
                 if w != f && blended(body, w, g, picked, size, cx)? {

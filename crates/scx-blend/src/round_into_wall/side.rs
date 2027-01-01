@@ -212,7 +212,7 @@ impl Footing {
             }
             let mut budget = cx.budget();
             let concave = concave_edge(body, g, size, &mut budget, cx);
-            cx.scratch.note_charged(budget.used());
+            cx.scratch.note_charged(budget.uncounted());
             if concave? != Some(true) {
                 continue;
             }
@@ -373,7 +373,7 @@ pub(super) fn cone_columns(
                 break;
             }
         }
-        cx.scratch.note_charged(budget.used());
+        cx.scratch.note_charged(budget.uncounted());
         if inside_pick? {
             continue;
         }
@@ -428,7 +428,7 @@ pub(super) fn end_feet(
             }
             let mut budget = cx.budget();
             let concave = concave_edge(body, g, size, &mut budget, cx);
-            cx.scratch.note_charged(budget.used());
+            cx.scratch.note_charged(budget.uncounted());
             // a bend that is not read may be a wall's
             if concave? == Some(false) {
                 continue;

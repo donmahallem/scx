@@ -90,7 +90,7 @@ pub(super) fn leaning_runs(
             cx.stop,
         )
     };
-    cx.scratch.note_charged(budget.used());
+    cx.scratch.note_charged(budget.uncounted());
     let beside_feet = beside_feet?;
     let (joined, left_out) = if slanted.is_empty() {
         (Vec::new(), Vec::new())
@@ -107,7 +107,7 @@ pub(super) fn leaning_runs(
         let mut budget = cx.budget();
         let set = (size, blend, &frame);
         let read = rounded_runs(body, up, (&open, curved), on_face, set, &mut budget, cx);
-        cx.scratch.note_charged(budget.used());
+        cx.scratch.note_charged(budget.uncounted());
         read?
     };
     leant.extend(left_out);
@@ -137,7 +137,7 @@ pub(super) fn leaning_runs(
                 }
             }
         }
-        cx.scratch.note_charged(budget.used());
+        cx.scratch.note_charged(budget.uncounted());
         read?;
     } else {
         let runs = joined.into_iter();
@@ -246,7 +246,7 @@ fn walls_to_carry(
         } else {
             proved_far(body, feet, on_face, REACH * size, &mut budget, cx)
         };
-        cx.scratch.note_charged(budget.used());
+        cx.scratch.note_charged(budget.uncounted());
         if far? {
             return Err(Left::Out);
         }
@@ -257,7 +257,7 @@ fn walls_to_carry(
         let mut budget = cx.budget();
         let on = (up, &frame, size);
         let read = leaning_walls(body, run, on, (&mut budget, cx.stop));
-        cx.scratch.note_charged(budget.used());
+        cx.scratch.note_charged(budget.uncounted());
         read?
     };
     let Some((mut walls, outline)) = read else {
@@ -295,7 +295,7 @@ fn hold_until(
         let of = (run.as_slice(), rounds.as_slice());
         let mut budget = cx.budget();
         let read = covered_until(body, of, walls.convex, beside, &mut budget, cx);
-        cx.scratch.note_charged(budget.used());
+        cx.scratch.note_charged(budget.uncounted());
         match read? {
             Covered::ByWalls => {}
             Covered::To(station) => walls.until = Some(station),
@@ -333,14 +333,14 @@ fn span_of_run(
     let LeaningRun { run, rounds, feet } = on;
     let mut budget = cx.budget();
     let arcs = outline_rounds(body, rounds, (&frame, GROW * size), &mut budget, cx);
-    cx.scratch.note_charged(budget.used());
+    cx.scratch.note_charged(budget.uncounted());
     let Some(arcs) = arcs? else {
         return Err(Left::Noted);
     };
     outline.extend(arcs);
     let mut budget = cx.budget();
     let read = feet_of_run(feet, beside_feet, &mut budget, cx.stop);
-    cx.scratch.note_charged(budget.used());
+    cx.scratch.note_charged(budget.uncounted());
     let (of_run, at_ends) = read?;
     // one flat wall on one straight foot that ends several picks holds the blend of each on its
     // whole plane, which it is then the only bound of (row PF13424)

@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use scx_boolean::{BooleanOp, boolean};
-use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
+use scx_brep::op::{Cx, NoTrace, Scratch, Settings, Warning, WarningKind};
 use scx_brep::{Brep, Document, FaceId};
 use scx_check::{Scope, check};
 use scx_make::{Span, extrude};
@@ -17,7 +17,7 @@ use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_offset::{Join, offset_faces};
+use scx_offset::{Join, PastEnd, offset_faces_with};
 use scx_planar::{Region, Segment};
 use scx_surface::Surface;
 
@@ -170,7 +170,10 @@ fn on_nets(body: &Brep) -> Brep {
 }
 
 /// Run `i` of the wall moved by `d` and run `j` of the roof by `e`, out of the bar, on the bar and on the
-/// pocket of its shape, flat and with `nets` on nets too, both modes, in either order: by hand.
+/// pocket of its shape, flat and with `nets` on nets too, both modes, in either order: by hand. The runs go
+/// on past the folds ([`PastEnd::AsBefore`]): to stop there is the default, and not built round two faces. In
+/// each row a run that moves goes past the end of a run beside it, where stopping leaves another volume: that is
+/// refused by name, or made as before with the warning that the end is not decided, never without a word.
 fn moves(wall: &Prof, roof: &Prof, i: (usize, f64), j: (usize, f64), nets: bool) {
     let (want, corners) = by_hand(lines(wall, i), lines(roof, j));
     let bar = bar(wall, roof);
@@ -191,8 +194,27 @@ fn moves(wall: &Prof, roof: &Prof, i: (usize, f64), j: (usize, f64), nets: bool)
                 for asks in [[(f, i.1), (g, j.1)], [(g, j.1), (f, i.1)]] {
                     let said = format!("{on} {into} {p:?} {asks:?}");
                     let asks = asks.map(|(f, d)| (f, Length::from_mm(into * d)));
+                    if on == "flat" {
+                        let told = run(p, |cx| {
+                            let on = PastEnd::Stop;
+                            match offset_faces_with(&body, &asks, Join::Extend, on, cx) {
+                                Ok(made) => {
+                                    let undecided =
+                                        |w: &Warning| w.kind == WarningKind::EndNotDecided;
+                                    made.report.warnings.iter().any(undecided)
+                                        && (vol(&made.body) - want).abs() < 1e-3
+                                }
+                                Err(e) => format!("{e:?}").contains("PastFold"),
+                            }
+                        });
+                        assert!(
+                            told,
+                            "{said}: neither refused by name nor made as before with a word"
+                        );
+                    }
                     let made = run(p, |cx| {
-                        let made = offset_faces(&body, &asks, Join::Extend, cx);
+                        let on = PastEnd::AsBefore;
+                        let made = offset_faces_with(&body, &asks, Join::Extend, on, cx);
                         let made = made.unwrap_or_else(|e| panic!("{said}: {e:?}")).body;
                         assert!(check(&made, cx, Scope::Full).unwrap().is_clean(), "{said}");
                         made

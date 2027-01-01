@@ -78,6 +78,7 @@ use scx_num::eft::two_sum;
 use scx_num::expansion::Expansion;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
+use scx_num::extent3d::Extent3d;
 use scx_num::fmath;
 use scx_num::units::Accuracy;
 use scx_num::vector2d::Point2;
@@ -3234,14 +3235,8 @@ impl<'a> Railed<'a> {
 /// The size of the loft through `curves`, read off their control points, and the planes its stations
 /// keep along `rails`.
 fn sized_by(rails: &[NurbsCurve<3>], curves: &CompatibleCurves<3>) -> (f64, Vec<SidePlane>) {
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for q in curves.points() {
-        for ((l, h), &x) in lo.iter_mut().zip(hi.iter_mut()).zip(q.iter()) {
-            *l = l.min(x);
-            *h = h.max(x);
-        }
-    }
-    let size = Point3::from_array(lo).distance(Point3::from_array(hi));
+    let size = Extent3d::hull(curves.points().iter().map(|&p| Point3::from(p)))
+        .map_or(f64::INFINITY, |b| b.size().length());
     if rails.len() > 2 {
         return (size, Vec::new());
     }
@@ -3615,15 +3610,10 @@ fn first_zero(
             if let (Some(p), Some(m), Some(q)) = (a.1, arm, b.1) {
                 let least = (res / p.was.min(q.was)).min(LEAST);
                 let (p, m, q) = (size(p), size(m), size(q));
-                let chord = q - p;
-                let along = chord.dot(chord);
-                let foot = if along > 0.0 {
-                    p + chord * (-p.dot(chord) / along).clamp(0.0, 1.0)
-                } else {
-                    p
-                };
+                let near =
+                    scx_num::line::distance_to_segment(Point3::ORIGIN, p.to_point(), q.to_point());
                 let same = p == m && m == q;
-                if same || foot.length() > least + 4.0 * (m - (p + q) * 0.5).length() {
+                if same || near > least + 4.0 * (m - (p + q) * 0.5).length() {
                     continue;
                 }
             }
@@ -4031,8 +4021,7 @@ fn on_section_by<E>(
         }
         let (u, at) = match *piece {
             Piece::Line { a, b } => {
-                let ab = b - a;
-                let t = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+                let (_, t) = scx_num::line::nearest_on_segment_2d(p, a, b);
                 (t, piece.point(t))
             }
             Piece::Arc {

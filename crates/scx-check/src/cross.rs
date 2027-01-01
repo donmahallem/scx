@@ -983,6 +983,11 @@ pub(crate) use self::band::speeds;
 /// these charted curves against a plane only. Changing the domain
 /// against another curved surface can move a branch endpoint at a
 /// contact or a pole. Preserve those domains and ordinary line trims.
+///
+/// So for a net whose rims are splines in its parameters, against a plane. The control points of a smooth
+/// spline over a part of its knots lie past the part, by up to a span, and the box with them. Past the
+/// trim the wall may run on within the tolerance of the plane, where the tracer finds neither a curve nor a
+/// shared piece (row PF13385).
 /// perf: the pcurve extents are cached per face.
 fn asked_box(
     f: Face<'_>,
@@ -998,6 +1003,12 @@ fn asked_box(
     let loose = match f.surface() {
         Surface::Cone(_) => true,
         Surface::Cylinder(_) if against_plane => charted(f),
+        Surface::Nurbs(_) if against_plane => match splined(f, budget, stop) {
+            Ok(splined) => splined,
+            Err(Halt::Cancelled) => return Err(CheckError::Cancelled),
+            // as a spent enclosure's ([`enclosed_box`])
+            Err(_) => return Ok(None),
+        },
         Surface::Torus(_) => past(bx.x_max() - bx.x_min()) || past(bx.y_max() - bx.y_min()),
         _ => false,
     };
@@ -1046,6 +1057,40 @@ fn pair_box(
         budget,
         stop,
     )
+}
+
+/// Whether a use of `f` has a pcurve whose box may pass its range: a spline of degree 2 or more.
+// perf: a unit for each use up to the first such, for each pair of a net and a plane.
+fn splined(f: Face<'_>, budget: &mut Budget, stop: &Stop) -> Result<bool, Halt> {
+    any_paid(f.uses(), budget, stop, |u| {
+        matches!(
+            u.geom(),
+            UseGeom::Pcurve {
+                curve: Curve2::Nurbs(n),
+                ..
+            } if n.degree() > 1
+        )
+    })
+}
+
+/// Whether `look` holds of one of the `items`, each paid for before it is looked at, the stop asked every so many.
+fn any_paid<T>(
+    items: impl Iterator<Item = T>,
+    budget: &mut Budget,
+    stop: &Stop,
+    mut look: impl FnMut(T) -> bool,
+) -> Result<bool, Halt> {
+    const BLOCK: usize = 1024;
+    for (i, item) in items.enumerate() {
+        if i % BLOCK == 0 && stop.is_set() {
+            return Err(Halt::Cancelled);
+        }
+        budget.charge(1).map_err(|_| Halt::Exhausted)?;
+        if look(item) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a use of `f` has its pcurve read through the chart.
@@ -2021,11 +2066,11 @@ impl Read {
 /// `face`'s uv box clipped to its surface's domain: the box is grown by rounding past a
 /// NURBS surface's own knots, so it is read inside (as `scx_bodyq`'s face recognition does).
 fn inside_box(face: Face<'_>) -> Option<Extent2d> {
-    let bx = face.uv_box()?;
+    let bx = scx_surface::up_to_cut(face.surface(), face.uv_box()?)?;
     let dom = face.surface().domain();
     let clip = |lo: f64, hi: f64, d: ParamDomain| match d {
         ParamDomain::Bounded(e) => (lo.max(e.min()), hi.min(e.max())),
-        _ => d.up_to_cut(lo, hi),
+        _ => (lo, hi),
     };
     let (x0, x1) = clip(bx.x_min(), bx.x_max(), dom.u);
     let (y0, y1) = clip(bx.y_min(), bx.y_max(), dom.v);
@@ -5062,11 +5107,28 @@ fn pair<'n, 'b: 'n>(
                     return Ok(());
                 }
                 Err(cause) => {
-                    out.undecided.push(Undecided::SsiRefused {
-                        a: ia,
-                        b: ib,
-                        cause,
-                    });
+                    // Two faces proved to part from an edge they share cross nowhere, whatever the
+                    // tracer could not follow beside it (module `parting`, row PF13385).
+                    // perf: asked only for a pair that is undecided else.
+                    let part = !shared.is_empty()
+                        && match parting::faces_only_part(
+                            [a.surface(), b.surface()],
+                            [&ba.list, &bb.list],
+                            &shared,
+                            [allowed, res.zone().mm()],
+                            budget,
+                            stop,
+                        ) {
+                            Ok(part) => part,
+                            Err(h) => return halt(h, open, out),
+                        };
+                    if !part {
+                        out.undecided.push(Undecided::SsiRefused {
+                            a: ia,
+                            b: ib,
+                            cause,
+                        });
+                    }
                     return Ok(());
                 }
             }
@@ -5502,7 +5564,7 @@ fn pair<'n, 'b: 'n>(
             [a.surface(), b.surface()],
             [&pair.bounds[0].list, &pair.bounds[1].list],
             &shared,
-            allowed,
+            [allowed, res.zone().mm()],
             budget,
             stop,
         );
@@ -10206,7 +10268,9 @@ mod tests {
     use scx_brep::Document;
     use scx_num::math::Point2;
     use scx_nurbs::{KnotVector, NurbsCurve};
-    use scx_testkit::bodies::{Kind, generate};
+    use scx_testkit::bodies::{
+        Kind, ROUNDED_LATE, ROUNDED_SHORT, generate, quarter_arcs, round_net, round_sheet,
+    };
 
     use super::*;
 
@@ -12844,6 +12908,75 @@ mod tests {
         ));
     }
 
+    /// A stop set in the second block of a long look ends it there.
+    #[test]
+    fn a_long_look_stops_in_its_second_block() {
+        let (stop, mut looked) = (Stop::new(), 0);
+        let got = any_paid(0..4096, &mut Budget::unlimited(), &stop, |i| {
+            looked += 1;
+            if i == 1500 {
+                stop.set();
+            }
+            false
+        });
+        assert!(matches!(got, Err(Halt::Cancelled)));
+        assert_eq!(looked, 2048);
+    }
+
+    /// A net whose rims are lines keeps its box against a plane, and the look at its rims is paid for, a unit
+    /// a use, and stops.
+    #[test]
+    fn a_net_with_line_rims_pays_for_the_look_at_them() {
+        let (around, up) = (
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 4.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        );
+        let section = [
+            [3.0, 0.0],
+            [3.0, 3.0],
+            [-3.0, 3.0],
+            [-3.0, -3.0],
+            [3.0, -3.0],
+            [3.0, 0.0],
+        ];
+        let points = (section.iter())
+            .flat_map(|&[x, y]| [0.0, 2.0].map(|z| [x, y, z]))
+            .collect();
+        let net = NurbsSurface::new(
+            KnotVector::new(2, around).unwrap(),
+            KnotVector::new(1, up).unwrap(),
+            scx_nurbs_surface::Net::new(6, 2, points).unwrap(),
+            None,
+        )
+        .unwrap()
+        .with_period(ParamAxis::U)
+        .unwrap();
+        let cap = |z: f64, up: Vec3| Frame::new(Point3::new(0.0, 0.0, z), up, Vec3::X).unwrap();
+        let doc = Document::default();
+        let body =
+            scx_testkit::bodies::net_tube(&net, [cap(0.0, -Vec3::Z), cap(2.0, Vec3::Z)], &doc)
+                .unwrap()
+                .finish(&doc)
+                .unwrap()
+                .0;
+        let wall = (body.faces())
+            .find(|f| matches!(f.surface(), Surface::Nurbs(_)))
+            .unwrap();
+        let uses = wall.uses().count() as u64;
+        let stop = Stop::new();
+        let mut exact = Budget::new(uses);
+        assert_eq!(
+            asked_box(wall, true, &mut exact, &stop).unwrap(),
+            wall.uv_box()
+        );
+        assert_eq!(exact.used(), uses);
+        let mut short = Budget::new(uses - 1);
+        assert_eq!(asked_box(wall, true, &mut short, &stop).unwrap(), None);
+        stop.set();
+        let got = asked_box(wall, true, &mut Budget::unlimited(), &stop);
+        assert!(matches!(got, Err(CheckError::Cancelled)));
+    }
+
     /// Row PF6377: a pair is granted its share of the caller's budget or the cap, the less, and
     /// the grant keeps which: at the cap itself a larger budget grants no more.
     #[test]
@@ -14839,6 +14972,108 @@ mod tests {
             }
         }
         assert_eq!(Read::of(side.surface(), &on), Read::Cylinder);
+    }
+
+    /// The wall of radius 12 about z, 10 high, between the knots `corners[from]` and `corners[to]` of
+    /// its net closed along `axis`, which starts `quarter` quarters past the y axis; the middle of the
+    /// net's quarter `bent` `out` times as far off. And its face.
+    fn round_wall(
+        axis: ParamAxis,
+        corners: [f64; 5],
+        (quarter, bent, out): (usize, usize, f64),
+        [from, to]: [usize; 2],
+    ) -> (Brep, FaceId) {
+        let mut ring = quarter_arcs(12.0, quarter);
+        ring[2 * bent + 1] = ring[2 * bent + 1].map(|x| out * x);
+        let rows = [0.0, 10.0].map(|z| ring.map(|[x, y]| [x, y, z]));
+        let net = round_net(axis, corners, &rows).unwrap();
+        let over = [corners[from], corners[to]];
+        round_sheet(&net, axis, over, &Document::default()).unwrap()
+    }
+
+    /// Knots a quarter apart, ones whose first and period round to an end a quarter before the last, and
+    /// ones whose last less the period rounds to a start a quarter after the first.
+    const ROUND: [[f64; 5]; 3] = [[0.0, 0.25, 0.5, 0.75, 1.0], ROUNDED_SHORT, ROUNDED_LATE];
+
+    /// The box of a round wall in its cylinder holds the wall from where it starts to where it ends, also
+    /// past the place its net's first knot and period round to; a wall over one quarter has a box of that.
+    #[test]
+    fn a_cylinder_box_holds_a_wall_past_its_rounded_period() {
+        use scx_num::frame::Sense;
+        let wide = Length::from_mm(12.0);
+        let on = scx_surface::Cylinder::new(Frame::WORLD, wide, Sense::Forward).unwrap();
+        let turn = on.from_step(Point2::new(2.0 * PI, 0.0)).x;
+        for (axis, corners) in [ParamAxis::U, ParamAxis::V]
+            .into_iter()
+            .flat_map(|axis| ROUND.map(|corners| (axis, corners)))
+        {
+            let parts = [[2, 4], [3, 4], [2, 3], [0, 4], [0, 2], [0, 1], [1, 2]];
+            for (quarter, part) in (0..4).flat_map(|quarter| parts.map(|part| (quarter, part))) {
+                let what = format!("{axis:?} {corners:?} from {quarter}: {part:?}");
+                let (body, id) = round_wall(axis, corners, (quarter, 0, 1.0), part);
+                let face = body.face(id).unwrap();
+                let uv = face.uv_box().unwrap();
+                let held = cylinder_box(face, &Surface::Cylinder(on), uv).unwrap();
+                for w in corners[part[0]..=part[1]].windows(2) {
+                    for i in 1..8 {
+                        let t = w[0] + (w[1] - w[0]) * f64::from(i) / 8.0;
+                        let q = match axis {
+                            ParamAxis::U => Point2::new(t, 0.5),
+                            ParamAxis::V => Point2::new(0.5, t),
+                        };
+                        let foot = on.invert(face.surface().point(q), Some(&held));
+                        assert!(
+                            matches!(foot, Inversion::Inside(_)),
+                            "{what}: {q:?} {foot:?}"
+                        );
+                    }
+                }
+                if part[1] - part[0] == 1 {
+                    assert!(held.x_interval().length() < 0.3 * turn, "{what}: {held:?}");
+                }
+            }
+        }
+    }
+
+    /// A round wall whose net leaves its cylinder past the place the first knot and the period round to
+    /// is not read as that cylinder by the part before; one that ends there is. So too one that leaves it
+    /// from the first knot on, and one that starts only after that quarter.
+    ///
+    /// That a wall on its cylinder is read is asked on the even knots, and on the far ones over the two
+    /// short quarters at the rounded place. A wall over the quarters up to `2^39` wide may stay a net: the
+    /// recognition rounds its length to the whole turn, or a sample of it past its end.
+    #[test]
+    fn a_wall_off_its_cylinder_past_its_rounded_period_is_not_read_as_it() {
+        let [even, short, late] = ROUND;
+        let on = [
+            (even, 3, 1.01, [2, 3]),
+            (even, 3, 1.0, [2, 4]),
+            (even, 0, 1.01, [1, 2]),
+            (even, 0, 1.0, [0, 2]),
+            (short, 3, 1.01, [2, 3]),
+            (short, 3, 1.0, [2, 4]),
+        ];
+        let off = [even, short, late]
+            .into_iter()
+            .flat_map(|corners| [(corners, 3, 1.01, [2, 4]), (corners, 0, 1.01, [0, 2])]);
+        let walls = on.map(|wall| (wall, true)).into_iter();
+        for ((corners, bent, out, part), read) in walls.chain(off.map(|wall| (wall, false))) {
+            for (axis, quarter) in [ParamAxis::U, ParamAxis::V]
+                .into_iter()
+                .flat_map(|axis| (0..4).map(move |quarter| (axis, quarter)))
+            {
+                let (body, id) = round_wall(axis, corners, (quarter, bent, out), part);
+                let got = read_as(
+                    body.face(id).unwrap(),
+                    Read::Cylinder,
+                    body.resolution().zone().mm(),
+                    &Stop::new(),
+                    &mut Budget::unlimited(),
+                );
+                let what = format!("{axis:?} {corners:?} from {quarter}: {part:?} {out}");
+                assert_eq!(got.is_some(), read, "{what}: {got:?}");
+            }
+        }
     }
 
     /// Row PF3001: a net read as its plane is also proved on its partner's reading itself.
