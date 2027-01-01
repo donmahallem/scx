@@ -33,7 +33,9 @@
 //! decides them on its one span. A run's end at an inner knot is inside the curve: the speed
 //! read there, from the run's side, is a least of the curve where it falls towards the knot,
 //! and one below the tolerance fails test 12 (the pin's search finds it as a solution on that
-//! span; only solutions at the curve's own ends are passed over).
+//! span; only solutions at the curve's own ends are passed over). Inside a run the second
+//! derivative may jump at a knot held one time less than the degree, and `tol κ - 1` change its
+//! sign there without a zero: test 14 reads the radius between each two of these too.
 //!
 //! **Zero-speed tangent ends** (the pin's WR-668, `is_zero_speed_tangent_end` and
 //! `zero_speed_radius_stretch`). An edge ending where its faces are tangent may stop there:
@@ -894,7 +896,7 @@ impl ShapeCheck {
                     if bent {
                         continue;
                     }
-                    match run.radius_test(radius_tol, skip, slow_at, budget, stop)? {
+                    match run.radius_test(radius_tol, skip, slow_at, &breaks, budget, stop)? {
                         None => {}
                         Some(Verdict::Fails(at)) => {
                             let stretch = match fail(ShapeTest::Radius, at, true, budget) {
@@ -918,9 +920,9 @@ impl ShapeCheck {
                                         inner: [a > lo_t, b < hi_t],
                                         edge,
                                     };
-                                    match side
-                                        .radius_test(radius_tol, [None; 2], None, budget, stop)?
-                                    {
+                                    match side.radius_test(
+                                        radius_tol, [None; 2], None, &breaks, budget, stop,
+                                    )? {
                                         None => {}
                                         Some(Verdict::Fails(at)) => {
                                             match fail(ShapeTest::Radius, at, true, budget) {
@@ -1867,6 +1869,17 @@ impl Run<'_> {
         }
     }
 
+    /// The knots inside `(x, y)` at which the second derivative may jump, those held the degree
+    /// less one or more, in order: every simple knot of a quadratic, every double one of a cubic.
+    fn jumps(&self, breaks: &Breaks, x: f64, y: f64) -> impl Iterator<Item = f64> {
+        let knots = match self.curve {
+            Curve::Nurbs(c) => Some(c.knot_vector()),
+            _ => None,
+        };
+        let inside = breaks.between(x, y).iter().copied();
+        inside.filter(move |&k| knots.is_some_and(|v| v.multiplicity(k) + 1 >= v.degree()))
+    }
+
     fn speed(&self, t: f64) -> Ivl {
         let (d1, _) = derivs(self.curve, t, self.side(t));
         dot(d1, d1).sqrt()
@@ -2161,13 +2174,15 @@ impl Run<'_> {
 
     /// Test 14 on the run, less the stretches `skip` at the curve's stopped ends
     /// ([`ShapeCheck::cleared`]): `tol κ - 1` ([`Property::Radius`]) keeps one sign between its
-    /// zeros; a proved crossing fails, and so does a gap whose middle reads a radius below
-    /// `tol`.
+    /// zeros and the knots where the curvature jumps ([`Run::jumps`]), which it passes without a
+    /// zero. A proved crossing fails, and so does a part between two of these whose middle reads a
+    /// radius below `tol`: at the knot it starts at, or else at its middle.
     fn radius_test(
         &self,
         tol: f64,
         skip: [Option<f64>; 2],
         slow_at: Option<f64>,
+        breaks: &Breaks,
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<Option<Verdict>, PropertyError> {
@@ -2220,16 +2235,26 @@ impl Run<'_> {
             });
         }
         gaps.push((from, to));
+        let units = enclosure_units(self.curve);
         for (x, y) in gaps {
             if x >= y {
                 continue;
             }
-            let f = self.radius_excess(0.5 * x + 0.5 * y, tol);
-            if f.lo > 0.0 {
-                return Ok(Some(Verdict::Fails(0.5 * x + 0.5 * y)));
-            }
-            if f.hi >= 0.0 {
-                undecided.get_or_insert(Undecided::AtThreshold);
+            let mut start = x;
+            for end in self.jumps(breaks, x, y).chain([y]) {
+                let from = core::mem::replace(&mut start, end);
+                // the gap's first reading goes with its search
+                if from > x {
+                    charge_units(budget, stop, units)?;
+                }
+                let mid = 0.5 * from + 0.5 * end;
+                let f = self.radius_excess(mid, tol);
+                if f.lo > 0.0 {
+                    return Ok(Some(Verdict::Fails(if from > x { from } else { mid })));
+                }
+                if f.hi >= 0.0 {
+                    undecided.get_or_insert(Undecided::AtThreshold);
+                }
             }
         }
         Ok(undecided.map(Verdict::Undecided))

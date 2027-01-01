@@ -14,6 +14,7 @@ use scx_curve::{
 };
 use scx_num::Resolution;
 use scx_num::budget::{Budget, Stop};
+use scx_num::cert::Proofs;
 use scx_num::vector3d::Point3;
 use scx_nurbs::{KnotVector, NurbsCurve};
 
@@ -624,4 +625,85 @@ fn a_reversed_wr_668_curve_fails_test_4_at_its_end() {
     z.reverse();
     let reversed = curve(3, &[0., 0., 0., 0., 1. - a, 1., 1., 1., 1.], &z);
     assert_eq!(run_ends(reversed, [true, true]), ShapeVerdict::Passes);
+}
+
+/// The plane curve of degree `p` (2 or 3) on `[0, 3]` at the speed 10, with the knots `inner` held
+/// `p - 1` times: straight but between `inner[bent]` and the next, where it turns by 30 degrees.
+/// The curvature jumps at both. Each control point is the one before it and a leg of the speed.
+fn corner(p: usize, inner: [f64; 3], bent: usize) -> Arc<NurbsCurve<3>> {
+    let mut knots = vec![0.0; p + 1];
+    knots.extend(inner.iter().flat_map(|&k| vec![k; p - 1]));
+    knots.extend(vec![3.0; p + 1]);
+    let (before, after) = ((p - 1) * (bent + 1), (p - 1) * (bent + 2));
+    let mut points = vec![[0.0; 3]];
+    for i in 0..knots.len() - p - 2 {
+        let turned: f64 = match i {
+            _ if i <= before => 0.0,
+            _ if i >= after => 30.0,
+            _ => 15.0,
+        };
+        let (y, x) = scx_num::fmath::sin_cos(turned.to_radians());
+        let leg = 10.0 * (knots[i + p + 1] - knots[i + 1]) / p as f64;
+        let [a, b, _] = points[i];
+        points.push([a + leg * x, b + leg * y, 0.0]);
+    }
+    curve(p, &knots, &points)
+}
+
+/// The verdict on `curve` with free ends, certified or sampled.
+fn run_in(curve: &Arc<NurbsCurve<3>>, proofs: Proofs) -> ShapeVerdict {
+    let check = ShapeCheck {
+        curve: Arc::clone(curve),
+        ends: [EndSupport::Free; 2],
+        res: Resolution::DEFAULT,
+    };
+    let (budget, stop) = (&mut Budget::new(1 << 22), Stop::new());
+    let mut pass = |_: ShapeTest, _: f64, _: &mut Budget| Ok(scx_curve::Pass::No);
+    let scanned = check.run_passing_in(proofs, &mut pass, budget, &stop);
+    scanned.settle_with(|_| {}).unwrap().0
+}
+
+/// A corner that fills one knot span, straight on either side: its radius, `1.4e-4`, is a seventh
+/// of the tolerance, `9.7e-4`, all over the span, and the curvature gets there by a jump, so
+/// `tol k - 1` has no zero. Beside the first inner knot and beside the last, in a quadratic and in a
+/// cubic with double knots, and run backwards; certified it fails where the corner begins.
+#[test]
+fn a_tight_corner_that_fills_a_span_fails_test_14() {
+    let h = 1.0 / 131_072.0;
+    for p in [2, 3] {
+        for (inner, bent) in [([1.0, 1.0 + h, 2.0], 0), ([1.0, 2.0, 2.0 + h], 1)] {
+            let forward = corner(p, inner, bent);
+            let back = Arc::new(forward.reversed());
+            let [from, to] = [inner[bent], inner[bent + 1]];
+            for (c, span) in [(forward, [from, to]), (back, [-to, -from])] {
+                for proofs in [Proofs::Prove, Proofs::Sample] {
+                    let what = format!("degree {p}, {span:?}, {proofs:?}");
+                    let ShapeVerdict::Fails { test, at } = run_in(&c, proofs) else {
+                        panic!("{what}: not found");
+                    };
+                    assert_eq!(test, ShapeTest::Radius, "{what}");
+                    assert!(span[0] <= at && at <= span[1], "{what}: at {at}");
+                    if proofs == Proofs::Prove {
+                        assert_eq!(at, span[0], "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The same corner on a span long enough passes, though the curvature jumps as well: its least
+/// radius, `9.8e-4` in the quadratic, is 1 % over the tolerance, too near for the bounds over pieces.
+#[test]
+fn a_corner_that_fills_a_span_and_clears_the_tolerance_passes() {
+    let h = 5.44e-5;
+    for p in [2, 3] {
+        for (inner, bent) in [([1.0, 1.0 + h, 2.0], 0), ([1.0, 2.0, 2.0 + h], 1)] {
+            let c = corner(p, inner, bent);
+            for proofs in [Proofs::Prove, Proofs::Sample] {
+                let v = run_in(&c, proofs);
+                assert_eq!(v, ShapeVerdict::Passes, "degree {p}, {inner:?}, {proofs:?}");
+            }
+        }
+    }
 }
