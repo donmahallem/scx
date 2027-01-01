@@ -180619,6 +180619,28 @@ A block with a hole near its long top edge, the hole's top rim and the edge roun
 - Tests: scx-blend `round_beside_tall_post`. sampled: none new. retries: none new. slow-downs: on this route only, the edges at
   each pick's ends are read, and two faces' surfaces where a wall is divided there.
 
+## PF13233 as built (12-31, issue #3967): a round beside a post that widens upwards
+
+- Case: as `PF13029`, but the post over the plate is a cone that widens upwards, so the crease with the flat front leaves the plane of the
+  plate's side. The front's plane, carried on into the plate, kept a fin with a clean check, at every size.
+- Rule: the blend ends on the cone alone, carried on down. A corner of the post that the plate hides is not in the joined part and counts for
+  nothing. Only where the cone lies inside the front's plane and the crease leans out does the front cut it, and the post is what lies behind both.
+- Route: `round_into_wall::past_widening`, chosen before the blend from the edges at each pick's ends (`run_into::beside_widening`), for the blend's
+  own corner builds the fin and no refusal follows. Where the route gives nothing the answer is `IntoMaterial`, never the blend's own corner.
+- A front that stands on the plate itself, up to a wall set back behind it, is not this case: it is the end of D193, where the caller's
+  choice (Stop, Run on) decides.
+- Tables against `e12f3222c0`, volumes against the plate blended alone and then joined, or an integral made without the kernel. 126 rows with such a
+  cone (growth 0.02 to 0.25 for each mm, seams all round, both proof modes): 65 were wrong with a clean check and 61 refused; now 64 are right, 62
+  refused by name, none wrong. The same 126 stored as nets: 35 were wrong and 91 refused; now all are refused by name.
+  Of 12 rows whose corner stands 4e-7 off the cone 8 were wrong, and all are refused now. The 502 other rows are as they were.
+- Solidcore (ad0b97bd24) built none of the 111 of these ends that could be compared right: `bug:chamfer-beside-a-post-that-widens-upwards`.
+- Limits, all refused by name: most of these ends with exact proofs (`past_part` reads a cone's column by samples, `Owed::PartEnd`); a cone stored as a
+  net; every row with a growth of 0.25; a post whose corner stands 4e-7 off the cone, its coordinates written with six decimals. Flat walls that lean,
+  and two rows with a cone that narrows upwards and is cut by the front, are not this case and keep the fin they had.
+- Tests: scx-blend `round_beside_tall_post`. sampled: `PartEnd` on these blends, as at every column whose places may be incomplete; no new site.
+  retries: none; the route is not tried after a refusal. slow-downs: at each end of a straight pick the edges are read, and a net there is asked whether it is a cone.
+  A cone's own far edges are not read for it; a net's boundary is, each use paid for before it is read.
+
 ## PF13029 as built (12-31, issue #3759): a round beside a post whose front meets its round side at an angle
 
 - Case: a plate joined with a higher post. Over the plate the post is round; in front of the plate it has another wall, flat
@@ -181761,3 +181783,15 @@ A split by a sheet names each part of the body by the pieces of the sheet on its
 - **Not taken:** the strip deleted before the offset, wall and round run on to each other. It lost falling tunnels that were right, as the round has to run on far past its own arc where the cavity never needs it.
 - **Left.** 3 of the 138 rows are still refused (slope 0.05, round 2.5, wall 1, exact proofs), and 8 have the right volume with one pair of faces undecided by the full check beside the touch of the two rounds (slope 0.25, round 2.9, wall 0.2, which is the issue's own example; slope 1, round 2.5, wall 0.5). Both kinds were there for other rows before. A tunnel in three pieces that climbs and falls again, round 2.9, wall 0.2, is refused.
 - Tests: `tunnel_kink_shell` (climbing and falling, the strip gone exactly and by more, other sides open or none, turned, spline copies), `features` `a_round_on_a_net_is_hollow_on_the_open_side_of_its_flat` (hollow and convex, the exact grant, one short, a stop).
+
+## PF13318 as built (12-31), after #3647 (#4057): a rail along its wall's own net states the wall's distance
+
+- **What was slow.** A round along the end rim of a spline wall took 5 to 11 times the work of 0.9.0, build and check together. Since #3647 its rail is the wall's own line, and `net_rails` added the distance between the round's fit and that line, 3.3e-6 to 4.9e-6 mm on the rims read, to the bound of the *wall's* use, which measured 1.3e-13 to 1.7e-13. The check then found half of the pair's allowance used and measured both images in pieces (`fitted`, `Images::of`).
+- **Change.** `support_line` still proves that distance within the fit's tolerance, but no longer hands it on. The wall's use states its own gap. The round's use is the insert's to read (`owe_between`), as it was; under Sample that can be an estimate from stations, recorded with its debt, which need not enclose the true maximum. scx-check is unchanged.
+- **Seam readers.** A closed form on a net states 0 for "not measured". Without the added distance that 0 reached `seam_foot` as a proved one: a contact 3e-6 inside the wall's side, the round's fit 7e-6 inside it, gives a line at 3e-6 whose pcurve is the side itself. `insert/seam_rail.rs` now tells both readers what a bound says, as `seam_exit` did alone, and an unmeasured gap is measured on the wall, by proof, on the caller's budget, before the rail is read once more.
+- **A gap is no side.** Measured or not, a gap says how far a rail stands from its pcurve, not on which side of the seam. `seam_foot` took a miss that only the pcurve makes as one of the rail, with nothing owed, where the proved gap was within the resolution: a rail across the seam, its pcurve 2e-6 beside it, was passed over, and another link's passage could be taken for the seam's cut. Such a rail is now measured, whatever its bound said, then asked in space (`stand_apart`, more than half the resolution from the seam all along), and where neither tells it is refused as undecided, or on a sampled rail taken with the debt `RailEnd`. A reading that is unproved and names no debt is refused too. `seam_exit` keeps such a miss with its debt (`told`), as before.
+- **A whole blend that meets it.** A post of radius 10 cut by a cylinder of radius 10 through its top and one of 40 below it, all edges rounded 2, its seam within 5e-6 of where the lower round turns back. Of 22 places of the seam, sampled, main 78a4b8b0fee builds 18, clean and of one volume; now the same 18 and one more. Refusing the sampled miss outright lost four of them.
+- **End reach.** A rolled-on piece's end reaches `4 tol` and the wall's gap, no longer the round's distance too: at a tolerance of 5e-6 up to 4e-6 less in the case read. Nothing reaches further than before.
+- **Cost**, build plus Full check, instructions, on b8ab11d29e4 over 43f17deb8bf, compared with 59431e369b4 (0.10.0) and 6a39924916 (0.9.0), the corpus case counted again on the rebase, 14.914 G on main 493fba0be02 and 1.310 G with the seam readers' change too. 0.9.0 / 0.10.0 / now: the corpus case `15858-round-spline-loft-equal-sections-rim` 1.326 G / 14.944 G / 1.307 G; four more rims 1.145 / 10.64 / 1.109, 1.435 / 15.5 / 1.416, 3.432 / 17.5 / 3.407, 1.534 / 17.1 / 1.516. The 1,047 cases of the cost list: 0.999 of 0.9.0 in all, every status as on 0.10.0; against 0.10.0 two move by more than 2 %, both down.
+- **Left.** A body that 0.10.0 made and that was saved keeps the bound it was given, and its check stays slow. `wall_copy` and `foot_copy` add their distance to the support's use in the same way; not looked into.
+- Tests: scx-blend `tests/rail_on_own_net_line.rs`: five rims, both ways up; the bounds under Sample and Prove, the volume by hand, the check within 20,000 units. `insert/seam_rail/tests.rs`: both rails above, the grant and the stop, the end reach. `insert/seam_foot/tests.rs`: on a cylinder and on a spline tube, a rail across the seam and one along it with the pcurve beside, another link's passage in both orders, a rail clear of the seam in space, the grant and the stop. `tests/split_seam.rs`, `a_seam_ends_at_one_rail_with_another_beside_it`: the post above. sampled: none new. retries: none. slow-downs: where a seam's foot goes, one gap search and one more reading for a rail its own gap leaves open, and one search in space where that does not decide it.
