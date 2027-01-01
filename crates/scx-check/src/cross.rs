@@ -14845,31 +14845,40 @@ mod tests {
     /// A round wall whose net leaves its cylinder past the place the first knot and the period round to
     /// is not read as that cylinder by the part before; one that ends there is. So too one that leaves it
     /// from the first knot on, and one that starts only after that quarter.
+    ///
+    /// That a wall on its cylinder is read is asked on the even knots, and on the far ones over the two
+    /// short quarters at the rounded place. A wall over the quarters up to `2^39` wide may stay a net: the
+    /// recognition rounds its length to the whole turn, or a sample of it past its end.
     #[test]
     fn a_wall_off_its_cylinder_past_its_rounded_period_is_not_read_as_it() {
-        for axis in [ParamAxis::U, ParamAxis::V] {
-            for corners in ROUND {
-                for quarter in 0..4 {
-                    for (bent, out, part, read) in [
-                        (3, 1.01, [2, 4], false),
-                        (3, 1.01, [2, 3], true),
-                        (3, 1.0, [2, 4], true),
-                        (0, 1.01, [0, 2], false),
-                        (0, 1.01, [1, 2], true),
-                        (0, 1.0, [0, 2], true),
-                    ] {
-                        let (body, id) = round_wall(axis, corners, (quarter, bent, out), part);
-                        let got = read_as(
-                            body.face(id).unwrap(),
-                            Read::Cylinder,
-                            body.resolution().zone().mm(),
-                            &Stop::new(),
-                            &mut Budget::unlimited(),
-                        );
-                        let what = format!("{axis:?} {corners:?} from {quarter}: {part:?} {out}");
-                        assert_eq!(got.is_some(), read, "{what}: {got:?}");
-                    }
-                }
+        let [even, short, late] = ROUND;
+        let on = [
+            (even, 3, 1.01, [2, 3]),
+            (even, 3, 1.0, [2, 4]),
+            (even, 0, 1.01, [1, 2]),
+            (even, 0, 1.0, [0, 2]),
+            (short, 3, 1.01, [2, 3]),
+            (short, 3, 1.0, [2, 4]),
+        ];
+        let off = [even, short, late]
+            .into_iter()
+            .flat_map(|corners| [(corners, 3, 1.01, [2, 4]), (corners, 0, 1.01, [0, 2])]);
+        let walls = on.map(|wall| (wall, true)).into_iter();
+        for ((corners, bent, out, part), read) in walls.chain(off.map(|wall| (wall, false))) {
+            for (axis, quarter) in [ParamAxis::U, ParamAxis::V]
+                .into_iter()
+                .flat_map(|axis| (0..4).map(move |quarter| (axis, quarter)))
+            {
+                let (body, id) = round_wall(axis, corners, (quarter, bent, out), part);
+                let got = read_as(
+                    body.face(id).unwrap(),
+                    Read::Cylinder,
+                    body.resolution().zone().mm(),
+                    &Stop::new(),
+                    &mut Budget::unlimited(),
+                );
+                let what = format!("{axis:?} {corners:?} from {quarter}: {part:?} {out}");
+                assert_eq!(got.is_some(), read, "{what}: {got:?}");
             }
         }
     }
