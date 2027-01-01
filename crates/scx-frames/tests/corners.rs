@@ -5,7 +5,8 @@
 //! (`query::section_corners`, #23490). The rest are truths: the exterior angles of a rectilinear outline (`convex - inside = 4`),
 //! the turning identity (`joint turns + arc sweeps = 2 pi` for a simple closed curve), the
 //! turn of a given kink (`-2 atan(h / half)`), and a line's passage through a box (slab
-//! arithmetic on a box with known sides, rotated and scaled).
+//! arithmetic on a box with known sides, rotated and scaled). Where an outline turns straight back,
+//! the turn is known from the shape: `pi` at a horn's tip, `-pi` at a notch's.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,7 +15,7 @@
     clippy::float_cmp
 )]
 
-use core::f64::consts::{FRAC_PI_2, TAU};
+use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use scx_frames::corners::{CornersError, RoundBar, SectionBox, corners, reach_through_rounds};
 use scx_num::fmath;
@@ -367,6 +368,286 @@ fn a_hyperbola_or_bezier_outline_is_refused_by_name() {
         corners(&rest(b)).unwrap_err(),
         CornersError::General { segment: 1 }
     );
+}
+
+// Tips: an outline that turns straight back at the origin, between two sides that leave it along +x.
+
+/// One side of a tip, out to `x`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Side {
+    /// Along the x axis.
+    Line { x: f64 },
+    /// On the circle about `(0, r)`: it bends up for `r > 0` and down for `r < 0`.
+    Round { r: f64, x: f64 },
+    /// On the ellipse of semi-axes 2 and 1 about `(0, 1)`, which bends up by `1 / 4` at the tip.
+    Flat { x: f64 },
+}
+
+impl Side {
+    fn x(self) -> f64 {
+        match self {
+            Self::Line { x } | Self::Round { x, .. } | Self::Flat { x } => x,
+        }
+    }
+
+    /// The side from the tip out, each point set down by `put`, which `mirrors` or doesn't.
+    fn drawn(self, put: &dyn Fn(f64, f64) -> Point2, mirrors: bool) -> Segment {
+        let tip = put(0.0, 0.0);
+        let up = if mirrors {
+            Sense::Reversed
+        } else {
+            Sense::Forward
+        };
+        match self {
+            Self::Line { x } => Segment::line(tip, put(x, 0.0)),
+            Self::Round { r, x } => {
+                let y = r - r.signum() * (r * r - x * x).sqrt();
+                let sense = if r > 0.0 { up } else { up.reversed() };
+                Segment::arc(put(0.0, r), tip, put(x, y), sense)
+            }
+            Self::Flat { x } => {
+                let y = 1.0 - (1.0 - 0.25 * x * x).sqrt();
+                let centre = put(0.0, 1.0);
+                let major = put(2.0, 1.0) - centre;
+                Segment::ellipse(centre, major, 0.5, [tip, put(x, y)], up)
+            }
+        }
+    }
+}
+
+/// What lies between the two sides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Between {
+    /// The material: a horn.
+    Horn,
+    /// A notch in a block of material.
+    Notch,
+}
+
+impl Between {
+    const BOTH: [Self; 2] = [Self::Horn, Self::Notch];
+
+    fn turn(self) -> f64 {
+        match self {
+            Self::Horn => PI,
+            Self::Notch => -PI,
+        }
+    }
+
+    /// The outline whose tip the two sides make, `lower` and `upper` from the tip out. `block` sets
+    /// down the block's corners.
+    fn outline(
+        self,
+        lower: Segment,
+        upper: Segment,
+        xs: [f64; 2],
+        block: &dyn Fn(f64, f64) -> Point2,
+    ) -> Vec<Segment> {
+        let corners = match self {
+            Self::Horn => vec![lower.end(), upper.end()],
+            Self::Notch => vec![
+                upper.end(),
+                block(xs[1], 3.0),
+                block(-3.0, 3.0),
+                block(-3.0, -3.0),
+                block(xs[0], -3.0),
+                lower.end(),
+            ],
+        };
+        let closing = corners
+            .windows(2)
+            .filter(|w| w[0] != w[1])
+            .map(|w| Segment::line(w[0], w[1]));
+        let (first, last) = match self {
+            Self::Horn => (lower, upper),
+            Self::Notch => (upper, lower),
+        };
+        [first]
+            .into_iter()
+            .chain(closing)
+            .chain([last.reversed()])
+            .collect()
+    }
+}
+
+/// The sides, each above the one before it beside the tip, with curvatures -1, -1/2, 0, 1/4, 1/2, 1.
+const SIDES: [Side; 6] = [
+    Side::Round { r: -1.0, x: 0.6 },
+    Side::Round { r: -2.0, x: 1.2 },
+    Side::Line { x: 0.9 },
+    Side::Flat { x: 1.2 },
+    Side::Round { r: 2.0, x: 1.2 },
+    Side::Round { r: 1.0, x: 0.6 },
+];
+
+/// Every pair of [`SIDES`], the lower one first.
+fn pairs() -> impl Iterator<Item = [Side; 2]> {
+    (0..SIDES.len()).flat_map(|i| (i + 1..SIDES.len()).map(move |j| [SIDES[i], SIDES[j]]))
+}
+
+fn tip_outline(
+    between: Between,
+    [lower, upper]: [Side; 2],
+    put: &dyn Fn(f64, f64) -> Point2,
+    mirrors: bool,
+) -> Vec<Segment> {
+    let xs = [lower, upper].map(Side::x);
+    let drawn = |s: Side| s.drawn(put, mirrors);
+    between.outline(drawn(lower), drawn(upper), xs, put)
+}
+
+/// `p` a quarter turn on `quarters` times, mirrored first or not, each zero given as `zero`.
+fn quartered(quarters: usize, mirrors: bool, zero: f64) -> impl Fn(f64, f64) -> Point2 {
+    move |x, y| {
+        let mut p = [if mirrors { -x } else { x }, y];
+        for _ in 0..quarters {
+            p = [-p[1], p[0]];
+        }
+        let [x, y] = p.map(|v| if v == 0.0 { zero } else { v });
+        p2(x, y)
+    }
+}
+
+/// The turn at `tip`, and whether the outline turns once in all: an ellipse's own turning is not
+/// summed, so only without one is that asked.
+fn turn_at(outline: Vec<Segment>, tip: Point2, case: &str) -> f64 {
+    let flat = outline.iter().any(|s| matches!(s, Segment::Ellipse { .. }));
+    let r = Region::new(outline, vec![], res()).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+    let c = corners(&r).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+    let turn = c.turns().iter().find(|t| t.at == tip).unwrap();
+    assert_eq!(turn.inside, turn.angle < 0.0, "{case}");
+    assert!(flat || near(c.total_turning(), TAU), "{case}: {c:?}");
+    turn.angle
+}
+
+/// Every pair of sides, in four directions and mirrored, with either zero in the coordinates, drawn
+/// either way round and from every segment on.
+#[test]
+fn a_horn_is_convex_and_a_notch_an_inside_corner_whatever_the_zeros() {
+    for quarters in 0..4 {
+        for (mirrors, zero) in [(false, 0.0), (false, -0.0), (true, 0.0), (true, -0.0)] {
+            let put = quartered(quarters, mirrors, zero);
+            for (sides, between) in pairs().flat_map(|s| Between::BOTH.map(|b| (s, b))) {
+                let drawn = tip_outline(between, sides, &put, mirrors);
+                let back: Vec<Segment> = drawn.iter().rev().map(Segment::reversed).collect();
+                for (way, outline) in [drawn, back].into_iter().enumerate() {
+                    for first in 0..outline.len() {
+                        let mut from = outline.clone();
+                        from.rotate_left(first);
+                        let case = format!(
+                            "{between:?} of {sides:?}, {quarters} quarters, mirrored {mirrors}, \
+                             zero {zero:?}, way {way}, from {first}"
+                        );
+                        assert_eq!(
+                            turn_at(from, put(0.0, 0.0), &case),
+                            between.turn(),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Turned by any angle and moved, the tangents at the tip are opposite only to a rounding.
+#[test]
+fn a_tip_that_rounding_opens_or_closes_is_still_a_tip() {
+    for degrees in (0..360_u32).step_by(5) {
+        let (sin, cos) = fmath::sin_cos(f64::from(degrees).to_radians());
+        let put = |x: f64, y: f64| p2(137.3 + x * cos - y * sin, -55.1 + x * sin + y * cos);
+        for (sides, between) in pairs().flat_map(|s| Between::BOTH.map(|b| (s, b))) {
+            let case = format!("{between:?} of {sides:?} at {degrees} degrees");
+            let outline = tip_outline(between, sides, &put, false);
+            let turn = turn_at(outline, put(0.0, 0.0), &case);
+            assert_eq!(turn, between.turn(), "{case}");
+        }
+    }
+}
+
+/// The upper side turned about the tip by `open`: past a few roundings the turn is the angle left,
+/// and within them it is the tip's, also where the sides are turned into each other.
+#[test]
+fn a_tip_opened_by_a_little_turns_by_what_is_left() {
+    let turned = |[lower, upper]: [Side; 2], between: Between, open: f64| {
+        let (sin, cos) = fmath::sin_cos(open);
+        let put = |x: f64, y: f64| p2(x * cos - y * sin, x * sin + y * cos);
+        let (low, high) = (lower.drawn(&p2, false), upper.drawn(&put, false));
+        let outline = between.outline(low, high, [lower.x(), high.end().x], &p2);
+        let case = format!("{between:?} of {lower:?} and {upper:?}, opened by {open:e}");
+        turn_at(outline, p2(0.0, 0.0), &case)
+    };
+    for (sides, between) in pairs().flat_map(|s| Between::BOTH.map(|b| (s, b))) {
+        for open in [0.0, 1e-16, -1e-16, 1e-15, -1e-15] {
+            assert_eq!(turned(sides, between, open), between.turn(), "{open:e}");
+        }
+        for open in [1e-12, 1e-9, 1e-6, 1e-3] {
+            let (turn, tip) = (turned(sides, between, open), between.turn());
+            let left = tip - open * tip.signum();
+            assert!((turn - left).abs() < 2e-14, "{sides:?} {open:e}: {turn}");
+            assert!(turn.abs() < PI, "{sides:?} {open:e}");
+        }
+    }
+    // Bends that lean together don't matter to a tip that is open: a lens's end.
+    let lens = [Side::Round { r: 1.0, x: 0.28 }, Side::Line { x: 0.28 }];
+    assert!(near(turned(lens, Between::Horn, 0.3), PI - 0.3));
+    assert!(near(turned(lens, Between::Notch, 0.3), 0.3 - PI));
+}
+
+/// An arc of the ellipse and one of the circle of radius 2.5 about `(0, 2.5)` touch at the origin
+/// and meet at `(2, 1)`: a closed outline of two segments, a horn.
+#[test]
+fn an_outline_of_two_segments_has_a_tip_too() {
+    let sides = [Side::Flat { x: 2.0 }, Side::Round { r: 2.5, x: 2.0 }];
+    for quarters in 0..4 {
+        for zero in [0.0, -0.0] {
+            let put = quartered(quarters, false, zero);
+            let outline = tip_outline(Between::Horn, sides, &put, false);
+            assert_eq!(outline.len(), 2);
+            let swapped = vec![outline[1], outline[0]];
+            let back: Vec<Segment> = outline.iter().rev().map(Segment::reversed).collect();
+            for outline in [outline, swapped, back] {
+                let case = format!("{quarters} quarters, zero {zero:?}");
+                assert_eq!(turn_at(outline, put(0.0, 0.0), &case), PI, "{case}");
+            }
+        }
+    }
+}
+
+/// The circle of radius 4 bends as the ellipse does at the tip and leaves it by `3 x^4 / 512` only,
+/// so a region has the two beside each other only at a coarse resolution.
+#[test]
+fn a_tip_between_equal_bends_is_refused_by_name() {
+    let coarse = Resolution::new(Length::from_mm(0.05)).unwrap();
+    let measured = |r: f64, between: Between, quarters: usize, zero: f64, back: bool| {
+        let put = quartered(quarters, false, zero);
+        let sides = [Side::Round { r, x: 1.92 }, Side::Flat { x: 1.92 }];
+        let mut outline = tip_outline(between, sides, &put, false);
+        if back {
+            outline = outline.iter().rev().map(Segment::reversed).collect();
+        }
+        let region = Region::new(outline, vec![], coarse).unwrap();
+        let tip = put(0.0, 0.0);
+        let starts = |s: &Segment| s.start() == tip;
+        let joint = region.outer().segments().iter().position(starts).unwrap();
+        let turn = corners(&region).map(|c| c.turns().iter().find(|t| t.at == tip).unwrap().angle);
+        (joint, turn)
+    };
+    for quarters in 0..4 {
+        for (zero, back) in [(0.0, false), (-0.0, false), (0.0, true), (-0.0, true)] {
+            for between in Between::BOTH {
+                let (joint, turn) = measured(4.0, between, quarters, zero, back);
+                let e = turn.unwrap_err();
+                assert_eq!(e, CornersError::EqualBends { joint });
+                assert_eq!(e.name(), "equal_bends");
+                assert_eq!(e.kind(), scx_num::error::ErrorKind::Unsupported);
+                assert!(e.to_string().contains("equal bends"));
+                // bends that are all but equal tell it
+                let (_, turn) = measured(4.001, between, quarters, zero, back);
+                assert_eq!(turn, Ok(between.turn()), "{between:?} {quarters}");
+            }
+        }
+    }
 }
 
 // The box: a 4 x 2 rectangle in the z = 0 plane, corners at (0,0), (4,0), (4,2), (0,2).
