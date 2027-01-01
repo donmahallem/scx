@@ -118,7 +118,7 @@ mod run_into;
 mod side;
 mod standing;
 
-use side::{Asked, Ground, pick_tips};
+use side::{Asked, Footing, Ground, pick_tips};
 
 use crate::balance::noted;
 use crate::behind_front::{Behind, Fold, behind, end_of};
@@ -3242,8 +3242,12 @@ fn plan(
     let asked = Asked {
         body,
         picked,
+        size,
+        carry,
         stand,
         groups: &groups,
+        tips: &tips,
+        tolerance,
     };
     for &e in picked {
         for f in faces_of(body, e) {
@@ -3254,80 +3258,28 @@ fn plan(
             let Some(ground) = Ground::of(&asked, f) else {
                 continue;
             };
+            let Some(there) = Footing::of(&asked, &ground, cx)? else {
+                continue;
+            };
             let Ground {
                 natural,
                 origin,
                 up,
                 against,
                 frame,
-                edges,
                 clear,
                 held,
                 ..
             } = ground;
-            // the concave edges of the face not picked whose walls are ruled along its normal
-            let mut feet = Vec::new();
-            let mut walls = Vec::new();
-            // under [`WallFoot::Stop`], the feet of walls carried on as their own solids
-            let mut cones = Vec::new();
-            // the feet on planes: square to the face, and at any other slope (row PF6516)
-            let mut planar: Vec<Foot> = Vec::new();
-            let mut slanted: Vec<Foot> = Vec::new();
-            // whether one of them is a [`RoundWall`]
-            let mut round_walls = false;
-            // the feet on every other wall
-            let mut curved: Vec<Foot> = Vec::new();
-            for (g, reversed) in edges {
-                if picked.contains(&g) || feet.iter().any(|&(x, _)| x == g) {
-                    continue;
-                }
-                let mut budget = cx.budget();
-                let concave = concave_edge(body, g, size, &mut budget, cx);
-                cx.scratch.note_charged(budget.used());
-                if concave? != Some(true) {
-                    continue;
-                }
-                let others: Vec<FaceId> =
-                    faces_of(body, g).into_iter().filter(|w| *w != f).collect();
-                let [w] = others.as_slice() else {
-                    continue;
-                };
-                // a wall a picked edge runs on is blended itself, never given back whole (a
-                // pocket's next side, its rim chamfered with this one, row PF5612): the run of
-                // this face's feet ends at it (an open run's end, below)
-                if blended(body, *w, g, &held, size, cx)? {
-                    continue;
-                }
-                if scx_bodyq::outward_plane(body, *w).is_err()
-                    && RoundWall::of(body, *w, up).is_none()
-                {
-                    curved.push((g, *w));
-                }
-                if let Some(wall) = wall_of(body, *w, up, cx.promotes()) {
-                    if matches!(wall, Wall::Plane) {
-                        planar.push((g, *w));
-                    }
-                    feet.push((g, reversed));
-                    walls.push(wall);
-                } else if (carry == Cones::Every
-                    || carry == Cones::AtEnds
-                        && ends(body, g).is_some_and(|vs| vs.iter().any(|v| tips.contains(v))))
-                    && let Some(c) = carried_wall(body, *w, g, tolerance)
-                {
-                    // its own solid given back holds no standing pick
-                    if !stand || !blended(body, *w, g, picked, size, cx)? {
-                        cones.push((g, c));
-                    }
-                } else if scx_bodyq::outward_plane(body, *w).is_ok()
-                    || RoundWall::of(body, *w, up).is_some()
-                {
-                    slanted.push((g, *w));
-                    round_walls |= RoundWall::of(body, *w, up).is_some();
-                }
-            }
-            if feet.is_empty() && cones.is_empty() && slanted.is_empty() {
-                continue;
-            }
+            let Footing {
+                round_walls,
+                feet,
+                walls,
+                cones,
+                planar,
+                slanted,
+                curved,
+            } = there;
             let corners = match corners {
                 Some(c) => c,
                 None => match body.bounding_box() {
