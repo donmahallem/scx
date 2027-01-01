@@ -10,8 +10,8 @@ use std::sync::Arc;
 use scx_nurbs::NurbsCurve;
 use scx_surface::Generator;
 
-use crate::error::{ReadError, WriteCause, WriteError};
-use crate::geom::{Record, put_point, put_vec, take_point, take_vec};
+use crate::error::{ReadError, WriteError};
+use crate::geom::{Record, no_record, put_point, put_vec, take_point, take_vec};
 use crate::tag::Tag;
 use crate::tags;
 use crate::wire::{Sink, Source};
@@ -26,7 +26,7 @@ tags! {
 }
 
 /// `g`'s tag and data, then a line break. A kind with no record is
-/// [`WriteCause::NoRecord`].
+/// `WriteCause::NoRecord`.
 pub(crate) fn put<S: Sink>(w: &mut S, g: &Generator) -> Result<(), WriteError> {
     match g {
         Generator::Line { origin, direction } => {
@@ -46,12 +46,7 @@ pub(crate) fn put<S: Sink>(w: &mut S, g: &Generator) -> Result<(), WriteError> {
             n.put(w)?;
         }
         _ => {
-            return Err(WriteError::new(
-                w.at(),
-                WriteCause::NoRecord {
-                    record: GeneratorKind::RECORD,
-                },
-            ));
+            return Err(no_record(w, GeneratorKind::RECORD));
         }
     }
     w.line();

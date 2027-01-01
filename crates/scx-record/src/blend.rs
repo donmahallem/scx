@@ -48,10 +48,10 @@ use scx_surface::blend::{
     SavedFullness, SeamVertex, Section, Side, Size, SmoothOrder, SpanClaim, Spine, Support,
     Undecided,
 };
-use scx_surface::{BlendSurface, Procedural, ProceduralError, StandIn, Surface, SurfaceError};
+use scx_surface::{BlendSurface, Procedural, ProceduralError, StandIn, Surface};
 
 use crate::error::{ReadCause, ReadError, WriteCause, WriteError};
-use crate::geom::{Record, surface_at};
+use crate::geom::{Record, face_refused, no_record, surface_at};
 use crate::offset::{put_place, take_place};
 use crate::tag::Tag;
 use crate::tags;
@@ -277,10 +277,6 @@ impl SizeTag {
             Self::Angled => Written::since(37),
         }
     }
-}
-
-fn no_record<S: Sink>(w: &S, record: &'static str) -> WriteError {
-    WriteError::new(w.at(), WriteCause::NoRecord { record })
 }
 
 /// The surface, the side's tag, then the rail; on a support standing for an analytic surface
@@ -1199,10 +1195,6 @@ fn take_joint<R: Source>(r: &mut R, at: usize) -> Result<NetJoint, ReadError> {
     let [ts, x @ ..] = over;
     NetJoint::new(t, line, low_below, ts, x)
         .ok_or_else(|| net_refused(at)(NetError::Parts(PartsCause::Joint)))
-}
-
-fn face_refused(at: usize) -> impl Fn(ProceduralError) -> ReadError {
-    move |e| surface_at(at)(SurfaceError::Procedural(e))
 }
 
 fn net_refused(at: usize) -> impl Fn(NetError) -> ReadError {

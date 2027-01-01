@@ -61,8 +61,8 @@ use scx_num::vector2d::Point2;
 use scx_surface::Surface;
 
 use crate::binary::{Reader, Writer};
-use crate::error::{ReadCause, ReadError, WriteCause, WriteError};
-use crate::geom::{Record, put_all, put_point, put_sense, take_point, take_sense};
+use crate::error::{ReadCause, ReadError, WriteError};
+use crate::geom::{Record, no_record, put_all, put_point, put_sense, take_point, take_sense};
 use crate::tags;
 use crate::text::{TextReader, TextWriter};
 use crate::wire::{Magic, Sink, Source, WrittenBy};
@@ -444,10 +444,7 @@ fn put_note<S: Sink>(w: &mut S, n: Basis) -> Result<(), WriteError> {
         | Basis::Stated
         | Basis::Deferred { .. }
         | Basis::Several(_) => {
-            return Err(WriteError::new(
-                w.at(),
-                WriteCause::NoRecord { record: "note" },
-            ));
+            return Err(no_record(w, "note"));
         }
     }
     Ok(())
@@ -461,10 +458,7 @@ fn put_removed<S: Sink>(w: &mut S, r: &Removed) -> Result<(), WriteError> {
         Removal::Rounded => RemovalKind::Rounded,
         // A way out added to `scx-brep` after this format.
         _ => {
-            return Err(WriteError::new(
-                w.at(),
-                WriteCause::NoRecord { record: "removal" },
-            ));
+            return Err(no_record(w, "removal"));
         }
     });
     put_all(w, &[r.area, r.bound])?;
@@ -593,10 +587,7 @@ fn put_debt<S: Sink>(w: &mut S, debt: Basis) -> Result<(), WriteError> {
         | Basis::Unproven(_)
         | Basis::Stated
         | Basis::Several(_) => {
-            return Err(WriteError::new(
-                w.at(),
-                WriteCause::NoRecord { record: "debt" },
-            ));
+            return Err(no_record(w, "debt"));
         }
     };
     w.tag(kind);
