@@ -429,12 +429,14 @@ impl Support {
                 Piece::Free { .. } => return Err(bent()),
             }
         }
-        // The closing turn back to the start, which must bring the normal round exactly once.
+        // The closing turn back to the start, which must bring the normal round once. `cur` stands
+        // off the last piece's normal by the turns under `eps` that were left out, so `round` is
+        // whole turns only to within that.
         let last = pieces.get((start + m - 1) % m).ok_or_else(bent)?;
         let turn = wrap(base - ends(last)?.1);
         let round = cur + turn - base;
         let off = (round - TAU).abs();
-        if turn < -eps || off > 1e-6 || off.is_nan() {
+        if turn < -eps || off > PI || off.is_nan() {
             return Err(bent());
         }
         if turn > eps {

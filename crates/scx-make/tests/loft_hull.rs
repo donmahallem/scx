@@ -19,7 +19,9 @@ use scx_brep::op::PlainCx;
 
 use scx_brep::op::Scratch;
 use scx_brep::{Brep, Document};
-use scx_make::loft::{HullFaces, LoftError, LoftRefusal, Section, loft_hull};
+use scx_make::loft::{
+    ApexFaces, HullFaces, LoftError, LoftRefusal, Section, loft_hull, loft_hull_to_point,
+};
 use scx_make::{Made, MakeError};
 use scx_mass::{Mass, MassSpec, RelAccuracy, mass};
 use scx_num::budget::{Budget, Stop};
@@ -59,6 +61,14 @@ fn disk(cx: f64, cy: f64, r: f64) -> Vec<Segment> {
 fn hull(a: Vec<Segment>, za: f64, b: Vec<Segment>, zb: f64) -> Result<Made<HullFaces>, MakeError> {
     loft_hull(
         &[Section::new(level(za), a), Section::new(level(zb), b)],
+        &mut PlainCx::new().cx(&Document::default()),
+    )
+}
+
+fn to_point(a: Vec<Segment>, apex: Point3) -> Result<Made<ApexFaces>, MakeError> {
+    loft_hull_to_point(
+        &Section::new(level(0.0), a),
+        apex,
         &mut PlainCx::new().cx(&Document::default()),
     )
 }
@@ -279,4 +289,36 @@ fn sections_in_one_plane_are_refused() {
         e,
         MakeError::Loft(LoftError::Refused(LoftRefusal::StepInPlane))
     );
+}
+
+/// An arc that starts a little off the side before it, by less than the limit, is taken as smooth
+/// at any joint. Drawn from some of its pieces, this slot was refused as not convex where the turn
+/// is more than 1e-6, and drawn from another one it was built.
+#[test]
+fn a_slot_with_an_arc_a_little_off_its_side_is_convex() {
+    let at = Point2::new;
+    // The limit is 2e-6 here; at 2.5e-6 the joint is a corner.
+    for off in [-1.5e-6f64, 5e-7, 1.1e-6, 1.5e-6, 1.9e-6, 2.5e-6] {
+        let (s, c) = off.sin_cos();
+        let right = at(3.0 - 2.0 * s, 2.0 * c - 2.0);
+        let top = right.y + 2.0;
+        let left = at(-3.0, top / 2.0 - 1.0);
+        let slot = [
+            Segment::line(at(-3.0, -2.0), at(3.0, -2.0)),
+            Segment::arc(right, at(3.0, -2.0), at(right.x, top), Sense::Forward),
+            Segment::line(at(right.x, top), at(-3.0, top)),
+            Segment::arc(left, at(-3.0, top), at(-3.0, -2.0), Sense::Forward),
+        ];
+        for first in 0..slot.len() {
+            let mut slot = slot.to_vec();
+            slot.rotate_left(first);
+            let m = to_point(slot, Point3::new(0.0, 0.0, 6.0));
+            let m = m.unwrap_or_else(|e| panic!("{off:e} from {first}: {e}"));
+            assert_valid(&m.body);
+            assert_eq!(m.faces.walls.len(), 4, "{off:e} from {first}");
+            // The area is the plain slot's, but for less than 1e-6 of it.
+            let want = (24.0 + 4.0 * PI) * 6.0 / 3.0;
+            assert_near(measure(&m.body).volume, want, 1e-6, "volume");
+        }
+    }
 }
