@@ -115,7 +115,10 @@ use scx_surface::{Plane, Surface};
 
 mod other_ends;
 mod run_into;
+mod side;
 mod standing;
+
+use side::{Asked, Ground, pick_tips};
 
 use crate::balance::noted;
 use crate::behind_front::{Behind, Fold, behind, end_of};
@@ -3231,39 +3234,37 @@ fn plan(
     } else {
         Groups::default()
     };
-    // where the picks end, for the cones planned there alone
-    let mut tips = BTreeSet::new();
-    if carry == Cones::AtEnds {
-        let mut budget = cx.budget();
-        for &q in picked {
-            opening::pay(&mut budget, cx.stop)?;
-            tips.extend(ends(body, q).into_iter().flatten());
-        }
-        cx.scratch.note_charged(budget.used());
-    }
+    let tips = pick_tips(body, picked, carry, cx)?;
     // the body's box, read once the first wall loop is found (the pin's 28c70464da)
     let mut corners: Option<[Point3; 8]> = None;
     let resolution = cx.doc.resolution().approx().mm();
     let tolerance = resolution.max(1e-6 * size.max(1.0));
+    let asked = Asked {
+        body,
+        picked,
+        stand,
+        groups: &groups,
+    };
     for &e in picked {
         for f in faces_of(body, e) {
             if seen_faces.contains(&f) {
                 continue;
             }
             seen_faces.push(f);
-            let Ok(plane) = scx_bodyq::outward_plane(body, f) else {
+            let Some(ground) = Ground::of(&asked, f) else {
                 continue;
             };
-            let (origin, up) = (plane.point, plane.outward);
-            // a forward use has its face on the left seen from the side the plane's own normal
-            // points to: seen from the outward side, on the right where that is the inside
-            let Some(Surface::Plane(natural)) = body.face(f).map(scx_brep::Face::surface) else {
-                continue;
-            };
-            let against = natural.frame().z().as_vec().dot(up) < 0.0;
-            let Some(frame) = frame_square_to(origin, up) else {
-                continue;
-            };
+            let Ground {
+                natural,
+                origin,
+                up,
+                against,
+                frame,
+                edges,
+                clear,
+                held,
+                ..
+            } = ground;
             // the concave edges of the face not picked whose walls are ruled along its normal
             let mut feet = Vec::new();
             let mut walls = Vec::new();
@@ -3276,25 +3277,6 @@ fn plan(
             let mut round_walls = false;
             // the feet on every other wall
             let mut curved: Vec<Foot> = Vec::new();
-            // the face's loops' uses, in order: each edge with whether the loop runs against it
-            let edges: Vec<(EdgeId, bool)> = match body.face(f) {
-                Some(face) => face
-                    .uses()
-                    .map(|u| (u.edge().id(), u.sense() == Sense::Reversed))
-                    .collect(),
-                None => continue,
-            };
-            // the picks that may stand on a wall here, and the others
-            let clear = if stand {
-                standing(body, picked, &groups, &edges)
-            } else {
-                Vec::new()
-            };
-            let held: Vec<EdgeId> = picked
-                .iter()
-                .copied()
-                .filter(|q| !clear.contains(q))
-                .collect();
             for (g, reversed) in edges {
                 if picked.contains(&g) || feet.iter().any(|&(x, _)| x == g) {
                     continue;
