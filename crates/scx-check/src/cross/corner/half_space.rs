@@ -358,7 +358,7 @@ mod tests {
     use scx_num::extent1d::Extent1d;
     use scx_num::frame::{Frame, Sense};
     use scx_nurbs_surface::{NurbsSurface, ParamAxis};
-    use scx_testkit::bodies::{ROUNDED_SHORT, quarter_arcs, round_net};
+    use scx_testkit::bodies::{ROUNDED_LATE, ROUNDED_SHORT, quarter_arcs, round_net};
 
     use super::*;
 
@@ -440,13 +440,20 @@ mod tests {
 
     /// Two round walls of radius 12 that meet in the circle at `z = 0`: the first from there up to 10,
     /// the second down to -10. Both are on nets closed along `axis` with the knots `corners`, over the
-    /// second half of the turn. The middle of the second's last quarter is drawn to `bulge` halfway
-    /// down. And the vertex the two end at, at the last knot.
-    fn walls(axis: ParamAxis, corners: [f64; 5], quarter: usize, bulge: f64) -> (Brep, VertexId) {
+    /// second half of the turn, or the first. The middle of the second's last quarter, or its first, is
+    /// drawn to `bulge` halfway down. And the vertex the two end at there, at the last knot or the first.
+    fn walls(
+        axis: ParamAxis,
+        corners: [f64; 5],
+        (quarter, last): (usize, bool),
+        bulge: f64,
+    ) -> (Brep, VertexId) {
+        // the first corner of that half, and the middle of the quarter at the net's end
+        let (from, bent) = if last { (2, 7) } else { (0, 1) };
         let ring = quarter_arcs(12.0, quarter);
         let level = |z: f64| ring.map(|[x, y]| [x, y, z]);
         let mut middle = level(-5.0);
-        middle[7][2] = bulge;
+        middle[bent][2] = bulge;
         // the rim is at the end of the first across, and at the start of the second: so their normals agree
         let nets = [
             (vec![level(10.0), level(0.0)], 1_usize),
@@ -462,7 +469,7 @@ mod tests {
             ParamAxis::U => [t, s],
             ParamAxis::V => [s, t],
         };
-        let (turn, unit) = ([corners[2], corners[4]], [0.0, 1.0]);
+        let (turn, unit) = ([corners[from], corners[from + 2]], [0.0, 1.0]);
         let span = |[a, b]: [f64; 2]| Extent1d::new(a, b).unwrap();
         // the line of a net where `fixed` is `x`
         let line = |net: &NurbsSurface<3>, fixed: ParamAxis, x: f64, over: [f64; 2]| {
@@ -474,7 +481,7 @@ mod tests {
         };
         let mut d = Draft::new();
         let shell = d.add_shell(ShellRecord::new(RegionId::OUTSIDE)).unwrap();
-        let [x, y] = [ring[4], ring[8]].map(|[x, y]| Point3::new(x, y, 0.0));
+        let [x, y] = [ring[2 * from], ring[2 * from + 4]].map(|[x, y]| Point3::new(x, y, 0.0));
         let ends = [x, y].map(|p| d.add_vertex(VertexRecord::new(p)).unwrap());
         let shape = line(&nets[1].0, across, 0.0, turn);
         let shared = d.add_edge(EdgeGeom::new(shape, ends)).unwrap();
@@ -529,20 +536,20 @@ mod tests {
                 .unwrap();
         }
         let (body, _) = d.finish(&Document::default()).map_err(|u| u.cause).unwrap();
-        (body, ends[1])
+        (body, ends[usize::from(last)])
     }
 
     /// A wall below the plane of its rim over the first of its two quarters, and above it over the last,
     /// beside the corner asked about: the two sides of the plane are not parted there, and no ball is
-    /// proved. So too where the net's first knot and its period round to an end before that quarter.
-    /// Without the bulge the ball is proved.
+    /// proved. So too where the net's first knot and its period round to an end before that quarter, and
+    /// with the corner and the bulge at the first knot instead. Without the bulge the ball is proved.
     #[test]
     fn a_bulge_past_the_rounded_period_is_seen() {
         for axis in [ParamAxis::U, ParamAxis::V] {
-            for corners in [[0.0, 0.25, 0.5, 0.75, 1.0], ROUNDED_SHORT] {
-                for quarter in 0..4 {
+            for corners in [[0.0, 0.25, 0.5, 0.75, 1.0], ROUNDED_SHORT, ROUNDED_LATE] {
+                for at in (0..4).flat_map(|quarter| [(quarter, true), (quarter, false)]) {
                     for (bulge, parted) in [(30.0, false), (-5.0, true)] {
-                        let (body, vertex) = walls(axis, corners, quarter, bulge);
+                        let (body, vertex) = walls(axis, corners, at, bulge);
                         let faces: Vec<Face<'_>> = body.faces().collect();
                         let got = proved(
                             [faces[0], faces[1]],
@@ -557,7 +564,7 @@ mod tests {
                             &mut Budget::unlimited(),
                             &Stop::new(),
                         );
-                        let what = format!("{axis:?} {corners:?} from {quarter}: {bulge}");
+                        let what = format!("{axis:?} {corners:?} {at:?}: {bulge}");
                         assert_eq!(got.is_some(), parted, "{what}: {got:?}");
                     }
                 }
