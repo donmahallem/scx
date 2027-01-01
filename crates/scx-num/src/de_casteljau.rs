@@ -53,12 +53,13 @@ pub fn split_by<T: Clone>(control: &[T], mut blend: impl FnMut(&T, &T) -> T) -> 
 ///
 /// - **An end of the curve is not cut:** a `from` of 0 and a `to` of 1 leave that end's entries as
 ///   they are, and `[0, 1]` gives `control` back.
-/// - **An empty range** (`from` equal to `to`) is the curve's point there, once for each entry.
+/// - **An empty range** (`from` equal to `to`) is the curve's point there, once for each entry, as
+///   the cut at `from` gives it.
 /// - **Nothing is clipped.** Past 0 and 1 the curve runs on, as [`split_by`] has it, and a `to`
 ///   below `from` gives the part the other way round. A caller that wants the range held to the
 ///   curve clamps it.
-/// - **From the curve's end,** a `from` of 1, there is no share left to cut at: the curve's point
-///   there, whatever `to` is.
+/// - **From the curve's end,** a `from` of 1, there is no share left to cut at: the last entry, once
+///   for each, whatever `to` is.
 /// - **A NaN** is no end: it goes to `blend` as any other parameter.
 ///
 /// Empty when `control` is empty.
@@ -69,14 +70,23 @@ pub fn part_by<T: Clone>(
     [from, to]: [f64; 2],
     mut blend: impl FnMut(&T, &T, f64) -> T,
 ) -> Vec<T> {
+    // The one point `entry` is, for a part without a length. A blend at 0 or 1 need not give its
+    // entry back: `a + t * (b - a)` loses it where the two are far apart.
+    let point = |entry: Option<&T>| entry.map_or_else(Vec::new, |p| vec![p.clone(); control.len()]);
+    if from == 1.0 {
+        return point(control.last());
+    }
     let past = if from == 0.0 {
         control.to_vec()
     } else {
         let [_, past] = split_by(control, |a, b| blend(a, b, from));
         past
     };
-    if from == 1.0 || to == 1.0 {
+    if to == 1.0 {
         return past;
+    }
+    if from == to {
+        return point(past.first());
     }
     let share = (to - from) / (1.0 - from);
     let [part, _] = split_by(&past, |a, b| blend(a, b, share));
@@ -255,6 +265,19 @@ mod tests {
         for to in [0.5, 2.0, f64::NAN] {
             assert_eq!(part_by(&ctrl, [1.0, to], MIX), [5.0; 4], "{to}");
         }
+    }
+
+    /// By this step a blend at 1 loses the second entry of two far apart, and one at 0 is no number
+    /// where their difference is past the largest double. A part without a length takes neither.
+    #[test]
+    fn a_part_of_no_length_is_not_blended_at_an_end() {
+        let step = |a: &f64, b: &f64, t: f64| a + t * (b - a);
+        assert_eq!(step(&1e16, &1.0, 1.0), 0.0);
+        for to in [0.5, 1.0, 2.0] {
+            assert_eq!(part_by(&[1e16, 1.0], [1.0, to], step), [1.0; 2], "{to}");
+        }
+        assert!(step(&-1e308, &1e308, 0.0).is_nan());
+        assert_eq!(part_by(&[-1e308, 1e308], [0.0; 2], step), [-1e308; 2]);
     }
 
     #[test]
