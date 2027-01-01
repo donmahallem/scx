@@ -6670,14 +6670,21 @@ impl Found {
         // of periods apart (75 §13.85d).
         // Each search for a pair scans the arcs twice over: a unit and a stop poll a search
         // (PF1443).
+        // A pair that meets but cannot be joined (a net's side beside a marched cubic, of unlike
+        // degrees) stays two arcs, and the search goes on to the pairs after it. A join renumbers
+        // the arcs, so the pairs found apart are found again: each turn leaves one arc fewer or
+        // one pair more apart, and the search ends.
+        let mut apart: Vec<(usize, usize)> = Vec::new();
         loop {
             budget.charge(1)?;
             stop.check()?;
-            let Some((i, j, shift)) = rim_join(&arcs, seams, tol.mm()) else {
+            let Some((i, j, shift)) = rim_join(&arcs, seams, tol.mm(), &apart) else {
                 break;
             };
-            if !merge_arcs(&mut arcs, i, j, Some(shift), tol.mm())? {
-                break;
+            if merge_arcs(&mut arcs, i, j, Some(shift), tol.mm())? {
+                apart.clear();
+            } else {
+                apart.push((i, j));
             }
         }
         // An arc from a seam or pole node to a rim at the same point: the node is on the
@@ -7118,7 +7125,8 @@ fn worse(a: Option<Measured>, b: Option<Measured>) -> Option<Measured> {
 /// edge) that bring its start to `i`'s end. `None` when no two arcs meet so, or a side's
 /// pcurves stand apart by other than whole periods (a bounded NURBS face's rims, which its
 /// kept seam edge cuts at instead), or where they meet with no period moved and another open
-/// arc's rim end lies within `tol` of the point too.
+/// arc's rim end lies within `tol` of the point too. The pairs of `apart`, found before and not
+/// to be joined, are passed over.
 ///
 /// That last test (row PF8326) reads places in space alone: the other end counts whatever its
 /// contact and its uv are, and so does the far end of `i` or `j` itself, so an arc that comes
@@ -7132,6 +7140,7 @@ fn rim_join(
     arcs: &[Arc3],
     seams: [[Option<f64>; 2]; 2],
     tol: f64,
+    apart: &[(usize, usize)],
 ) -> Option<(usize, usize, [Point2; 2])> {
     let end = |a: &Arc3, last: bool| {
         let d = a.curve.domain();
@@ -7152,6 +7161,9 @@ fn rim_join(
         for (j, b) in arcs.iter().enumerate() {
             // Only arcs of one contact join (the pin's `join_arcs`, row PF2262).
             if i == j || b.closed || !b.rims[0] || b.contact != a.contact {
+                continue;
+            }
+            if apart.contains(&(i, j)) {
                 continue;
             }
             if !end(b, false).is_some_and(|q| dist(p, q) <= tol) {
@@ -20318,14 +20330,14 @@ mod rim_join_tests {
             arc(1.0, Contact::Transversal, false),
         ];
         assert_eq!(
-            rim_join(&same, seams, 1e-9).map(|(i, j, _)| (i, j)),
+            rim_join(&same, seams, 1e-9, &[]).map(|(i, j, _)| (i, j)),
             Some((0, 1))
         );
         let kinds = [
             arc(0.0, Contact::Transversal, true),
             arc(1.0, Contact::Tangent, false),
         ];
-        assert!(rim_join(&kinds, seams, 1e-9).is_none());
+        assert!(rim_join(&kinds, seams, 1e-9, &[]).is_none());
     }
 
     /// `arc`'s pcurve on the first side: straight in `u` from `u0` to `u1`.
@@ -20347,7 +20359,7 @@ mod rim_join_tests {
         );
         let on = along(b.clone(), 1.0, 1.5);
         let past = along(b, 0.0, 0.5);
-        let joined = |arcs: &[Arc3]| rim_join(arcs, whole, 1e-9).map(|(i, j, _)| (i, j));
+        let joined = |arcs: &[Arc3]| rim_join(arcs, whole, 1e-9, &[]).map(|(i, j, _)| (i, j));
         assert_eq!(joined(&[a.clone(), on.clone()]), Some((0, 1)));
         for third in [Contact::Transversal, Contact::Tangent] {
             let c = arc(1.0, third, false);
@@ -22413,5 +22425,142 @@ mod turning_edge_tests {
         let within = Length::from_mm(1e-5 * FINE);
         let got = turns_with(&edge, &wall, within, &mut Budget::unlimited(), &stop);
         assert_eq!(got, Err(BooleanError::Cancelled));
+    }
+}
+
+/// Arcs that meet across rims are joined past a pair that cannot be ([`Found::traced`], #4808).
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod rim_pairs_tests {
+    use std::sync::Arc;
+
+    use scx_curve::Curve2;
+    use scx_num::budget::{Budget, Stop};
+    use scx_num::extent2d::Extent2d;
+    use scx_num::units::{Accuracy, Resolution};
+    use scx_nurbs::{KnotVector, NurbsCurve};
+    use scx_nurbs_surface::{Net, NurbsSurface};
+    use scx_ssi::general::{self, Branch, Certificate, End, Ends, Rim};
+    use scx_surface::Surface;
+
+    use super::Found;
+
+    /// The bilinear patch over the unit square: `o + u x + v y`.
+    fn patch(o: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Surface {
+        let kv = || KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let at = |u: f64, v: f64| core::array::from_fn(|i| o[i] + u * x[i] + v * y[i]);
+        let net = vec![at(0.0, 0.0), at(0.0, 1.0), at(1.0, 0.0), at(1.0, 1.0)];
+        NurbsSurface::new(kv(), kv(), Net::new(2, 2, net).unwrap(), None)
+            .unwrap()
+            .into()
+    }
+
+    /// The straight branch of `degree` at height `y` of the flat square from `x0` to `x1`,
+    /// rim to rim.
+    fn branch((degree, y, [x0, x1]): (usize, f64, [f64; 2]), certificate: &Certificate) -> Branch {
+        let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+        let kv = KnotVector::new(degree, knots).unwrap();
+        // Ends to the bit, so that arcs meet at one point.
+        let xs: Vec<f64> = (0..=degree)
+            .map(|i| match i {
+                0 => x0,
+                i if i == degree => x1,
+                i => x0 + (x1 - x0) * i as f64 / degree as f64,
+            })
+            .collect();
+        let uv = NurbsCurve::new(kv.clone(), xs.iter().map(|&x| [x, y]).collect(), None).unwrap();
+        let uv = Curve2::Nurbs(Arc::new(uv));
+        let space = xs.iter().map(|&x| [x, y, 0.0]).collect();
+        Branch {
+            curve: Arc::new(NurbsCurve::new(kv, space, None).unwrap()),
+            pcurves: [uv.clone(), uv],
+            ends: Ends::Open {
+                start: End::Rim(Rim::A),
+                end: End::Rim(Rim::A),
+            },
+            certificate: certificate.clone(),
+        }
+    }
+
+    /// The curves [`Found::traced`] makes of `arcs`, each as its height and its ends in `x`.
+    fn curves(arcs: &[(usize, f64, [f64; 2])]) -> Vec<(f64, [f64; 2])> {
+        let (x, up) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let flat = patch([0.0; 3], x, up);
+        // A crossing's certificate, from a wall that crosses the square.
+        let wall = patch([0.0, 0.5, -0.5], x, [0.0, 0.0, 1.0]);
+        let res = Resolution::DEFAULT;
+        let acc = Accuracy::new(res.zone()).unwrap();
+        let (mut budget, stop) = (Budget::new(1_000_000), Stop::new());
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap();
+        let mut met = general::intersect(
+            &flat,
+            &unit,
+            &wall,
+            &unit,
+            [acc; 2],
+            res,
+            res.approx(),
+            &mut budget,
+            &stop,
+        )
+        .unwrap();
+        let certificate = met.branches[0].certificate.clone();
+        met.nodes.clear();
+        met.branches = arcs.iter().map(|&a| branch(a, &certificate)).collect();
+        let found = Found::traced(
+            met,
+            res,
+            [[None; 2]; 2],
+            [&flat, &flat],
+            (None, None, false),
+            &mut budget,
+            &stop,
+        )
+        .unwrap();
+        found
+            .curves
+            .iter()
+            .map(|(c, closed)| {
+                assert!(!closed);
+                let [p, q] = [c.span.min(), c.span.max()].map(|t| c.curve.point(t));
+                (p.y, [p.x, q.x])
+            })
+            .collect()
+    }
+
+    /// A line meets a cubic across a rim, as a net's side meets a marched branch: of unlike
+    /// degrees, the two stay two arcs. The search for pairs ended there, and two cubics that meet
+    /// elsewhere, found after them, stayed two arcs as well. They are one, in either order of the
+    /// branches.
+    #[test]
+    fn a_pair_that_cannot_be_joined_leaves_the_pairs_after_it_to_join() {
+        let unlike = [(1, 0.25, [0.0, 0.5]), (3, 0.25, [0.5, 1.0])];
+        let alike = [(3, 0.75, [0.0, 0.5]), (3, 0.75, [0.5, 1.0])];
+        let apart = [(0.25, [0.0, 0.5]), (0.25, [0.5, 1.0])];
+        let one = [(0.75, [0.0, 1.0])];
+        assert_eq!(
+            curves(&[unlike, alike].concat()),
+            [&apart[..], &one].concat()
+        );
+        assert_eq!(
+            curves(&[alike, unlike].concat()),
+            [&one[..], &apart].concat()
+        );
+    }
+
+    /// Joins renumber the arcs: a pair found apart is passed over after them too, whether its
+    /// arcs come before the joined ones, between them or after, and every other pair joins.
+    #[test]
+    fn a_pair_found_apart_stays_so_while_the_arcs_are_renumbered() {
+        let arcs = [
+            (3, 0.75, [0.5, 0.75]),
+            (1, 0.25, [0.0, 0.5]),
+            (3, 0.75, [0.0, 0.5]),
+            (3, 0.25, [0.5, 0.75]),
+            (3, 0.75, [0.75, 1.0]),
+            (3, 0.25, [0.75, 1.0]),
+        ];
+        let want = [(0.75, [0.0, 1.0]), (0.25, [0.0, 0.5]), (0.25, [0.5, 1.0])];
+        assert_eq!(curves(&arcs), want);
     }
 }
