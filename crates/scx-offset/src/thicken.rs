@@ -1953,10 +1953,7 @@ impl Read {
                 if !matches!(face.surface(), Surface::Nurbs(_)) {
                     return Ok(None);
                 }
-                let Some(over) = face
-                    .uv_box()
-                    .and_then(|b| clamped(b, &face.surface().domain()))
-                else {
+                let Some(over) = face.uv_box().and_then(|b| clamped(b, face.surface())) else {
                     return Ok(None);
                 };
                 Ok(Some(fold_on(
@@ -2052,9 +2049,7 @@ impl Read {
             }
             None => (own, over),
         };
-        let over = over
-            .and_then(|b| clamped(b, &surface.domain()))
-            .ok_or_else(no_net)?;
+        let over = over.and_then(|b| clamped(b, surface)).ok_or_else(no_net)?;
         let Swept {
             surface: swept,
             over: swept_over,
@@ -4036,7 +4031,7 @@ fn crease_meet(
         }
         Ok(scx_num::extent2d::Extent2d::hull(feet).and_then(|hull| {
             let over = uv_box.map_or(hull, |b| b.union(hull));
-            clamped(over.expanded_relative(0.5)?, &s.domain())
+            clamped(over.expanded_relative(0.5)?, s)
         }))
     };
     let ([sa, sb], [ba, bb]) = (surfaces, boxes);
