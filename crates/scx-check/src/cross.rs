@@ -925,6 +925,7 @@ use crate::gaps::{Found, Lifts, NEAR};
 
 use self::apart::stand_apart;
 use self::band::crease::halves::{self, HalvesEnd, halves_clean};
+use self::closed_form::ClosedForm;
 use self::conic_at::ConicAt;
 use self::corner::Local;
 use self::edge_hulls::EdgeHulls;
@@ -937,6 +938,7 @@ mod asks;
 mod balls;
 mod band;
 mod beside;
+mod closed_form;
 mod cone;
 mod conic_at;
 mod corner;
@@ -3364,10 +3366,12 @@ fn pair<'n, 'b: 'n>(
         stop,
         out,
     )?;
-    let Question {
-        check_contact,
-        same_net,
-    } = question;
+    let form = ClosedForm::of(
+        &meeting, &joints, question, proved_one, kept, budget, stop, out,
+    )?;
+    let ClosedForm { simpler, closed } = &form;
+    let charted_on = form.charted_on(&meeting);
+    let check_contact = question.check_contact;
     let by_distance = question.by_distance(&meeting);
     let Tried {
         ringed,
@@ -3389,7 +3393,6 @@ fn pair<'n, 'b: 'n>(
     let asked = kept.asked;
     let Kept {
         speeds,
-        flats,
         spans,
         hole_speeds: kept_speeds,
         uses,
@@ -3398,193 +3401,6 @@ fn pair<'n, 'b: 'n>(
         narrows,
         ..
     } = kept;
-    // The closed-form intersection: one unit (already charged and asked for a tied fold).
-    if proved_one.is_none() && budget.charge(1).is_err() {
-        out.undecided.push(meeting.open(Why::Exhausted));
-        return Err(Ended::Answered);
-    }
-    // Two balls' faces with a plane between them, square to the line of the centres (module doc,
-    // "Two balls side by side", row PF8798): their boxes may well meet.
-    if shared.is_empty() && !check_contact && meeting.corners().is_empty() {
-        match balls::apart([a, b], (allowed, zone, size), budget, stop) {
-            Ok(true) => return Err(Ended::Answered),
-            Ok(false) => {}
-            Err(h) => return meeting.halt(h, out),
-        }
-    }
-    // A net and a wall that share a vertex and no edge, the net over the wall's rim there (module
-    // doc, "A net over a wall's rim", row PF13292): the search does not end where they touch.
-    if shared.is_empty() && !check_contact && proved_one.is_none() {
-        match stands_over::meets_at_a_rim([a, b], meeting.corners(), (allowed, zone), budget, stop)
-        {
-            Ok(true) => return Err(Ended::Answered),
-            Ok(false) => {}
-            Err(h) => return meeting.halt(h, out),
-        }
-    }
-    // Two faces each a plane or a NURBS face proved flat, or a cylinder and a NURBS face
-    // proved on a cylinder, meeting at a smooth joint (module doc, "Flat faces as their
-    // planes", "A net on its partner's cylinder"): asked of the closed forms as those
-    // surfaces, and taken only where that answer is that they are one surface. Decided from
-    // the geometry before anything is asked; any other answer leaves the pair to be asked as
-    // before.
-    // perf: one plane or cylinder recognition per NURBS face in such a pair (kept for its
-    // other pairs), and one closed form a pair, in place of the joint's trace where they are
-    // one surface.
-    // A plane and a net proved a ball are asked as their closed form too, whole, unless their
-    // contact is asked ("A ball's net on a plane", row PF7719): decided from the two surfaces
-    // before anything is asked.
-    let ball = if proved_one.is_none() && !check_contact {
-        ball_section([(a, ea), (b, eb)], allowed, accs, res, stop, budget)
-    } else {
-        None
-    };
-    // So are a cylinder's wall and a net proved a ball that cross at an angle ("A ball's net on a
-    // wall", row PF7719), traced on regular charts of the two: the refusal of that trace is the
-    // pair's.
-    let ball = if ball.is_none() && proved_one.is_none() && !check_contact {
-        let march = cells.march();
-        match ball_on_wall([(a, ea), (b, eb)], allowed, res, march, stop, budget) {
-            Ok(x) => x,
-            Err(SsiError::Stopped) => return Err(CheckError::Cancelled.into()),
-            Err(SsiError::Budget(_)) => {
-                out.undecided.push(meeting.open(Why::Exhausted));
-                return Err(Ended::Answered);
-            }
-            Err(cause) => {
-                out.undecided.push(Undecided::SsiRefused {
-                    a: ia,
-                    b: ib,
-                    cause,
-                });
-                return Err(Ended::Answered);
-            }
-        }
-    } else {
-        ball
-    };
-    // And two faces of one ball, a net among them ("Two nets of one ball", row PF8328).
-    let ball = if ball.is_none() && proved_one.is_none() {
-        one_ball([a, b], allowed, res, stop, budget)
-    } else {
-        ball
-    };
-    let flat_one = if let Some((x, on, off)) = ball {
-        Some((x, on, Some(off)))
-    } else if proved_one.is_none() && smooth_joint && !asks_closed_forms(a.surface(), b.surface()) {
-        let reach = Accuracy::new(Length::from_mm(allowed)).map_or(accs, |r| [r, r]);
-        flat_coincident([(a, ea), (b, eb)], zone, reach, res, flats, stop, budget)
-            .map(|(x, planes)| (x, planes, None))
-    } else if proved_one.is_none()
-        && check_contact
-        && !by_distance
-        && !asks_closed_forms(a.surface(), b.surface())
-    {
-        // The strips cut round a shared vertex take a contact along a rim with them: two
-        // flat faces at an angle are asked as their planes, whole (module doc, "Shells
-        // touching").
-        // perf: PF6386: a plane recognition of each net of a pair of shells apart that
-        // share a vertex, in place of the pair's trace where both are flat.
-        crossing_planes([(a, ea), (b, eb)], allowed, accs, res, stop, budget)
-            .map(|(x, planes, off)| (x, planes, Some(off)))
-    } else {
-        None
-    };
-    // The surfaces the closed form's pieces are charted on: the faces' own, or their planes.
-    let charted_on: [&Surface; 2] = match &flat_one {
-        Some((_, [pa, pb], _)) => [pa, pb],
-        None => [a.surface(), b.surface()],
-    };
-    let closed = if proved_one.is_some() {
-        proved_one
-    } else if let Some((x, _, _)) = &flat_one {
-        Some(x.clone())
-    } else if asks_closed_forms(a.surface(), b.surface()) {
-        // The closed forms read the same reach: the intersector's tolerance is the largest
-        // of the resolution and the accuracies it is given, so both are given as the reach.
-        let reach = Accuracy::new(Length::from_mm(allowed)).map_or(accs, |r| [r, r]);
-        // One sphere on two frames (module doc, "One sphere on two frames"; row PF3090): the
-        // second face asked as the first's sphere, over that sphere's whole domain. Decided
-        // from the two spheres before anything is asked.
-        let (sb, eb_on) = match on_one_sphere(a.surface(), b.surface(), allowed) {
-            Some((s, bx)) => (Cow::Owned(s), bx),
-            None => (Cow::Borrowed(b.surface()), eb),
-        };
-        // A ball and a cylinder a rounding off touching inside it (`node` module doc, row
-        // PF10173): the reading that leaves out what the walls share about the touch, taken only
-        // where the faces there are proved to lie side by side. That says nothing of how near two
-        // faces come that share a corner alone: a pair scored for that is asked as any other.
-        let mut near = None;
-        if !check_contact || by_distance {
-            near = analytic::near_node(a.surface(), &ea, b.surface(), &eb, reach, res);
-        }
-        if let Some(n) = &near {
-            match node::side_by_side(body, [a, b], n, (allowed, zone), budget, stop) {
-                Ok(true) => {}
-                Ok(false) => near = None,
-                Err(h) => return meeting.halt(h, out),
-            }
-        }
-        let met = match near {
-            Some(n) => Closed::Solved(n.answer),
-            None => over_faces(a.surface(), &ea, &sb, &eb_on, reach, res),
-        };
-        // A thin lens between a ring and a rod read as one touch by five places of it (PF5039).
-        // perf: the closed form once more, for a ring torus and a cylinder alone.
-        let how = (analytic::ThinLens::Touch, analytic::Places::Stated);
-        if matches!(met, Closed::Solved(_))
-            && analytic::ring_rod_sides_sampled(a.surface(), &ea, &sb, &eb_on, reach, res, how)
-        {
-            out.owed
-                .extend([ia, ib].map(|f| (Entity::Face(f), Owed::RingRodSide)));
-        }
-        match met {
-            // Partly one surface (an extrusion partly in a plane): the traced answer reads
-            // its crossings and its coincidence together. Two planes or two cylinders that are so only at
-            // the pair's reach (rounded up, or widened by the record of an edge or a vertex; the walls are
-            // exact) are asked where the check reads one place, under the resolution (module doc,
-            // "Exact walls").
-            // perf: one closed form more for two such walls found one surface.
-            Closed::Solved(x @ (Intersection::Mixed { .. } | Intersection::Coincident(_))) => {
-                let mixed = matches!(x, Intersection::Mixed { .. });
-                let walls = matches!(
-                    (a.surface(), &*sb),
-                    (Surface::Cylinder(_), Surface::Cylinder(_))
-                        | (Surface::Plane(_), Surface::Plane(_))
-                );
-                let own = walls.then(|| {
-                    let zone = coincident(res, Accuracy::ZERO, Accuracy::ZERO);
-                    let one = Limit::new(zone.mm(), res, &meeting.far).any_way(budget);
-                    let one = Length::from_mm(one);
-                    analytic::intersect_within(a.surface(), &ea, &sb, &eb_on, one, res)
-                });
-                match own {
-                    Some(Closed::Solved(own @ Intersection::Pieces { .. })) => Some(own),
-                    Some(Closed::Solved(own @ Intersection::Empty)) if !check_contact => Some(own),
-                    _ if mixed => None,
-                    _ => Some(x),
-                }
-            }
-            Closed::Solved(x) => Some(x),
-            _ => None,
-        }
-    } else if same_net || a.surface() == b.surface() {
-        // One surface in one parameterization (module doc, "One NURBS surface"): the faces
-        // share every point of both their uv boxes, and nothing else is asked.
-        Some(Intersection::Coincident(one_surface_overlap(
-            a.surface().domain(),
-            ea,
-            eb,
-        )))
-    } else {
-        // Two nets that are extrusions along one line (row PF7702), as the builder's
-        // intersector reads them: where their profiles touch, the trace of what the strips
-        // leave ends on a contact it cannot tell from a crossing.
-        // perf: one net's rows compared a pair of nets, the second's where the first is an
-        // extrusion, in place of the pair's trace where both are.
-        let reach = Accuracy::new(Length::from_mm(allowed)).map_or(accs, |r| [r, r]);
-        analytic::one_sweep(a.surface(), &ea, b.surface(), &eb, reach, res)
-    };
     // The traced answer, and how far the bands' dropped tube end runs reach from each of
     // [`corners_in`] (0 where none, and where nothing is traced).
     // Where each traced answer's ask lies in space, for a shared piece it finds (module doc,
@@ -4757,13 +4573,13 @@ fn pair<'n, 'b: 'n>(
             curves: Vec::new(),
             points: Vec::new(),
         };
-        if let Some(Intersection::Pieces { curves, points }) = &closed {
+        if let Some(Intersection::Pieces { curves, points }) = closed {
             for c in curves.iter().filter(|c| c.contact != Contact::Transversal) {
                 t.curves.push((c.curve.clone(), c.near, c.span));
             }
             t.points.extend(points.iter().map(|p| (p.point, 0.0)));
         }
-        if let Some(Intersection::Coincident(pieces)) = &closed {
+        if let Some(Intersection::Coincident(pieces)) = closed {
             let [on, _] = charted_on;
             for o in pieces.iter().filter(|o| !o.has_width(on, allowed)) {
                 t.points.extend(o.on_a.iter().map(|&q| (on.point(q), 0.0)));
@@ -4793,7 +4609,7 @@ fn pair<'n, 'b: 'n>(
         t
     });
     // A closed form's curve stands off only where it answers a near pair.
-    let off = match &closed {
+    let off = match closed {
         Some(Intersection::Pieces { curves, .. }) => {
             curves.iter().map(|c| claim_of(c.near)).fold(0.0, f64::max)
         }
@@ -4803,7 +4619,7 @@ fn pair<'n, 'b: 'n>(
     // Each NURBS face read as its plane, with that plane's normal, and each face read as a
     // cylinder, with that cylinder (module doc, "Flat faces as their planes", continuing
     // boundaries; "A net on its partner's cylinder").
-    let flat = match &flat_one {
+    let flat = match simpler {
         Some((_, planes, off)) => {
             let mut out = [None, None];
             for ((slot, face), plane) in out.iter_mut().zip([a, b]).zip(planes) {
@@ -4865,7 +4681,7 @@ fn pair<'n, 'b: 'n>(
         .collect();
     let mut items: Vec<Item<'_>> = Vec::new();
     let mut coincident = false;
-    match &closed {
+    match closed {
         Some(Intersection::Pieces { curves, .. }) => {
             // Which sides of a ball and its wall hold no crossing (module doc, "A ball and its
             // wall a rounding off"), asked at the first circle left beside a smooth joint.
