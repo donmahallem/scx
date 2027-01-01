@@ -196,10 +196,15 @@ fn section(
     let cutter_reach = rev.reach + rev.axes.o.to_vec().length();
     let reach = line.reach([v0, v1], cutter_reach);
     let rounding = 64.0 * f64::EPSILON * reach;
-    // The rounding of `G`, squares of lengths worked out from the rows' points alone: of the
-    // wall's size. By the line's own origin far away the squares would pass any tolerance.
-    let g_reach = line.reach_between(places, cutter_reach) + r;
-    let g_round = 64.0 * f64::EPSILON * g_reach * g_reach;
+    // The rounding of `G`, products of two lengths between the window's rows and the axis, each
+    // off by the rounding of the wall's own rows they are read from: the size of the window times
+    // that of the wall. By the line's own origin far away, or by the square of a wall far longer
+    // than the window, it would pass any tolerance.
+    let (whole, part) = (
+        line.reach_between(places, cutter_reach) + r,
+        line.reach_within(places, cutter_reach) + r,
+    );
+    let g_round = 64.0 * f64::EPSILON * whole * part;
     let room = tol - wall.bound() - rounding;
     if !(room > 0.0) {
         return None;
