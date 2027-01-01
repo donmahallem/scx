@@ -960,6 +960,35 @@ fn an_ellipse_that_leaves_its_circle_keeps_its_corners() {
     }
 }
 
+/// A region takes an arc whose ends aren't equally far from its centre, here 0.608 and 0.666 at a
+/// resolution of 0.1. With its chord both corners are convex: by the chord and the square to the radius
+/// at each end.
+#[test]
+fn an_arc_whose_ends_are_not_equally_far_from_its_centre_keeps_its_corners() {
+    let corners = [(0.6331, 0.0286), (0.1624, 0.6126)];
+    let turns = [2.577_009_370_191, 2.450_107_995_011];
+    for (quarters, mirrors) in (0..4).flat_map(|q| [(q, false), (q, true)]) {
+        let put = quartered(quarters, mirrors, 0.0);
+        let [from, to] = corners.map(|(x, y)| put(x, y));
+        let sense = if mirrors {
+            Sense::Reversed
+        } else {
+            Sense::Forward
+        };
+        let arc = Segment::arc(put(0.0294, -0.0404), from, to, sense);
+        let outline = vec![arc, Segment::line(to, from)];
+        let back: Vec<Segment> = outline.iter().rev().map(Segment::reversed).collect();
+        for (way, outline) in [outline, back].into_iter().enumerate() {
+            for (tip, want) in [from, to].into_iter().zip(turns) {
+                let case = format!("{tip:?}, {quarters} quarters, mirrored {mirrors}, way {way}");
+                let res = Resolution::new(Length::from_mm(0.1)).unwrap();
+                let [turn, _] = measured(outline.clone(), tip, res, &case);
+                assert!((turn - want).abs() < 1e-9, "{case}: {turn}, not {want}");
+            }
+        }
+    }
+}
+
 /// An arc of the ellipse and one of the circle of radius 2.5 about `(0, 2.5)` touch at the origin
 /// and meet at `(2, 1)`: a closed outline of two segments, a horn.
 #[test]

@@ -39,8 +39,10 @@
 //! parted again: an ellipse's arc and its chord are all lens, and the material is in it. An ellipse
 //! leaves the circle it bends as, sooner the sharper its end is, so with one the two are looked at
 //! themselves: the bends decide only if they have the sides right near the end of the shorter, and
-//! the two are nowhere the resolution apart the other way round before that.
-//! Equal bends are refused where the two are nowhere the resolution apart.
+//! the two are nowhere the resolution apart the other way round before that. So it is with an arc whose
+//! ends aren't equally far from its centre, which a region takes as long as they differ by no more than
+//! the resolution: no circle goes through both. Equal bends are refused where the two are nowhere the
+//! resolution apart.
 //!
 //! **An inward arc** is an arc or ellipse arc turning against the loop (reversed sense): an
 //! inside corner's fillet. The whole turning of the outline closes: the joint turns plus the
@@ -311,11 +313,10 @@ fn turn(a: &Segment, b: &Segment, zone: f64) -> Option<f64> {
     // it, as an arc and its chord do, has nothing there.
     let far = farthest(a, b.start()).min(farthest(b, b.start()));
     let parts = || {
-        if [a, b].iter().any(|s| matches!(s, Segment::Ellipse { .. })) {
-            // an ellipse doesn't keep to its circle as far as that
-            bends_hold(a, b, far / 1.1, tip, zone)
-        } else {
+        if is_as_it_bends(a) && is_as_it_bends(b) {
             far > 1.1 * lens.length
+        } else {
+            bends_hold(a, b, far / 1.1, tip, zone)
         }
     };
     Some(if angle * tip < 0.0 && parts() {
@@ -323,6 +324,21 @@ fn turn(a: &Segment, b: &Segment, zone: f64) -> Option<f64> {
     } else {
         angle
     })
+}
+
+/// Whether the segment is the line or the circle that it bends as at its end, all along. An ellipse's
+/// arc is not. An arc is, if its ends are equally far from its centre but for rounding ([`ROUNDING`]).
+fn is_as_it_bends(s: &Segment) -> bool {
+    match *s {
+        Segment::Ellipse { .. } => false,
+        Segment::Arc {
+            centre, start, end, ..
+        } => {
+            let apart = (start.distance(centre) - end.distance(centre)).abs();
+            apart <= ROUNDING * (size(start) + size(end) + size(centre))
+        }
+        _ => true,
+    }
 }
 
 /// Whether what the bends say, `tip`, is so of the two segments themselves: `far` from the joint they
@@ -356,9 +372,15 @@ fn further_left(a: &Segment, b: &Segment, far: f64) -> f64 {
 
 /// Where the segment is `far` from its end at the parameter `end`, 0 or 1; `None` where its middle and
 /// its other end are both nearer.
+///
+/// An arc whose ends aren't equally far from its centre is read on the circle between the two, which
+/// misses both, and near a joint that can change the sides. It is led through its ends here: moved by
+/// what it misses them by, the more by one the nearer that is.
 fn reached(s: &Segment, end: f64, far: f64) -> Option<Point2> {
-    let p = s.point_at(end);
-    let past = |at: f64| s.point_at(at).distance(p) >= far;
+    let (first, last) = (s.start() - s.point_at(0.0), s.end() - s.point_at(1.0));
+    let place = |at: f64| s.point_at(at) + first * (1.0 - at) + last * at;
+    let p = place(end);
+    let past = |at: f64| place(at).distance(p) >= far;
     let mut beyond = [0.5, 1.0 - end].into_iter().find(|&at| past(at))?;
     let mut within = end;
     for _ in 0..50 {
@@ -369,7 +391,7 @@ fn reached(s: &Segment, end: f64, far: f64) -> Option<Point2> {
             within = middle;
         }
     }
-    Some(s.point_at(beyond))
+    Some(place(beyond))
 }
 
 /// How far from its end `p` the segment gets, by its middle and its other end: a long arc comes back.
@@ -379,7 +401,8 @@ fn farthest(s: &Segment, p: Point2) -> f64 {
 }
 
 /// What two segments have between them from a tip to where they cross again, each taken for the
-/// circle, or the line, that bends as it does at the tip: for lines and arcs that is exact.
+/// circle, or the line, that bends as it does at the tip: for lines and for arcs of a circle that is
+/// exact ([`is_as_it_bends`]).
 struct Lens {
     /// How far apart the two get.
     thickness: f64,
@@ -416,6 +439,11 @@ impl Lens {
 /// the larger.
 const ROUNDING: f64 = 32.0 * f64::EPSILON;
 
+/// The size of a place's coordinates, which their rounding goes by.
+fn size(q: Point2) -> f64 {
+    q.x.abs() + q.y.abs()
+}
+
 /// The part of its curvature at its end `p` that rounding may have taken from `s`; a line has none
 /// to take from.
 ///
@@ -424,7 +452,6 @@ const ROUNDING: f64 = 32.0 * f64::EPSILON;
 /// `|A| |B| / |T|^3`, `T` the derivative by `t`, by less than three times `e d / l^2` of it, `l` the
 /// shorter semi-axis.
 fn bend_rounding(s: &Segment, p: Point2) -> f64 {
-    let size = |q: Point2| q.x.abs() + q.y.abs();
     let (centre, per) = match *s {
         Segment::Ellipse {
             centre,
@@ -1087,6 +1114,80 @@ mod tests {
                     assert!((got - want).abs() < 1e-9, "{case}: {got}, not {want}");
                 }
             }
+        }
+    }
+
+    /// An arc and its chord at a resolution of 0.1, all of it convex. The ends are 0.608 and 0.666 from
+    /// the centre given, and the circle between the two, with the tangents at the ends, crosses the chord
+    /// before its end. The angles are those of the chord and the square to each radius.
+    fn uneven() -> [(Segment, Segment, f64); 2] {
+        let (from, to) = (Point2::new(0.6331, 0.0286), Point2::new(0.1624, 0.6126));
+        let arc = Segment::arc(Point2::new(0.0294, -0.0404), from, to, Sense::Forward);
+        let chord = Segment::line(to, from);
+        [
+            (chord, arc, 2.577_009_370_191),
+            (arc, chord, 2.450_107_995_011),
+        ]
+    }
+
+    #[test]
+    fn an_arc_with_its_centre_off_the_middle_keeps_its_corners() {
+        for (a, b, want) in uneven() {
+            for (a, b, want) in [(a, b, want), (b.reversed(), a.reversed(), -want)] {
+                let got = turn(&a, &b, 0.1).unwrap();
+                assert!((got - want).abs() < 1e-11, "{a:?}: {got}, not {want}");
+            }
+        }
+    }
+
+    /// A line from the end of an arc of radius 100 that is turned into it and crosses it a fifth of the
+    /// way along, with a lens of 0.6 between them. At a resolution of 1 it isn't there and the bends
+    /// decide, also where the ends are 0.9 from being equally far from the centre.
+    #[test]
+    fn an_arc_with_its_centre_off_the_middle_can_have_a_lens_that_is_not_there() {
+        let into = fmath::acos(1.0 - 0.006);
+        let (sin, cos) = fmath::sin_cos(10.0 * into);
+        for off in [0.45, 0.0, -0.45] {
+            let (start, tip) = (
+                Point2::new((100.0 + off) * cos, -(100.0 + off) * sin),
+                Point2::new(100.0 - off, 0.0),
+            );
+            let arc = Segment::arc(Point2::ORIGIN, start, tip, Sense::Forward);
+            // straight back is down
+            let (aside, down) = fmath::sin_cos(into);
+            let line = Segment::line(tip, tip + Vec2::new(-aside, -down) * 200.0);
+            assert_eq!(is_as_it_bends(&arc), off == 0.0);
+            assert_eq!(turn(&arc, &line, 1.0), Some(-PI), "{off}");
+            let back = turn(&line.reversed(), &arc.reversed(), 1.0);
+            assert_eq!(back, Some(PI), "{off}");
+        }
+    }
+
+    /// An arc about its true centre is one circle, turned and moved too, and is read as that: the same
+    /// cap as above with the centre in the middle.
+    #[test]
+    fn an_arc_about_its_true_centre_is_as_it_bends() {
+        for degrees in 0..360_u32 {
+            let (sin, cos) = fmath::sin_cos(f64::from(degrees).to_radians());
+            for (x, y) in [(0.0, 0.0), (131.7, -48.3), (-2.0e4, 7.0e5)] {
+                let at = |p: f64, q: f64| Point2::new(x + p * cos - q * sin, y + p * sin + q * cos);
+                let arc = Segment::arc(at(0.0, 0.0), at(3.0, 0.0), at(0.0, 3.0), Sense::Forward);
+                assert!(is_as_it_bends(&arc), "{degrees} at {x}, {y}");
+            }
+        }
+        let [(chord, arc, _), _] = uneven();
+        assert!(is_as_it_bends(&chord) && !is_as_it_bends(&arc));
+        // the given centre's nearest place that is as far from one end as from the other
+        let (from, to) = (arc.start(), arc.end());
+        let (middle, along) = (from + (to - from) * 0.5, (to - from) / chord.length_bound());
+        let centre = Point2::new(0.0294, -0.0404);
+        let centre = centre - along * (centre - middle).dot(along);
+        let arc = Segment::arc(centre, from, to, Sense::Forward);
+        assert!(is_as_it_bends(&arc));
+        let want = PI - fmath::asin(0.5 * from.distance(to) / from.distance(centre));
+        for (a, b) in [(chord, arc), (arc, chord)] {
+            let got = turn(&a, &b, 0.1).unwrap();
+            assert!((got - want).abs() < 1e-11, "{got}, not {want}");
         }
     }
 }
