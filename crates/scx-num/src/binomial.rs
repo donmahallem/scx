@@ -124,8 +124,8 @@ fn tabled_row(n: usize) -> &'static [f64] {
 /// A term is worked from left to right as it stands here, and the terms are added from the least
 /// `i` up. The binomials and the products of two of them are exact up to `p + q = 56`, so there a
 /// coefficient is off by no more than `gamma(min(p, q) + 3)` of the sum of its terms' sizes, as long
-/// as no step of a term overflows or falls below the least normal number. Past it they are rounded
-/// too, and past [`MAX_ROW`] every coefficient is NaN.
+/// as no step of a term overflows or falls below the least normal number. Past 56 the
+/// binomials are rounded too, and past [`MAX_ROW`] every coefficient is NaN.
 ///
 /// Empty where `a` or `b` is: no coefficients are no polynomial. A coefficient that comes to zero
 /// is `0`, never `-0`.
