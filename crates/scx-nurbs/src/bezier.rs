@@ -232,11 +232,12 @@ pub fn split<const D: usize>(points: &[[f64; D]], u: f64) -> Result<Halves<[f64;
 /// points, as many as the curve's. The curve is cut at `to` and what is before it at
 /// `from / to`, each cut a [`split`].
 ///
-/// - **An end of the curve is not cut.** A `from` of 0 and a `to` of 1 leave that end's control
-///   points as they are, and `[0, 1]` gives `points` back, bit for bit. An end past the curve's
+/// - **An end of the curve is not cut.** A `from` of 0 keeps the first control point and a `to` of 1
+///   the last, and `[0, 1]` gives `points` back, bit for bit. An end past the curve's
 ///   own, as a share rounds to, is that end: the part never runs on past the curve, which
 ///   [`split`] does.
-/// - **An empty range** is the curve's point there, once for each control point.
+/// - **An empty range** is the curve's point there, once for each control point, where the control
+///   points are finite.
 /// - **Two parts that meet** have their common end from different cuts, which round apart.
 ///
 /// Errors when a parameter is not finite, when `to` is below `from` or the range lies outside
