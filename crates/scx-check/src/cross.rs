@@ -43,7 +43,7 @@
 //! reaches the region's boundary within the strip's image along the iso-line to the side.
 //! Where that boundary is a curve edge, it lies within the strip's width plus the face's
 //! accuracy (the edge's distance from its pcurve) of an edge. So on a pair that shares an
-//! edge the faces part from at second order (a smooth joint, [`Fold::Apart`], or a fold
+//! edge the faces part from at second order (a smooth joint, [`Fold::Apart`](crate::Fold::Apart), or a fold
 //! whose bends part) the strip is cut **wide**,
 //! `allowed - acc`: every point in it has `sd` at most `allowed`, and nothing there
 //! crosses (row `PF81`: such faces are otherwise searched along their whole common rim,
@@ -922,13 +922,13 @@ use crate::clearance::{Limit, Place};
 use crate::error::CheckError;
 use crate::findings::{Finding, Undecided, VanishingTouch, Why};
 use crate::gaps::{Found, Lifts, NEAR};
-use crate::{Fold, fold};
 
 use self::apart::stand_apart;
 use self::band::crease::halves::{self, HalvesEnd, halves_clean};
 use self::conic_at::ConicAt;
 use self::corner::Local;
 use self::edge_hulls::EdgeHulls;
+use self::joints::Joints;
 use self::meeting::{Ended, Kept, Meeting};
 
 mod apart;
@@ -949,6 +949,7 @@ mod fan;
 mod fitted;
 mod flank;
 mod hulls;
+mod joints;
 mod meeting;
 mod narrow;
 mod necked;
@@ -3363,131 +3364,21 @@ fn pair<'n, 'b: 'n>(
         narrows,
         ..
     } = kept;
-    // The contact classifier on each edge the pair shares.
-    let shared: Vec<EdgeId> = ba
-        .iter()
-        .filter(|x| bb.iter().any(|y| y.edge == x.edge))
-        .map(|x| x.edge)
-        .collect();
-    // One list for the pair and the proof asked last, which reads it after the pair has returned.
-    let shared = Arc::new(shared);
-    let mut apart = false;
-    // A shared edge the faces part from slowly (module doc, rim strips).
-    let mut slow = false;
-    // The shared edges the faces part from slowly.
-    let mut slow_edges: Vec<EdgeId> = Vec::new();
-    // The first shared edge whose fold ties (module doc, "Tied folds on one surface").
-    let mut tied: Option<EdgeId> = None;
-    // Whether a shared edge is a smooth joint (module doc, "Flat faces as their planes").
-    let mut smooth_joint = false;
-    // The shared edges the faces leave as a crease (module doc, "Corners decided first", a
-    // crease's unbanded end).
-    let mut creases: Vec<EdgeId> = Vec::new();
-    for &e in shared.iter() {
-        let Some(edge) = body.edge(e) else {
-            continue;
-        };
-        // An edge of more fins (a sheet standing on a solid's edge) is read on the pair's two
-        // fins (row PF1963); where those do not part (a fold whose bends tie, or a leaving
-        // not read) it is left to the search as before, not taken as tangent.
-        let manifold = edge.fins().len() == 2;
-        let read = fold(edge, [ia, ib], zone);
-        if !manifold && matches!(read, Some(Fold::Tied) | None) {
-            continue;
-        }
-        match read {
-            Some(Fold::Apart { smooth }) => {
-                apart = true;
-                smooth_joint |= smooth;
-                if smooth {
-                    slow = true;
-                    slow_edges.push(e);
-                } else {
-                    creases.push(e);
-                }
-            }
-            Some(Fold::Parted) => {
-                slow = true;
-                slow_edges.push(e);
-            }
-            // Bends that tie part at a higher order where the net shows it (module doc, "A slow
-            // parting at higher order").
-            Some(Fold::Tied) if side::leaves_slowly([a, b], [ea, eb], edge, zone) => {
-                slow = true;
-                slow_edges.push(e);
-            }
-            Some(Fold::Tied) | None => {
-                if ![a, b].iter().any(|f| flank::is_meridian(f.surface(), zone)) {
-                    tied = tied.or(Some(e));
-                    continue;
-                }
-                let mut uses = edge.uses().map(|u| match u.geom() {
-                    UseGeom::Pcurve { curve, interval } => {
-                        Some((curve, *interval, u.face().surface()))
-                    }
-                    UseGeom::Point(_) => None,
-                });
-                let transverse = match (uses.next(), uses.next(), uses.next()) {
-                    (Some(Some(x)), Some(Some(y)), None) => {
-                        flank::transverse_screw_edge([x, y], budget, stop)
-                    }
-                    _ => Ok(false),
-                };
-                let transverse = match transverse {
-                    Ok(t) => t,
-                    Err(h) => return meeting.halt(h, out),
-                };
-                if transverse {
-                    // Keep the conservative slow-edge search. Transversality does
-                    // not say which way the trims leave or exclude another crossing.
-                    slow = true;
-                    slow_edges.push(e);
-                } else {
-                    tied = tied.or(Some(e));
-                }
-            }
-        }
-    }
-    // A tied fold is decided only where the closed forms, or their numbers, prove the faces one
-    // surface, with width, at the pair's reach (module doc, "Tied folds on one surface"): then
-    // nothing lies on either side of the other near the edge, and the coincident rule reads the pair.
-    // That closed form is the pair's own, kept for the asking below.
-    let mut proved_one: Option<Intersection> = None;
-    if let Some(e) = tied {
-        let one = if analytic(a.surface()) && analytic(b.surface()) {
-            if budget.charge(1).is_err() {
-                out.undecided.push(meeting.open(Why::Exhausted));
-                return Err(Ended::Answered);
-            }
-            let reach = Accuracy::new(Length::from_mm(allowed)).map_or(accs, |r| [r, r]);
-            match over_faces(a.surface(), &ea, b.surface(), &eb, reach, res) {
-                Closed::Solved(Intersection::Coincident(pieces))
-                    if pieces.iter().any(|o| o.has_width(a.surface(), allowed)) =>
-                {
-                    Some(Intersection::Coincident(pieces))
-                }
-                _ => None,
-            }
-        } else if a.surface() == b.surface() {
-            // One spline or procedural surface, as below: its two faces lie on each other here.
-            let pieces = one_surface_overlap(a.surface().domain(), ea, eb);
-            pieces
-                .iter()
-                .any(|o| o.has_width(a.surface(), allowed))
-                .then_some(Intersection::Coincident(pieces))
-        } else {
-            None
-        };
-        let Some(one) = one else {
-            out.undecided.push(Undecided::FacesTangent {
-                a: ia,
-                b: ib,
-                edge: e,
-            });
-            return Err(Ended::Answered);
-        };
-        proved_one = Some(one);
-    }
+    let joints = Joints::of(&meeting, budget, stop, out)?;
+    let proved_one = joints.one_surface(&meeting, budget, out)?;
+    let &Joints {
+        apart,
+        slow,
+        tied,
+        smooth_joint,
+        ..
+    } = &joints;
+    let Joints {
+        shared,
+        slow_edges,
+        creases,
+        ..
+    } = &joints;
     // A plane meeting a NURBS face only next to sides of its domain, from the nets (`side`
     // module doc), or a NURBS face standing on its own rim row's plane with the other face
     // beyond it (`side` module doc, "Beyond a rim's plane", row PF3699): every common point is
@@ -3520,7 +3411,7 @@ fn pair<'n, 'b: 'n>(
     }
     let by_distance = check_contact && meeting.corners().is_empty();
     match ruling::scan(budget, stop, |share| {
-        ruling::near_trim(a, b, &shared, allowed, share, stop)
+        ruling::near_trim(a, b, shared, allowed, share, stop)
     }) {
         Ok(true) if by_distance => {
             near_touch(body, [a, b], (limit, size), budget, stop, out)?;
@@ -3596,7 +3487,7 @@ fn pair<'n, 'b: 'n>(
         )
     {
         match ruling::scan(budget, stop, |share| {
-            ruling::linear::prove(a, b, &shared, allowed, share, stop)
+            ruling::linear::prove(a, b, shared, allowed, share, stop)
         }) {
             Ok(true) => return Err(Ended::Answered),
             Ok(false) => {}
@@ -3615,7 +3506,7 @@ fn pair<'n, 'b: 'n>(
         && !shared.is_empty()
         && !band::crease::has_flat(faces, allowed, spans)
         && on_share(budget, &mut out.asked, |own| {
-            band::both::joined_clean(faces, &shared, allowed, zone, spans, own, stop)
+            band::both::joined_clean(faces, shared, allowed, zone, spans, own, stop)
         })
         .map_err(|_| CheckError::Cancelled)?
     {
@@ -3628,10 +3519,10 @@ fn pair<'n, 'b: 'n>(
         && (shared.is_empty() || !band::crease::flat_beside_curved(faces, allowed, spans));
     // A plane and a ring are asked after their closed forms ("Creases on a plane", "A ring").
     let ringed = band::crease::plane_and_ring([a.surface(), b.surface()]);
-    if !ringed && band::crease::across_the_box([a, b], &shared, allowed, spans) {
+    if !ringed && band::crease::across_the_box([a, b], shared, allowed, spans) {
         creased = true;
         let most = band::crease::Cells::Most;
-        if crease_clean(whole, &shared, zone, spans, most, budget, &mut out.asked) {
+        if crease_clean(whole, shared, zone, spans, most, budget, &mut out.asked) {
             return Err(Ended::Answered);
         }
     } else if !ringed && !slow && tied.is_none() && !creases.is_empty() && (plane(a) || plane(b)) {
@@ -3642,7 +3533,7 @@ fn pair<'n, 'b: 'n>(
         // perf: PF7708: a pair these cells leave undecided (at most `FEW_CELLS` of them) pays
         // for them and is banded and asked as before.
         let few = band::crease::Cells::Few;
-        if crease_clean(whole, &shared, zone, spans, few, budget, &mut out.asked) {
+        if crease_clean(whole, shared, zone, spans, few, budget, &mut out.asked) {
             return Err(Ended::Answered);
         }
     }
@@ -3848,7 +3739,7 @@ fn pair<'n, 'b: 'n>(
     // The balls proved about places inside a shared edge ([`band::graze`]).
     let mut grazes: Vec<Local> = Vec::new();
     let (traced, runs, trims): (Vec<Traced>, Vec<f64>, band::Trims) = if closed.is_some() {
-        (Vec::new(), Vec::new(), band::Trims::of(body, &shared))
+        (Vec::new(), Vec::new(), band::Trims::of(body, shared))
     } else {
         // Two walls either side of a plane that the rims of both lie on, or of a surface through the rim
         // they share (module doc, "Either side of a plane"): every common point is within the allowance
@@ -3870,7 +3761,7 @@ fn pair<'n, 'b: 'n>(
         if ringed && !slow {
             creased = true;
             let most = band::crease::Cells::Most;
-            if crease_clean(whole, &shared, zone, spans, most, budget, &mut out.asked) {
+            if crease_clean(whole, shared, zone, spans, most, budget, &mut out.asked) {
                 return Err(Ended::Answered);
             }
         }
@@ -4175,7 +4066,7 @@ fn pair<'n, 'b: 'n>(
             short,
         } = if general::in_closed_form(a.surface(), &ea, b.surface(), &eb, res, within) {
             band::Banded {
-                trims: band::Trims::of(body, &shared),
+                trims: band::Trims::of(body, shared),
                 corner_reads: corner::KeptCorners::over(uses),
                 ..Default::default()
             }
@@ -4197,7 +4088,7 @@ fn pair<'n, 'b: 'n>(
                 [ea, eb],
                 [&ends[0], &ends[1]],
                 [ba, bb],
-                &shared,
+                shared,
                 read.map(|r| r.2),
                 read.map(|r| r.1),
                 own_speeds.iter().any(Option::is_some),
@@ -4311,7 +4202,7 @@ fn pair<'n, 'b: 'n>(
         // perf: a pair whose unbanded slow edges are all creased at an end was refused at once;
         // now its nets are asked (row PF6383)
         let banded = |e: EdgeId| bands.iter().any(|(b, _)| *b == e);
-        let unbanded = shares_unbanded_joint(body, &slow_edges, banded, [ia, ib], zone);
+        let unbanded = shares_unbanded_joint(body, slow_edges, banded, [ia, ib], zone);
         let (sa, sb) = match Asked::of_pair(unbanded) {
             Asked::BlendAsNet => (&*nets[0], &*nets[1]),
             Asked::AsIs => (a.surface(), b.surface()),
@@ -4427,7 +4318,7 @@ fn pair<'n, 'b: 'n>(
                 match cusp::taken(
                     [(a, ea, &towards[0]), (b, eb, &towards[1])],
                     k,
-                    &shared,
+                    shared,
                     accs_mm,
                     allowed,
                     budget,
@@ -4668,7 +4559,7 @@ fn pair<'n, 'b: 'n>(
         // tests each along each side band's strip past its stretch, on slow joints only, and
         // the asks cut by the nested boxes taken.
         let outside = [(a, ia_box, 0), (b, ib_box, 1)]
-            .map(|(f, bx, k)| past_joint_ends(body, &bands, &slow_edges, f, bx, k));
+            .map(|(f, bx, k)| past_joint_ends(body, &bands, slow_edges, f, bx, k));
         if outside.iter().any(|o| !o.is_empty()) {
             let [out_a, out_b] = &outside;
             // Each band's boxes cut the rest across the band's side (`corner::less_along`).
@@ -4833,7 +4724,7 @@ fn pair<'n, 'b: 'n>(
                 creased = true;
                 if crease_clean(
                     whole,
-                    &shared,
+                    shared,
                     zone,
                     spans,
                     band::crease::Cells::Most,
@@ -4861,7 +4752,7 @@ fn pair<'n, 'b: 'n>(
             // ([`HALVES_SHARE`]).
             if !aside {
                 aside = true;
-                match keep_for_last([a, b], &shared, budget, stop, &mut out.asked) {
+                match keep_for_last([a, b], shared, budget, stop, &mut out.asked) {
                     Ok(()) => {}
                     Err(HalvesEnd::Exhausted) => return meeting.halt(Halt::Exhausted, out),
                     Err(HalvesEnd::Cancelled) => return meeting.halt(Halt::Cancelled, out),
@@ -5416,7 +5307,7 @@ fn pair<'n, 'b: 'n>(
         let part = parting::faces_only_part(
             [a.surface(), b.surface()],
             [&pair.bounds[0].list, &pair.bounds[1].list],
-            &shared,
+            shared,
             allowed,
             budget,
             stop,
