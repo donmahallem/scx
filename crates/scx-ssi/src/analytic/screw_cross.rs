@@ -85,7 +85,9 @@ const DEPTH: u32 = 16;
 const PICKS: [fn(&[f64; 3]) -> f64; 3] = [|x| x[0], |x| x[1], |x| x[2]];
 
 /// One span of the rows over `[v_0, v_1]`: its parameters, the rows' homogeneous control
-/// points and weights, and `G`'s coefficients `a`, `b`, `c` (module docs) as quartics.
+/// points and weights, and `G`'s coefficients `a`, `b`, `c` (module docs) as quartics, with how far
+/// what they are worked out from lies, where the screw has carried it: `far` from the origin (the
+/// wall's own rows and the cylinder's axis point), `off` from the cylinder's axis.
 struct Span {
     t: [f64; 2],
     x0: [[f64; 3]; 3],
@@ -94,6 +96,8 @@ struct Span {
     a: Vec<f64>,
     b: Vec<f64>,
     c: Vec<f64>,
+    far: f64,
+    off: f64,
 }
 
 impl Span {
@@ -192,24 +196,30 @@ fn section(
     let line = Ruled::new(origin, direction, range);
     let places = [line.place(v0), line.place(v1)];
     let spans = spans_of(&line.rows(m)?, places, (rev.axes.o, rev.axes.z), r)?;
-    // The rounding of the rows' points and of the wall's `v`, as large as the line is stated. How
-    // far the points are off for an axis given by a point far away, a long lead or many turns is
-    // not in it, on purpose: they are the net's own control points ([`Ruled`]), a curve's `near`
-    // is measured from the net's section, and the net's distance from the wall, `wall.bound()`,
-    // holds it. Counted here as a plane's section counts it (`screw_plane`'s `cut`), it would be
-    // counted twice, and long screws would be refused.
+    // The rounding of what is worked out from the rows' points, as far as the screw carries them
+    // over the part asked for, and of the wall's `v`, as large as the line is stated. How far the
+    // points themselves are off
+    // for an axis given by a point far away, a long lead or many turns is not in it, on purpose:
+    // they are the net's own control points ([`Ruled`]), a curve's `near` is measured from the
+    // net's section, and the net's distance from the wall, `wall.bound()`, holds it. Counted here
+    // as a plane's section counts it (`screw_plane`'s `cut`), times the turns, it would be counted
+    // twice, and long screws would be refused.
     let cutter_reach = rev.reach + rev.axes.o.to_vec().length();
-    let reach = line.reach([v0, v1], cutter_reach);
+    let reach = spans
+        .iter()
+        .filter(|s| s.t[1] > u0 && s.t[0] < u1)
+        .map(|s| s.far)
+        .fold(line.reach([v0, v1], cutter_reach), f64::max);
     let rounding = 64.0 * f64::EPSILON * reach;
     // The rounding of `G`, products of two lengths between the window's rows and the axis, each
     // off by the rounding of the wall's own rows they are read from: the size of the window times
     // that of the wall. By the line's own origin far away, or by the square of a wall far longer
-    // than the window, it would pass any tolerance.
-    let (whole, part) = (
+    // than the window, it would pass any tolerance. Each span counts its own points at least
+    // ([`Ctx::g_round`]).
+    let g_reach = [
         line.reach_between(places, cutter_reach) + r,
         line.reach_within(places, cutter_reach) + r,
-    );
-    let g_round = 64.0 * f64::EPSILON * whole * part;
+    ];
     let room = tol - wall.bound() - rounding;
     if !(room > 0.0) {
         return None;
@@ -222,7 +232,7 @@ fn section(
         cutter,
         tol,
         rounding,
-        g_round,
+        g_reach,
         goal: 0.5 * room,
         order,
     };
@@ -320,6 +330,13 @@ fn spans_of(
         let qb: Vec<f64> = dot(&u, &d)?.iter().map(|x| 2.0 * x).collect();
         let uu = dot(&u, &u)?;
         let ww = mul(&w, &w)?;
+        let most = |x: [Vec3; 3]| {
+            x.iter()
+                .zip(&w)
+                .map(|(x, wk)| x.length() / wk)
+                .fold(0.0, f64::max)
+        };
+        let [pa, pb] = [&a, &b].map(|row| most(row.map(|p| Vec3::from_array(p.0))));
         let qc: Vec<f64> = uu.iter().zip(&ww).map(|(&x, &y)| x - r * r * y).collect();
         out.push(Span {
             t: [*knots.get(i)?, *knots.get(i + 1)?],
@@ -329,6 +346,8 @@ fn spans_of(
             a: qa,
             b: qb,
             c: qc,
+            far: pa.max(pb) + o.to_vec().length() + r,
+            off: most(u) + most(d) + r,
         });
     }
     Some(out)
@@ -343,8 +362,9 @@ struct Ctx<'a> {
     cutter: Cutter<'a>,
     tol: f64,
     rounding: f64,
-    /// The rounding of a value of `G` (a square of lengths).
-    g_round: f64,
+    /// How far the line's own points lie, along the wall and in the window, and the cylinder's: the
+    /// least that [`Ctx::g_round`] counts.
+    g_reach: [f64; 2],
     /// The most a curve may stand from the net's section (module docs).
     goal: f64,
     order: Order,
@@ -368,13 +388,24 @@ impl Ctx<'_> {
         Some((s, (t - s.t[0]) / (s.t[1] - s.t[0])))
     }
 
+    /// The rounding of a value of `G` over the span `s`: a product of two lengths from the cylinder's
+    /// axis, each off by the rounding of points as far from the origin. Both are taken where the
+    /// screw has carried the points, which for an axis far from the cylinder is much farther than
+    /// the line lies, and over the whole span: a coefficient of `G` near the cylinder holds
+    /// products of the span's far points too.
+    fn g_round(&self, s: &Span) -> f64 {
+        let [whole, part] = self.g_reach;
+        64.0 * f64::EPSILON * whole.max(s.far) * part.max(s.off)
+    }
+
     /// `G` on both rows at `t`, over `w^2` (`rho^2 - R^2` of each row's point); `None` where
     /// either is within the rounding of nought (a row on the cylinder).
     fn rows_at(&self, t: f64) -> Option<(f64, f64)> {
         let (s, x) = self.locate(t)?;
         let w2 = at(&s.w2()?, x);
         let (q0, q1) = (at(&s.q0(), x), at(&s.q1(), x));
-        (q0.abs() > self.g_round * w2 && q1.abs() > self.g_round * w2).then_some((q0 / w2, q1 / w2))
+        let round = self.g_round(s) * w2;
+        (q0.abs() > round && q1.abs() > round).then_some((q0 / w2, q1 / w2))
     }
 
     /// Whether every patch point has `sign (rho^2 - R^2) > k`, by the coefficients of
@@ -384,10 +415,11 @@ impl Ctx<'_> {
             let Some(w2) = s.w2() else {
                 return false;
             };
+            let round = self.g_round(s);
             [s.q0(), s.middle(), s.q1()].iter().all(|g| {
                 g.iter()
                     .zip(&w2)
-                    .all(|(&g, &w)| sign * g - (k + self.g_round) * w > 0.0)
+                    .all(|(&g, &w)| sign * g - (k + round) * w > 0.0)
             })
         })
     }
@@ -467,11 +499,8 @@ impl Ctx<'_> {
         }
         let w2 = part(&s.w2()?, x)?;
         let mid = part(&s.middle(), x)?;
-        let side = |c: &[f64], sign: f64| {
-            c.iter()
-                .zip(&w2)
-                .all(|(&g, &w)| sign * g > self.g_round * w)
-        };
+        let round = self.g_round(s);
+        let side = |c: &[f64], sign: f64| c.iter().zip(&w2).all(|(&g, &w)| sign * g > round * w);
         let rows = [part(&s.q0(), x)?, part(&s.q1(), x)?];
         Some(
             rows.iter()
@@ -489,11 +518,8 @@ impl Ctx<'_> {
         for (s, x) in self.parts(ab) {
             let w2 = part(&s.w2()?, x)?;
             let mid = part(&s.middle(), x)?;
-            if !mid
-                .iter()
-                .zip(&w2)
-                .all(|(&m, &w)| sign * m > self.g_round * w)
-            {
+            let round = self.g_round(s);
+            if !mid.iter().zip(&w2).all(|(&m, &w)| sign * m > round * w) {
                 return Some(false);
             }
         }
@@ -514,6 +540,7 @@ impl Ctx<'_> {
                 x0: part3(&s.x0, x)?,
                 x1: part3(&s.x1, x)?,
                 w: part(&s.w, x)?,
+                round: self.g_round(s),
             };
             let [ta, tb] = s.t;
             let t = [ta + x[0] * (tb - ta), ta + x[1] * (tb - ta)];
@@ -675,7 +702,7 @@ impl Ctx<'_> {
             .collect();
         let most = |c: &[f64]| c.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
         let b_most = most(&beta).max(1.0);
-        let round = self.g_round * (1.0 + b_most) * (1.0 + b_most);
+        let round = p.round * (1.0 + b_most) * (1.0 + b_most);
         let big_e = most(&e) + round;
         let sign = d.first()?.signum();
         let big_d = d.iter().fold(f64::INFINITY, |m, &x| m.min(sign * x)) - round;
@@ -747,7 +774,8 @@ impl Ctx<'_> {
     }
 }
 
-/// One part of a span: `G`'s coefficients and the rows, as Bezier polynomials over it.
+/// One part of a span: `G`'s coefficients and the rows, as Bezier polynomials over it, with the
+/// span's rounding of `G` ([`Ctx::g_round`]).
 struct Polys {
     a: Vec<f64>,
     b: Vec<f64>,
@@ -755,6 +783,7 @@ struct Polys {
     x0: Vec<[f64; 3]>,
     x1: Vec<[f64; 3]>,
     w: Vec<f64>,
+    round: f64,
 }
 
 impl Polys {
@@ -778,6 +807,7 @@ impl Polys {
                 x0: x0.0,
                 x1: x1.0,
                 w: w.0,
+                round: self.round,
             },
             Self {
                 a: a.1,
@@ -786,6 +816,7 @@ impl Polys {
                 x0: x0.1,
                 x1: x1.1,
                 w: w.1,
+                round: self.round,
             },
         ))
     }
