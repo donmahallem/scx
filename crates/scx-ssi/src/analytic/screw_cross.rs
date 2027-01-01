@@ -192,7 +192,12 @@ fn section(
     let line = Ruled::new(origin, direction, range);
     let places = [line.place(v0), line.place(v1)];
     let spans = spans_of(&line.rows(m)?, places, (rev.axes.o, rev.axes.z), r)?;
-    // The rounding of the rows' points and of the wall's `v`, as large as the line is stated.
+    // The rounding of the rows' points and of the wall's `v`, as large as the line is stated. How
+    // far the points are off for an axis given by a point far away, a long lead or many turns is
+    // not in it, on purpose: they are the net's own control points ([`Ruled`]), a curve's `near`
+    // is measured from the net's section, and the net's distance from the wall, `wall.bound()`,
+    // holds it. Counted here as a plane's section counts it (`screw_plane`'s `cut`), it would be
+    // counted twice, and long screws would be refused.
     let cutter_reach = rev.reach + rev.axes.o.to_vec().length();
     let reach = line.reach([v0, v1], cutter_reach);
     let rounding = 64.0 * f64::EPSILON * reach;
