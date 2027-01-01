@@ -3,14 +3,14 @@
 //! body is not built.
 
 use core::fmt;
-use scx_brep::op::Outcome;
+use scx_brep::op::{Outcome, Warning, WarningKind};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use scx_boolean::BooleanError;
 use scx_brep::{
-    Brep, Changes, EdgeId, FaceId, FinishCause, FitCause, PcurveWriteError, TableFull,
+    Brep, Changes, EdgeId, Entity, FaceId, FinishCause, FitCause, PcurveWriteError, TableFull,
     TransformError, VertexId,
 };
 use scx_check::{CheckError, Findings};
@@ -1233,7 +1233,7 @@ pub enum Note {
         moved: f64,
     },
     /// The face's surface was written as another kind and is built as the quadric it is
-    /// within the body's allowance ([`Built::recognized`] holds the surface).
+    /// within the resolution, whatever the file's accuracy ([`Built::recognized`] holds the surface).
     Recognized {
         /// The face.
         face: u64,
@@ -1335,6 +1335,19 @@ pub enum Note {
         edge: u64,
         /// Its two `VERTEX_POINT`s, as the file lists them (the same twice where it lists one).
         vertices: [u64; 2],
+    },
+    /// With gaps closed: two vertices of a face within the allowance of each other cut a closed curve
+    /// into two pieces, and which of them is no edge is not proved (one at most twice as long as the
+    /// two are apart, and the other not). Made one, an edge between them would be the whole curve, so
+    /// they stay two, and their edges stay as the file trims them.
+    EndsKeptApart {
+        /// The first `EDGE_CURVE` between them, by entity number.
+        edge: u64,
+        /// Its two `VERTEX_POINT`s, the lower entity number first.
+        vertices: [u64; 2],
+        /// How far apart they are (mm). The faces are sewn at no more than half of it, so a gap
+        /// wider than that stays open.
+        apart: f64,
     },
     /// The edge's certified length is no more than the accuracy its certified gap from its
     /// faces records (row PF2030): it is no edge at that accuracy (a body's finish refuses an
@@ -1640,6 +1653,20 @@ pub enum Note {
         gap: f64,
         /// The body's box diagonal, in millimetres.
         size: f64,
+    },
+    /// A hollow of the solid touches the wall it lies in, over an area, in a line or in a point,
+    /// within the contact tolerance, so a gap smaller than that counts too: it is open to the outside
+    /// there and the wall has no thickness. The faces were sewn ([`Built::stitch`]) and the hollow
+    /// kept as the file has it; the volume is right. A stitch or a Boolean of the caller's makes no
+    /// such body. One each such hollow; the import's report says
+    /// it too ([`ImportWarning::HollowOnWall`]), as do the body's
+    /// [`warnings`](scx_brep::op::Outcome::warnings) where [`Built::faces`] has both faces: not of
+    /// a body the file makes of others, which may have lost the hollow again.
+    HollowOnWall {
+        /// A face of the hollow that touches; `None` where no face of the file is known for it.
+        face: Option<u64>,
+        /// The wall's face it touches there, as above.
+        wall: Option<u64>,
     },
     /// The import check found faults and the import-time heal ([`ReadOptions::heal`]) left
     /// fewer: the body is the healed one.
@@ -1951,10 +1978,35 @@ impl Outcome for Built {
         Cow::Owned(Changes::made(&self.body))
     }
 
-    /// Made from nothing, so nothing to say but the body's own Sampled and Decided records
-    /// ([`marked`](scx_brep::op::marked)), read when asked.
-    fn warnings(&self) -> Cow<'_, [scx_brep::op::Warning]> {
-        Cow::Owned(scx_brep::op::marked(Vec::new(), &self.body))
+    /// The hollows kept on the wall they lie in ([`Note::HollowOnWall`]), and, the body being made
+    /// from nothing, its own Sampled and Decided records ([`marked`](scx_brep::op::marked)), read
+    /// when asked. Of a face the build split, its first piece is named. A body the file makes of
+    /// others (a `SOLID_REPLICA`, a `BOOLEAN_RESULT`) lists no faces of the file, so of a hollow in
+    /// one of those the note and the import's report tell alone.
+    fn warnings(&self) -> Cow<'_, [Warning]> {
+        let on: Vec<[u64; 2]> = self
+            .notes
+            .iter()
+            .filter_map(|n| match *n {
+                Note::HollowOnWall { face, wall } => Some([face?, wall?]),
+                _ => None,
+            })
+            .collect();
+        let mut first: BTreeMap<u64, FaceId> = BTreeMap::new();
+        if !on.is_empty() {
+            for &(entity, f) in &self.faces {
+                first.entry(entity).or_insert(f);
+            }
+        }
+        let said = on.iter().filter_map(|[face, wall]| {
+            Some(Warning {
+                entity: Entity::Face(*first.get(face)?),
+                kind: WarningKind::HollowOnWall {
+                    wall: *first.get(wall)?,
+                },
+            })
+        });
+        Cow::Owned(scx_brep::op::marked(said.collect(), &self.body))
     }
 
     fn into_body(self) -> Brep {

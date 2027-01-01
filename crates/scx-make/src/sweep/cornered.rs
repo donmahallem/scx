@@ -41,7 +41,8 @@
 //!   FIX 1): the box's face on one mitre plane reaches across the next mitre into the other
 //!   piece's sweep (the sector's arc ends' mitres past its apex); a piece split by where a
 //!   closed path starts (two lines, or two arcs of one circle, `one_piece`) is one piece
-//!   here. Where a corner's mitre line misses the circle the section's nearest point sweeps
+//!   here, and an arc beside a cut corner is whole however the path divides it
+//!   (`planned::WholeArc`). Where a corner's mitre line misses the circle the section's nearest point sweeps
 //!   about an arc of more than a half turn, the section reaches that arc's axis, or a mitre
 //!   cut would reach a third piece's sweep where that piece keeps it (on its side of its own
 //!   ends' planes, by more than a touch), the mitre does not say how far it cuts. The cutter
@@ -153,6 +154,7 @@ use scx_curve::Curve;
 use scx_num::budget::{Exhausted, Stop as Halt, Stopped};
 use scx_num::cert::{Basis, Recorded};
 use scx_num::error::ErrorKind;
+use scx_num::extent3d::Extent3d;
 use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::units::{Length, Resolution};
@@ -184,7 +186,7 @@ use crate::sheet::sheet;
 mod planned;
 mod routed;
 
-use planned::{Planned, RunEnd};
+use planned::{Planned, RunEnd, WholeArc};
 use routed::{Routed, Router, Settled, own_pieces};
 
 /// A cut corner: the joint, the arriving and the leaving unit tangents.
@@ -1213,16 +1215,12 @@ fn apart_on_own_axes(a: &Box8, b: &Box8, zone: f64) -> bool {
         })
 }
 
-/// The box of `points`: its span on `x`, `y` and `z`.
+/// The box of `points`: its span on `x`, `y` and `z`, all of each axis where a point is not finite
+/// (never apart from another).
 fn bounds(points: &[Point3]) -> [[f64; 2]; 3] {
-    let mut b = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
-    for p in points {
-        for (span, v) in b.iter_mut().zip([p.x, p.y, p.z]) {
-            span[0] = span[0].min(v);
-            span[1] = span[1].max(v);
-        }
-    }
-    b
+    Extent3d::hull(points.iter().copied()).map_or([[f64::NEG_INFINITY, f64::INFINITY]; 3], |b| {
+        [b.x_interval(), b.y_interval(), b.z_interval()].map(|x| [x.min(), x.max()])
+    })
 }
 
 /// Whether the closed path of lines with corners at `at`, arriving and leaving each on the
@@ -4088,11 +4086,13 @@ impl<'a> Cornered<'a> {
         &'j self,
         settled: &'j Settled,
         located: &BTreeMap<usize, Located>,
+        asks: &mut Asks<'_>,
     ) -> Result<Buried<'j, 'a>, MakeError> {
         let (planned, routed) = (&settled.planned, &settled.routed);
         let mut behind = BTreeMap::new();
         if let Profile::Region(_) = self.profile {
             let loops = self.profile.loops();
+            let mut reach = None;
             for (p, r) in planned.iter().zip(routed) {
                 let at = &r.mitred_at;
                 if r.by_sides || at.is_empty() {
@@ -4100,17 +4100,21 @@ impl<'a> Cornered<'a> {
                 }
                 let entry = p.start.cut.filter(|m| at.contains(&m.corner));
                 let exit = p.end.cut.filter(|m| at.contains(&m.corner));
+                // the arc the piece before is a part of: its other parts ask it, not the path again
+                let mut arc = None;
                 for (k, piece) in p.given.iter().enumerate() {
                     let Some(&i) = p.pieces.get(k) else {
                         continue;
                     };
                     let sec = self.placed(i)?;
                     // a line runs on through a joint inside it (a path started inside it): its
-                    // ends are the run's next joints either way that are not
-                    let (lo, hi) = if let Piece::Line { .. } = piece {
-                        own_pieces(&p.given, k, self.zone)
+                    // ends are the run's next joints either way that are not; an arc in parts
+                    // is asked whole, for a wall gone from all of it is gone from each part
+                    let (whole, (lo, hi)) = if let Piece::Line { .. } = piece {
+                        (*piece, own_pieces(&p.given, k, self.zone))
                     } else {
-                        (k, k)
+                        let near = &mut || self.near(&mut reach, asks);
+                        WholeArc::again(&mut arc, &p.given, k, near)?.beside(k, piece)
                     };
                     let joint = |start: bool| {
                         joint_bound(&p.given, if start { lo } else { hi }, start)
@@ -4155,7 +4159,12 @@ impl<'a> Cornered<'a> {
                     .filter_map(|(m, side, k)| Some((located.get(&m?.corner)?, side, k)))
                     .collect();
                     let gone = if cut_at.is_empty() {
-                        behind_walls(&sec, &loops, piece, &ends)?
+                        let from = if let Piece::Line { .. } = piece {
+                            k
+                        } else {
+                            lo
+                        };
+                        behind_walls(&self.placed(p.piece(from))?, &loops, &whole, &ends)?
                     } else {
                         behind_locus(&sec, &loops, &cut_at, (piece, piece.length()))
                     };
@@ -4967,7 +4976,7 @@ fn swept(
         return whole_path(profile, joins, plane, path, asks, cx);
     }
     let flat = job.check_flat(&settled, &located, on_plane, asks, cx)?;
-    let buried = job.buried(&settled, &located);
+    let buried = job.buried(&settled, &located, asks);
     cx.stop.check()?;
     let buried = buried?;
 
@@ -6061,6 +6070,19 @@ mod tests {
     use scx_brep::Document;
     use scx_brep::op::PlainCx;
     use scx_num::budget::Budget;
+
+    /// A corner past every number leaves the box as wide as each axis, so no pair is passed as apart by it.
+    #[test]
+    fn a_corner_that_is_not_finite_is_apart_from_nothing() {
+        let far = Point3::new(f64::INFINITY, 1.0, 2.0);
+        for [lo, hi] in bounds(&[Point3::ORIGIN, far]) {
+            assert!(lo <= 0.0 && hi >= 2.0, "{lo} {hi}");
+        }
+        assert_eq!(
+            bounds(&[Point3::new(3.0, 1.0, 2.0), Point3::ORIGIN]),
+            [[0.0, 3.0], [0.0, 1.0], [0.0, 2.0]]
+        );
+    }
 
     /// The run that leaves a corner is found by asking one run, however many the path has: open paths,
     /// closed ones cut where they start, and closed ones whose last run goes on through the start.

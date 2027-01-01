@@ -86,6 +86,7 @@ use scx_ssi::analytic::{self, Intersection};
 use scx_surface::blend::{Blend, Section};
 use scx_surface::{Closed, Cone, Plane, Surface};
 
+use crate::balance::nested;
 use crate::carry_on::{stopped, stops};
 use crate::crease::ceiling;
 use crate::crease::over_ends::{self, Reach, Star};
@@ -176,7 +177,7 @@ pub(crate) fn cone_wall(
             return Ok(None);
         };
         for t in &tools {
-            if !apart(t, &made, zone) && !back_to_back(t, &made, tol, cx)? {
+            if !apart(t, &made, zone) && !back_to_back(t, &made, tol, budget, cx)? {
                 return Ok(None);
             }
         }
@@ -295,7 +296,7 @@ fn take(
         // 0.2 r 2), release op-only counts after row SD8's caps on the end faces' planes (7-8%
         // less than with the slab's Boolean); the rest is the certified net and this Boolean's
         // proofs (docs/13 "The cone-wall round's Boolean B \ W"; SD8, PF1231)
-        let done = match crate::set_aside::cut(&at, t.edge, &t.body, cx) {
+        let done = match crate::set_aside::cut(&at, t.edge, &t.body, budget, cx) {
             Ok(done) => done,
             Err(e) if stops(e.kind()) => return Err(stopped(e.kind(), cx)),
             Err(_) => return Ok(None),
@@ -994,9 +995,8 @@ fn under(
         front: true,
         reach: crate::on_edge::Reach::Plane(back),
     };
-    let share = crate::balance::Share::Apart;
     let one = core::iter::once(&cut);
-    let Some(kept) = crate::on_edge::cut_ends(w, one, inside, &[], share, budget, cx)? else {
+    let Some(kept) = crate::on_edge::cut_ends(w, one, inside, &[], budget, cx)? else {
         return Ok(None);
     };
     ceiling::pay_box(&kept, budget, cx.stop)?;
@@ -1209,7 +1209,13 @@ impl Mitred {
 ///
 /// A spent budget or a stop.
 // perf: between two chamfers at a turn, one Boolean of two regions of five faces
-fn back_to_back(a: &Tool, b: &Tool, tol: f64, cx: &mut Cx<'_>) -> Result<bool, InsertError> {
+fn back_to_back(
+    a: &Tool,
+    b: &Tool,
+    tol: f64,
+    budget: &mut Budget,
+    cx: &mut Cx<'_>,
+) -> Result<bool, InsertError> {
     let pair = |m: &&Mitred| {
         b.turns
             .iter()
@@ -1234,7 +1240,10 @@ fn back_to_back(a: &Tool, b: &Tool, tol: f64, cx: &mut Cx<'_>) -> Result<bool, I
     if !taken {
         return Ok(false);
     }
-    match scx_boolean::boolean(&a.body, &b.body, scx_boolean::BooleanOp::Intersect, cx) {
+    let both = nested(budget, cx, |cx| {
+        scx_boolean::boolean(&a.body, &b.body, scx_boolean::BooleanOp::Intersect, cx)
+    });
+    match both {
         Ok(both) => Ok(both.body.faces().next().is_none()),
         Err(e) if stops(e.kind()) => Err(stopped(e.kind(), cx)),
         Err(_) => Ok(false),
@@ -2056,15 +2065,7 @@ fn cut_back(
                 .any(|q| (q - *at).dot(*along) * sign >= -tol)
         })
         .collect();
-    let Some(kept) = crate::on_edge::cut_ends(
-        w.clone(),
-        across.iter(),
-        inside,
-        &caps,
-        crate::balance::Share::Apart,
-        budget,
-        cx,
-    )?
+    let Some(kept) = crate::on_edge::cut_ends(w.clone(), across.iter(), inside, &caps, budget, cx)?
     else {
         return Ok(None);
     };
@@ -2385,14 +2386,8 @@ fn net_pcurves(
 /// The diagonal of the box about `n`'s control points: how far any section of its spans
 /// can reach from a point of it.
 fn net_size(n: &scx_nurbs_surface::NurbsSurface<3>) -> f64 {
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for p in n.points().points() {
-        for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
-            *l = l.min(*x);
-            *h = h.max(*x);
-        }
-    }
-    Vec3::new(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]).length()
+    Extent3d::hull(n.points().points().iter().map(|&p| Point3::from(p)))
+        .map_or(f64::INFINITY, |b| b.size().length())
 }
 
 /// A section's curve, the span of it that is the cut, and whether it runs from the edge's point
@@ -2485,12 +2480,7 @@ fn section(
             return Ok(None);
         };
         let pad = 0.5 * ((a.x - b.x).abs().max((a.y - b.y).abs())) + tol;
-        Ok(Extent2d::from_bounds(
-            a.x.min(b.x) - pad,
-            a.y.min(b.y) - pad,
-            a.x.max(b.x) + pad,
-            a.y.max(b.y) + pad,
-        ))
+        Ok(Extent2d::spanning(a, b).and_then(|e| e.expanded(pad)))
     };
     // a NURBS support is its net over its own domain only: the box about the two ends,
     // padded, is cut to it, as the closed form answers only inside that domain (row PF1986,

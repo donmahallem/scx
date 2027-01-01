@@ -39,7 +39,12 @@
 //!   normal, SolidCraft's railed-loft shell, PF2625). Every face, not that face alone: its
 //!   Natural neighbours' sections against its Ruled continuation left the shell's Full check
 //!   undecided there. Ruled always, as the pin, moved seven builds the pin makes to refusals
-//!   here (row PF2941).
+//!   here (row PF2941). The margin is more than the meets need: the offset's length on top of the
+//!   reach, and more again where the grown rows are not shown to reach it. A run-on that narrows
+//!   can come to a point inside it and lose its normal there, though every meet lies short of
+//!   that: a turned side that draws in to its open end, shelled (#3728). Such a net is
+//!   cut back before it is asked ([`crate::run_on_tip`]); every other goes on as far as before.
+//!   Where the join isn't built with the shorter one it is refused for the lost normal.
 //! - **Folds on the face.** The fold check reads the face's own box, not the margin (row
 //!   `PF1908`, the pin's `refuse_folding_offset` over the face's `uv_domain`): a base
 //!   continued past its domain may bend tighter there than anywhere on the face (a patch
@@ -115,6 +120,7 @@ use crate::error::{NetWhy, OffsetDefect, OffsetFacesError, OffsetSurfaceError};
 use crate::faces::offsets_by;
 use crate::margin::extension_margins;
 use crate::moved_round::{MovedRound, moved_round};
+use crate::run_on_tip::{past_tip, short_of_tip};
 use crate::surface::{
     Apex, Regular, Route, SurfaceOffset, clamped, continued, continued_screw, fold_on, offset_with,
     revolved, screwed,
@@ -212,6 +218,9 @@ pub(crate) struct Ask {
     closes: Option<Closes>,
     /// The implicit offset of `base` over `over`.
     pub(crate) implicit: Surface,
+    /// Why the face can't be had with its whole run-on, where `base` is cut back short of the point that
+    /// narrows to ([`crate::run_on_tip`]): what a join that doesn't build with it is refused for.
+    pub(crate) whole: Option<OffsetSurfaceError>,
     /// The body's zone: the join lets a runaway fit be fitted again at its floor (#33805).
     zone: f64,
 }
@@ -473,7 +482,7 @@ pub(crate) fn folds_first(
             return Ok(());
         }
         let fb = face.uv_box().ok_or(OffsetSurfaceError::NoBox)?;
-        let Some(over) = clamped(fb, &face.surface().domain()) else {
+        let Some(over) = clamped(fb, face.surface()) else {
             return Ok(());
         };
         fold_on(face.surface(), along, over, &OnFace(face), budget, stop)
@@ -782,7 +791,7 @@ impl FaceRegion for Within<'_> {
 }
 
 /// A surface query's refusal as the offset's: the stop, the budget, else no box to read.
-fn surface_error(e: SurfaceError) -> OffsetSurfaceError {
+pub(crate) fn surface_error(e: SurfaceError) -> OffsetSurfaceError {
     match e {
         SurfaceError::Stopped => OffsetSurfaceError::Stopped,
         SurfaceError::Exhausted(e) => OffsetSurfaceError::Surface(SurfaceOffsetError::Definition(
@@ -790,6 +799,13 @@ fn surface_error(e: SurfaceError) -> OffsetSurfaceError {
         )),
         _ => OffsetSurfaceError::NoBox,
     }
+}
+
+/// The refusal of a surface that has no normal somewhere in the box `cell` past the face.
+fn no_normal(cell: Extent2d) -> OffsetSurfaceError {
+    OffsetSurfaceError::Surface(SurfaceOffsetError::Definition(ProceduralError::Unbounded {
+        cell,
+    }))
 }
 
 /// Whether the join continues its NURBS faces Ruled: some asked face offset through a
@@ -827,10 +843,10 @@ pub(crate) fn continued_ruled(
 /// [`RevolvedError::CrossesAxis`] at the parameter a revolution's offset was cut at, where all of the box
 /// lies past that; [`OffsetSurfaceError::NoBox`] for any other offset that holds none of it.
 fn held_box(fb: Extent2d, made: &SurfaceOffset) -> Result<Extent2d, OffsetSurfaceError> {
-    let held = made.surface.domain();
-    if let Some(b) = clamped(fb, &held) {
+    if let Some(b) = clamped(fb, &made.surface) {
         return Ok(b);
     }
+    let held = made.surface.domain();
     let passed = |e: Extent1d, p: &ParamDomain| match *p {
         ParamDomain::Bounded(k) if e.max() < k.min() => Some(k.min()),
         ParamDomain::Bounded(k) if e.min() > k.max() => Some(k.max()),
@@ -1145,6 +1161,8 @@ pub(crate) fn meet_surface(
             owed: Vec::new(),
         });
     }
+    // whether the base goes on Ruled past every side
+    let mut straight = false;
     let (base, over, regular, owed) = match s {
         Surface::Nurbs(n) if along.mm() != 0.0 => {
             let fb = match turn {
@@ -1189,6 +1207,7 @@ pub(crate) fn meet_surface(
                 let margin = extension_margins(face, distances, zone)
                     .map_or(0.0, |m| m.all)
                     .max(room.u_min.max(room.u_max).max(room.v_min.max(room.v_max)));
+                straight = true;
                 scx_surface::extend_ruled_by_margin(s, fb, margin, budget, stop)
             } else {
                 // Ruled past the sides where a neighbour's offset parts from this one's (a
@@ -1267,7 +1286,7 @@ pub(crate) fn meet_surface(
                 }
                 (grown, to, owed)
             };
-            let over = clamped(to, &base.domain()).ok_or(OffsetSurfaceError::NoBox)?;
+            let over = clamped(to, &base).ok_or(OffsetSurfaceError::NoBox)?;
             // The fold is proved over the face's own box (module docs, "Folds on the face").
             (base, Some(over), Some(fb), owed)
         }
@@ -1293,7 +1312,38 @@ pub(crate) fn meet_surface(
             }
             return Ok(Meet::Exact(made.surface));
         }
-        crate::surface::defined_past(&base, along, (over, regular), budget, stop)?;
+        // a run-on whose margin goes past the point it narrows to has no normal there, so it is cut
+        // short of it before it is asked
+        let past = match s {
+            Surface::Nurbs(own) if straight => past_tip(&base, own, over, budget, stop)?,
+            _ => None,
+        };
+        let cut = match (past, s) {
+            (Some(cell), Surface::Nurbs(own)) => {
+                short_of_tip(&base, own, along, over, budget, stop)?.map(|cut| (cut, cell))
+            }
+            _ => None,
+        };
+        let (base, over, whole) = match cut {
+            Some(((base, over), cell)) => (base, over, Some(no_normal(cell))),
+            None => (base, over, None),
+        };
+        // The fold check may end undecided just past the least radius the face bends with. Nothing made
+        // of the shorter run-on stands there, but the fit would run to its cap twice before it is refused.
+        if let Some(whole) = &whole
+            && crate::surface::read_to_fold(s, along, (regular, &OnFace(face)), budget, stop)?
+        {
+            return Err(*whole);
+        }
+        if let Err(e) = crate::surface::defined_past(&base, along, (over, regular), budget, stop) {
+            // what is left is refused for the point it was cut short of
+            return Err(match whole {
+                Some(whole) if matches!(e.kind(), ErrorKind::Refused | ErrorKind::Unsupported) => {
+                    whole
+                }
+                _ => e,
+            });
+        }
         let implicit = crate::surface::implicit(&base, along, over)?;
         let closes = match (turn, s) {
             (Some(t), Surface::Nurbs(n)) => Some(Closes {
@@ -1310,6 +1360,7 @@ pub(crate) fn meet_surface(
             owed,
             closes,
             implicit,
+            whole,
             zone,
         }));
     }
