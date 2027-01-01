@@ -220,6 +220,36 @@ mod tests {
         assert_eq!(husize.finish(), mix(&[42]));
     }
 
+    /// The hash of every kind of key in use stays as it is, to the bit. An array's or `Vec`'s
+    /// integers come in the target's byte order, so the values are those of little-endian.
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn hashes_of_the_keys_in_use_are_pinned() {
+        fn pin(key: impl core::hash::Hash, hash: u64) {
+            assert_eq!(FixedState.hash_one(&key), hash);
+        }
+        pin(7u32, 0x63CB_E1E4_5932_0DD7);
+        pin(7u64, 0x63CB_E1E4_5932_0DD7);
+        pin(7usize, 0x63CB_E1E4_5932_0DD7);
+        pin((7u64, true), 0xCA44_7004_3A5E_3686);
+        pin((false, 1u64, 2u64, 3u64), 0x3C79_5F6E_51E6_FE9B);
+        pin((1u32, 2u32, 3u64, 4u64), 0xD55C_CD4A_EB3C_CAFB);
+        pin((1u64, 2u32, 3usize), 0xD073_4750_FDE3_62B3);
+        pin((-1i64, 2i64, i64::MIN), 0x733E_A838_BDF3_01A6);
+        pin([1u32, 2], 0x4AAA_91AA_C091_960D);
+        pin([1u32, 2, 3], 0x1FAC_5B43_8A57_8117);
+        pin([1u64, 2, 3], 0x076C_4692_0CBF_965D);
+        pin([-1i64, 2, 3], 0x9EB4_9D52_D107_3A8D);
+        pin((1u32, [1u64, 2, 3]), 0xEEE2_1541_8EB4_A870);
+        pin(vec![(1u32, 2u32), (3, 4)], 0x38BA_63BC_0E99_A11E);
+        pin(vec![[1u32, 2, 3], [4, 5, 6]], 0x803D_F075_22F1_2851);
+        pin("edge", 0x8248_1D7A_A047_C13B);
+        pin(String::from("a longer name"), 0xFFF5_193A_A7DC_9701);
+        pin(None::<u32>, 0xE220_A839_7B1D_CDAF);
+        pin(Some(7u32), 0x7716_DA39_CBA2_75B2);
+        pin([1u8, 2, 3].as_slice(), 0xC650_C221_2B5A_85D5);
+    }
+
     #[test]
     fn rng_is_deterministic_cloneable_and_well_distributed() {
         let mut a = Rng::new(Rng::DEFAULT_SEED);
