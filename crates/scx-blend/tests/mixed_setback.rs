@@ -531,3 +531,26 @@ fn the_full_check_finds_nothing_on_the_filled_corners() {
         is_clean(&corner.blend(0.5, 2.0).unwrap().done.body, Scope::Full);
     }
 }
+
+/// Five edges 72 degrees apart from above, the third a hollow, set back by 2: no map of degree 6
+/// either, and the fills of degree 7, 8 and 9 pass a face by 2e-5, 2e-5 and 1e-4. The refusal names
+/// that and the four degrees.
+#[test]
+fn a_refused_minimum_variation_fill_names_the_degrees_tried() {
+    let falls = [12.0, 2.0, 12.0, 2.0, 10.0];
+    let ends: Vec<[f64; 3]> = (0..5_u8)
+        .zip(falls)
+        .map(|(m, fall)| {
+            let (sin, cos) = scx_num::fmath::sin_cos(core::f64::consts::TAU * f64::from(m) / 5.0);
+            [20.0 * cos, 20.0 * sin, -fall]
+        })
+        .collect();
+    let Err(InsertError::Fill { cause, .. }) = Spokes::new(&ends).blend(0.5, 2.0) else {
+        panic!("the corner is filled");
+    };
+    assert_eq!(cause.name(), "setback_fill_minimum_variation_reaches_face");
+    let said = cause.to_string();
+    for words in ["minimum-variation", "degree 6, 7, 8 or 9", "off the faces"] {
+        assert!(said.contains(words), "{said}");
+    }
+}

@@ -38,11 +38,11 @@ const LEAST: usize = 6;
 /// What the fill of one degree can fail at, in the order [`at_degree`] checks it. Any other refusal
 /// is the corner's own, at every degree.
 const CHECKS: [PlanarFillRefusal; 5] = [
-    PlanarFillRefusal::NoInteriorMap,
-    PlanarFillRefusal::MayFold,
-    PlanarFillRefusal::NetTurnsBack,
+    PlanarFillRefusal::MinimumVariationNoInteriorMap,
+    PlanarFillRefusal::MinimumVariationMayFold,
+    PlanarFillRefusal::MinimumVariationNetTurnsBack,
     PlanarFillRefusal::MinimumVariationNotCertified,
-    PlanarFillRefusal::ReachesFace,
+    PlanarFillRefusal::MinimumVariationReachesFace,
 ];
 /// Minimum-bending-energy symmetric quintic spring curve parameter (`5/16`) for one-convexity corners.
 const ALPHA_ONE_CONVEXITY: f64 = 5.0 / 16.0;
@@ -575,10 +575,10 @@ pub(super) fn at_degree(
     let Some(AffineSolutions { origin, directions }) =
         affine_solutions(&a_constraints, &b_rows, 1.0e-9 * (1.0 + size))
     else {
-        return Err(refuse(PlanarFillRefusal::NoInteriorMap));
+        return Err(refuse(PlanarFillRefusal::MinimumVariationNoInteriorMap));
     };
     if directions.is_empty() {
-        return Err(refuse(PlanarFillRefusal::NoInteriorMap));
+        return Err(refuse(PlanarFillRefusal::MinimumVariationNoInteriorMap));
     }
 
     // Assemble scale-invariant 3rd-derivative MVS energy rows in the affine subspace.
@@ -782,7 +782,7 @@ pub(super) fn at_degree(
     let m_mat = Matrix::from_row_major(rhs.len(), free, m_flat)
         .map_err(|_| defect("the MVS fill's reduced matrix"))?;
     let Some(t_sol) = least_squares(&m_mat, &rhs, 1.0e-12) else {
-        return Err(refuse(PlanarFillRefusal::NoInteriorMap));
+        return Err(refuse(PlanarFillRefusal::MinimumVariationNoInteriorMap));
     };
 
     let mut x_sol = origin;
@@ -816,7 +816,7 @@ pub(super) fn at_degree(
                     let face = &at(&local, (m + high) % n)?.face;
                     let h = at_mut(&mut pts, ri * (qv + 1) + ci)?;
                     if offset(h, face).abs() > tolerance * h[3].abs().max(1.0) {
-                        return Err(refuse(PlanarFillRefusal::NoInteriorMap));
+                        return Err(refuse(PlanarFillRefusal::MinimumVariationNoInteriorMap));
                     }
                     snap(h, face);
                 }
@@ -853,7 +853,7 @@ pub(super) fn at_degree(
 
     // Check 3D non-folding (and convexity certificate when all rounds share one convexity).
     if !saddle::faces_one_way(&local, &nets, work)? {
-        return Err(refuse(PlanarFillRefusal::MayFold));
+        return Err(refuse(PlanarFillRefusal::MinimumVariationMayFold));
     }
     let shaped = match certify::axis(&local) {
         Some(e) => {
@@ -885,13 +885,13 @@ pub(super) fn at_degree(
 
     let surfaces: Vec<_> = nets.iter().map(HomNet::surface).collect::<Result<_, _>>()?;
     if surfaces.iter().any(scx_surface::net_turns_back) {
-        return Err(refuse(PlanarFillRefusal::NetTurnsBack));
+        return Err(refuse(PlanarFillRefusal::MinimumVariationNetTurnsBack));
     }
     if !shaped {
         return Err(refuse(PlanarFillRefusal::MinimumVariationNotCertified));
     }
     if !clear_of_faces(sides, &nets, vertex, tolerance, work)? {
-        return Err(refuse(PlanarFillRefusal::ReachesFace));
+        return Err(refuse(PlanarFillRefusal::MinimumVariationReachesFace));
     }
     Ok(PlanarFill {
         nets,

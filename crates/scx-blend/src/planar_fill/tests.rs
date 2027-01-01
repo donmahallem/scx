@@ -479,9 +479,9 @@ fn the_minimum_variation_fill_takes_the_least_degree_that_passes() {
         let at = |d| worked(|w| at_degree(&sides, Point3::ORIGIN, APPROX, d, w));
         for d in 6..least {
             let why = if d == 6 {
-                PlanarFillRefusal::NoInteriorMap
+                PlanarFillRefusal::MinimumVariationNoInteriorMap
             } else {
-                PlanarFillRefusal::MayFold
+                PlanarFillRefusal::MinimumVariationMayFold
             };
             assert_eq!(at(d).unwrap_err(), FillError::Planar(why), "degree {d}");
         }
