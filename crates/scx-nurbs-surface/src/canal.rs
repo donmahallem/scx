@@ -17,7 +17,7 @@
 
 use core::fmt;
 
-use scx_algo::bernstein::binomial;
+use scx_num::binomial::{bernstein_product, binomial};
 use scx_num::certified::gamma;
 use scx_num::error::ErrorKind;
 use scx_nurbs::bezier::{bezier_spans, split};
@@ -156,22 +156,6 @@ impl std::error::Error for CanalError {
 
 /// A homogeneous Bernstein polynomial of one variable: `[x, y, z, w]` coefficients.
 type Bez = Vec<[f64; 4]>;
-
-/// The Bernstein product of `a` (degree `a.len() - 1`) and `b`, coefficient by coefficient:
-/// `c[i + k] += C(p, i) C(q, k) / C(p + q, i + k) a[i] b[k]` (the pin's `BPoly::mul`).
-fn mul(a: &[f64], b: &[f64]) -> Vec<f64> {
-    let (p, q) = (a.len().saturating_sub(1), b.len().saturating_sub(1));
-    let mut c = vec![0.0; p + q + 1];
-    for (i, x) in a.iter().enumerate() {
-        for (k, y) in b.iter().enumerate() {
-            let f = binomial(p, i) * binomial(q, k) / binomial(p + q, i + k);
-            if let Some(slot) = c.get_mut(i + k) {
-                *slot += f * x * y;
-            }
-        }
-    }
-    c
-}
 
 /// The distinct values of a knot vector, in order (the pin's `breaks`).
 fn breaks(knots: &[f64]) -> Vec<f64> {
@@ -537,7 +521,7 @@ impl NurbsSurface<3> {
             for (bezier, y) in beziers.iter().zip(&pieces) {
                 let ws: Vec<f64> = bezier.iter().map(|c| c.1).collect();
                 let v: Vec<f64> = y.iter().map(|c| c[3]).collect();
-                let wv = mul(&ws, &v);
+                let wv = bernstein_product(&ws, &v);
                 let mut xs: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
                 for (k, x) in xs.iter_mut().enumerate() {
                     let xk: Vec<f64> = bezier
@@ -547,8 +531,8 @@ impl NurbsSurface<3> {
                         })
                         .collect();
                     let yk: Vec<f64> = y.iter().map(|c| c.get(k).copied().unwrap_or(0.0)).collect();
-                    let xv = mul(&xk, &v);
-                    let wy = mul(&ws, &yk);
+                    let xv = bernstein_product(&xk, &v);
+                    let wy = bernstein_product(&ws, &yk);
                     *x = xv
                         .iter()
                         .zip(&wy)
