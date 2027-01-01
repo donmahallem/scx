@@ -3,15 +3,13 @@
 //! leave of its faces' boxes, asked of the general intersector piece by piece (module doc of
 //! [`cross`](super)).
 
-use core::f64::consts::FRAC_PI_2;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use scx_brep::{Edge, EdgeId, Face, UvSide, VertexId};
+use scx_brep::{Edge, EdgeId, UvSide, VertexId};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
-use scx_num::interval::Ivl;
 use scx_num::tol::coincidence_reach_3d;
 use scx_num::units::{Accuracy, Length, coincident};
 use scx_num::vector3d::Point3;
@@ -19,21 +17,24 @@ use scx_ssi::general::{March, Traced};
 use scx_ssi::{SsiError, general};
 use scx_surface::Surface;
 
+use self::nets::Nets;
+use self::strips::Strips;
 use super::band::crease::halves::HalvesEnd;
 use super::corner::Local;
 use super::joints::Joints;
 use super::meeting::{Ended, Kept, Meeting, Question};
 use super::{
-    Asked, BoxKey, CornerCut, Halt, LOOSE, RIM, Tried, WITHIN, apart_across_meridian,
-    apart_along_axis, asks, band, beside_owed, box_key, corner, crease_clean, crossing_tolerance,
-    crown, cusp, dropped_at, flank, grown, hulls, inner, keep_for_last, kept_net,
-    names_a_net_shared, narrow, net_accuracy, net_room, on_share, opposite, parted,
-    past_joint_ends, pole_runs, refined, rims_touch, ruling, searched_accuracy,
-    shares_unbanded_joint, span_of_box, toward_run, widened,
+    Asked, BoxKey, CornerCut, Halt, LOOSE, Tried, WITHIN, apart_across_meridian, apart_along_axis,
+    asks, band, beside_owed, box_key, corner, crease_clean, crossing_tolerance, crown, cusp,
+    dropped_at, grown, hulls, keep_for_last, names_a_net_shared, on_share, opposite, parted,
+    past_joint_ends, pole_runs, refined, shares_unbanded_joint, span_of_box, toward_run, widened,
 };
 use crate::error::CheckError;
 use crate::findings::{Undecided, VanishingTouch, Why};
 use crate::gaps::{Found, Lifts};
+
+mod nets;
+mod strips;
 
 /// What the intersector answers of a pair, and what was taken out of its asks before.
 pub(super) struct Answers {
@@ -93,8 +94,6 @@ pub(super) fn trace<'n, 'b: 'n>(
         b,
         ia,
         ib,
-        near,
-        accs,
         accs_mm,
         res,
         zone,
@@ -105,7 +104,6 @@ pub(super) fn trace<'n, 'b: 'n>(
         ..
     } = meeting;
     let [ba, bb] = &meeting.bounds;
-    let limit = meeting.limit();
     let whole = meeting.whole();
     let &Joints {
         ref shared,
@@ -115,17 +113,6 @@ pub(super) fn trace<'n, 'b: 'n>(
         ..
     } = joints;
     let check_contact = question.check_contact;
-    let asked = kept.asked;
-    let Kept {
-        speeds,
-        spans,
-        hole_speeds: kept_speeds,
-        uses,
-        cells,
-        boxes,
-        narrows,
-        ..
-    } = kept;
     let mut scopes: Vec<([Option<Extent3d>; 2], f64)> = Vec::new();
     let mut unsettled = false;
     let mut crowned: BTreeMap<usize, crown::Crowns> = BTreeMap::new();
@@ -150,7 +137,15 @@ pub(super) fn trace<'n, 'b: 'n>(
     if tried.ringed && !slow {
         tried.creased = true;
         let most = band::crease::Cells::Most;
-        if crease_clean(whole, shared, zone, spans, most, budget, &mut out.asked) {
+        if crease_clean(
+            whole,
+            shared,
+            zone,
+            &mut kept.spans,
+            most,
+            budget,
+            &mut out.asked,
+        ) {
             return Err(Ended::Answered);
         }
     }
@@ -160,282 +155,40 @@ pub(super) fn trace<'n, 'b: 'n>(
         out.undecided.push(meeting.open(Why::Exhausted));
         return Err(Ended::Answered);
     }
-    // Each face's surface as the general intersector is asked it: a blend as its exact
-    // net (module doc, "Blend faces"), whose speeds and partials the strips and bands
-    // read too, so all three are of the same points.
-    let as_nets = (
-        kept_net(asked, a, budget, stop),
-        kept_net(asked, b, budget, stop),
-    );
-    let [(net_a, pad_a), (net_b, pad_b)] = match as_nets {
-        (Ok(x), Ok(y)) => [x, y],
-        (Err(h), _) | (_, Err(h)) => return meeting.halt(h, out),
-    };
-    let nets = [net_a, net_b];
-    let pads = [pad_a, pad_b];
-    // A face whose accuracy on its net reaches the allowance is refused below. Where that
-    // accuracy is a gap its build left to samples, stated at twice what they saw, the gap is
-    // searched first: the refusal is then for how far its trims stand, not for the doubling.
-    // Only where no record is past the zone: one that is (a gap is left to samples up to its
-    // edge's own reach) has widened `allowed` itself, and a gap found smaller is not to be
-    // judged by the width its own record gave.
-    // perf: such a pair was refused at once and is now asked, in every mode: the full check of a
-    // coil of two turns joined through a cylinder's wall takes 53,452 units for 20,341.
-    let mut accs = accs;
-    let unwidened = accs.iter().all(|acc| acc.length().mm() <= zone);
-    if unwidened && (!shared.is_empty() || !meeting.corners().is_empty()) {
-        for ((acc, pad), (face, rim)) in accs.iter_mut().zip(pads).zip(meeting.rimmed()) {
-            let own = rim.accuracy == Some(*acc) && near.is_none_or(|n| n < *acc);
-            let room = |gap| net_accuracy(gap, pad) < allowed;
-            if pad > 0.0 && own && !room(acc.length().mm()) {
-                match searched_accuracy(face, rim, room, zone, budget, stop) {
-                    Ok(Some(found)) if found < *acc => {
-                        *acc = near.filter(|&n| n > found).unwrap_or(found);
-                    }
-                    Ok(_) => {}
-                    Err(h) => return meeting.halt(h, out),
-                }
-            }
-        }
-    }
-    // A procedural face's net is within its bound of the face's surface (module doc,
-    // "Procedural faces as their nets"): each face's accuracy as asked carries it. A face whose
-    // grown accuracy is no accuracy is refused as its surface would be (PF1632).
-    let asked_accs = match grown(accs, [pad_a, pad_b]) {
-        Ok(asked) => asked,
-        Err(operand) => {
-            out.undecided.push(Undecided::SsiRefused {
-                a: ia,
-                b: ib,
-                cause: SsiError::Procedural { operand },
-            });
-            return Err(Ended::Answered);
-        }
-    };
-    // Each face's strips, narrow ends and bands are read on its net, so every distance
-    // they bound ends a pad from the face's points at each end (module doc, "Procedural
-    // faces as their nets"): each narrow strip is narrower by twice its face's pad, and
-    // each face's accuracy on its net is its own plus twice the pad (0 for a face asked as
-    // itself or as its exact net).
-    let narrow = pads.map(|pad| net_room(allowed * RIM, pad) / 3.0);
-    let on_net =
-        [(accs[0], pad_a), (accs[1], pad_b)].map(|(acc, pad)| net_accuracy(acc.length().mm(), pad));
-    // Where the nets' pads alone leave a shared edge no band (`band` module doc,
-    // "Procedural definitions"), the bands read each fitted procedural face's definition
-    // that encloses its partials over the face's box: its points are the face's, so its
-    // bands carry no pad. Elsewhere they read the nets, a pad off (a drafted wall fitted
-    // within 1e-6, whose definition's enclosures are wider than its net's). A straight
-    // meridian flank whose net would be refused with the rim records included (#742)
-    // can also use its definition. This only chooses what to try before an ask.
-    // perf: one definition `axis_speeds` per such face (kept for its other pairs), and
-    // the band proof's enclosures on the definition's formula in place of the net's, only
-    // on pairs whose bands the nets are predicted not to prove (row PF2461).
-    // The sharpest crease the pair shares as its edges' midpoint readings see it (`band`
-    // module doc, "Sharp creases"); a right angle where none is read. It predicts when the
-    // individual through-edge estimate consumes the allowance, to choose the surface the
-    // band proof reads: it discards nothing, and the proof still settles every cut.
-    let sharpest = shared
-        .iter()
-        .filter_map(|&e| crate::parting(body.edge(e)?, [ia, ib], zone))
-        .fold(FRAC_PI_2, f64::min);
-    let by_definition = !shared.is_empty() && band::pads_leave_no_band(pads, allowed, sharpest);
-    let mut own_speeds = [None; 2];
-    for (own, (f, bx, pad, acc, grown)) in own_speeds.iter_mut().zip([
-        (a, ea, pad_a, accs[0], on_net[0]),
-        (b, eb, pad_b, accs[1], on_net[1]),
-    ]) {
-        if pad <= 0.0 {
-            continue;
-        }
-        // perf: such a pair was refused at once; its bands and asks now run (PF10904).
-        let wall = !shared.is_empty()
-            && grown >= allowed
-            && acc.length().mm() < allowed
-            && flank::is_meridian(f.surface(), zone);
-        let key = (f.id(), true);
-        *own = match speeds.get(&key) {
-            Some(&kept) if by_definition || wall => kept,
-            None if by_definition => *speeds
-                .entry(key)
-                .or_insert_with(|| band::axis_speeds(f.surface(), bx)),
-            None if wall => match flank::speeds(f.surface(), bx, budget, stop) {
-                Ok(read) => *speeds.entry(key).or_insert(read),
-                Err(h) => return meeting.halt(h, out),
-            },
-            _ => None,
-        };
-    }
-    // A face whose accuracy on its net reaches the allowance leaves no room under it:
-    // no strip, band or claim read on the net can settle anything, so the pair is refused
-    // as its surface would be, decided from the bounds before anything is asked (a draft
-    // wall's fit at half the allowance: module doc, "Procedural faces as their nets").
-    // Not where the face is read by its definition at the pair's shared edges and its own
-    // accuracy is under the allowance (row PF2580, `band` module doc, "Procedural
-    // definitions"): there the bands are proved on the definition, the strips read on
-    // the net have no width, and the pair is refused as before unless every shared edge
-    // is banded (below).
-    // Nor on a pair that shares no edge and no vertex, where the two pads together are
-    // within the ask's coincidence (row PF2671: opposite walls of a twisted sweep, 10 mm
-    // apart): it has no strip, band or claim under the allowance to settle, only whether
-    // the faces meet, and a common point of the faces has points of the two nets within
-    // the pads' sum of each other, which the intersector does not drop (it drops a piece
-    // pair only when proved apart by more than the coincidence) and so cannot answer
-    // empty. It is asked on the nets as any pair is. Decided from the topology and the
-    // bounds before anything is asked.
-    let pads_within = (Ivl::from(pad_a) + Ivl::from(pad_b)).hi
-        <= coincident(res, asked_accs[0], asked_accs[1]).mm();
-    let apart = pads_within && shared.is_empty() && meeting.corners().is_empty();
-    let [(held_a, lifted_a), (held_b, lifted_b)] = [
-        (pads[0], on_net[0], own_speeds[0], accs[0]),
-        (pads[1], on_net[1], own_speeds[1], accs[1]),
-    ]
-    .map(|(pad, on_net, own, acc)| {
-        let held = pad > 0.0 && on_net >= allowed && !apart;
-        (held, held && own.is_some() && acc.length().mm() < allowed)
-    });
-    let lifted = [lifted_a, lifted_b];
-    if let Some(operand) = [held_a && !lifted_a, held_b && !lifted_b]
-        .iter()
-        .position(|&r| r)
-    {
-        out.undecided.push(Undecided::SsiRefused {
-            a: ia,
-            b: ib,
-            cause: SsiError::Procedural { operand },
-        });
-        return Err(Ended::Answered);
-    }
-    // Wide strips only beside a slow parting, where the faces part too slowly for the
-    // search to separate them at the narrow strip's rim (module doc).
-    let wide = [(on_net[0], narrow[0]), (on_net[1], narrow[1])].map(|(acc, narrow)| {
-        if slow {
-            (allowed - acc).max(0.0)
-        } else {
-            narrow
-        }
-    });
-    // Each face's narrow ends (module doc, "Narrow ends"), decided from the geometry
-    // before anything is asked: no common point with its parameters there crosses.
-    let ends = [(a, &nets[0], ea, on_net[0]), (b, &nets[1], eb, on_net[1])]
-        .map(|(f, net, bx, acc)| narrows.ends(f, net, bx, (allowed - acc).max(0.0), budget));
-    // Each face's speeds over its box, as asked (the same net and box in every pair).
-    let face_speeds = [(a, &nets[0], ea), (b, &nets[1], eb)].map(|(f, net, bx)| {
-        *speeds
-            .entry((f.id(), false))
-            .or_insert_with(|| band::axis_speeds(net, bx))
-    });
-    // On a pair meeting only at shared vertices, the sides along the curve edges that end
-    // there are cut wide (module doc, "Rim strips"; row PF2470), chosen from the topology
-    // before anything is asked.
-    let at_corners: Vec<VertexId> = if shared.is_empty() {
-        meeting.corners().iter().map(|k| k.vertex).collect()
-    } else {
-        Vec::new()
-    };
-    // So are the sides along a shared edge that is known to its faces no nearer than the
-    // narrow strips are wide (module doc, "Rim strips"; row PF1992).
-    // Between two analytic faces the narrow strips stand: a wider cut only moves the
-    // search's cell edges there (two tubes at a bend's end were no longer decided).
-    let traced = [a, b].map(|f| matches!(f.surface(), Surface::Procedural(_)));
-    let loose: Vec<EdgeId> = (shared.iter().copied())
-        .filter(|_| traced.contains(&true))
-        .filter(|&e| {
-            let known = |f: Face<'_>| {
-                f.uses().filter(|u| u.edge().id() == e).any(|u| {
-                    crate::gaps::stated(u.bound(), 0.0)
-                        .max(crate::gaps::stated(u.edge().accuracy(), 0.0))
-                        > narrow[0].min(narrow[1])
-                })
-            };
-            known(a) || known(b)
-        })
-        .collect();
-    let corner_wide = on_net.map(|acc| (allowed - acc).max(0.0));
-    let [at_a, at_b] = corner_wide.map(|w| (w, at_corners.as_slice(), loose.as_slice()));
-    // A rim strip can rule out a crossing, but it contains precisely
-    // the edge and corner witnesses needed for shell contact.
-    // At an existing point joint, keep the corner strips chosen
-    // above. A tangency there belongs to the recorded vertex.
-    // Faces proved apart hold no witness of either kind, and are not asked: an ask over a
-    // whole rim can end on the rim's own curve, where the branch only touches the ask's
-    // side and the intersector refuses it (row PF6567). A witness lies within the
-    // allowance of each face, and each face's rim within it of the rim's edges.
-    // Not where both faces fill their windows: no part of a window is trimmed away for a
-    // branch to lie in, and the cells would only do the intersector's work before it.
-    // Chosen from the two trims before either is asked; it clears no pair by itself.
-    // perf: each boundary pcurve enclosed once a face, against up to `PAIRS` pairs of cells.
-    let filled = || {
-        [(ba, ea), (bb, eb)].iter().all(|(rim, window)| {
-            let &(seen, filled) = rim
-                .fills
-                .get_or_init(|| (*window, parted::fills(rim, *window)));
-            if seen == *window {
-                filled
-            } else {
-                parted::fills(rim, *window)
-            }
-        })
-    };
-    if check_contact && at_corners.is_empty() && !filled() {
-        match parted::parted(
-            [a, b],
-            [ea, eb],
-            &[],
-            4.0 * allowed,
-            parted::PAIRS,
-            budget,
-            stop,
-        ) {
-            Ok(true) => return Err(Ended::Answered),
-            Ok(false) => {}
-            Err(h) => return meeting.halt(h, out),
-        }
-    }
-    let (ia_box, ib_box) = if check_contact && at_corners.is_empty() {
-        (ea, eb)
-    } else {
-        let (Some(ia_box), Some(ib_box)) = (
-            inner(
-                a,
-                &nets[0],
-                ea,
-                face_speeds[0].as_ref(),
-                narrow[0],
-                wide[0],
-                at_a,
-            )
-            .and_then(|x| narrow::less(x, &ends[0])),
-            inner(
-                b,
-                &nets[1],
-                eb,
-                face_speeds[1].as_ref(),
-                narrow[1],
-                wide[1],
-                at_b,
-            )
-            .and_then(|x| narrow::less(x, &ends[1])),
-        ) else {
-            // A face wholly within its strips (or its narrow ends) scores within them
-            // everywhere.
-            if check_contact {
-                let (rims, at) = (meeting.edges(), (allowed, size, limit));
-                rims_touch(body, [a, b], rims, meeting.corners(), at, budget, stop, out)?;
-                return Err(Ended::Answered);
-            }
-            return Err(Ended::Answered);
-        };
-        (ia_box, ib_box)
-    };
-    if !shared.is_empty() {
-        match ruling::scan(budget, stop, |share| {
-            ruling::past_end([(a, corner_wide[0]), (b, corner_wide[1])], share, stop)
-        }) {
-            Ok(true) => return Err(Ended::Answered),
-            Ok(false) => {}
-            Err(h) => return meeting.halt(h, out),
-        }
-    }
+    let nets = Nets::of(meeting, shared, kept, budget, stop, out)?;
+    let strips = Strips::of(
+        meeting,
+        joints,
+        check_contact,
+        &nets,
+        kept,
+        budget,
+        stop,
+        out,
+    )?;
+    let Nets {
+        surfaces: nets,
+        pads,
+        asked_accs,
+        own_speeds,
+        lifted,
+        ..
+    } = nets;
+    let [pad_a, pad_b] = pads;
+    let Strips {
+        ends,
+        face_speeds,
+        at_corners,
+        boxes: [ia_box, ib_box],
+    } = strips;
+    let Kept {
+        spans,
+        hole_speeds: kept_speeds,
+        uses,
+        cells,
+        boxes,
+        ..
+    } = kept;
     // The bands beside shared edges (module doc): each edge's two bands are proved
     // apart, so the first face less all its bands is asked against the other as the
     // strips cut it, and each band of the first against the second less that edge's band.
