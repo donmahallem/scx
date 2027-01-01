@@ -1003,7 +1003,10 @@ fn bisector(a: Vec3, b: Vec3) -> Result<Vec3, MakeError> {
 }
 
 impl Plan {
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one plan of the walls: the loops, the joints and the stations build on each other"
+    )]
     fn new(
         profile: Profile<'_>,
         joins: &[Vec<bool>],

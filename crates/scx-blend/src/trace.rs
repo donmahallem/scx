@@ -2343,6 +2343,10 @@ fn read_on(body: &Brep, chain: &Chain, rims: &closed::Rims<'_>) -> Result<Vec<Ed
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one chain: its links are traced, then the joints between them settled"
+)]
 fn trace_links<'a>(
     body: &'a Brep,
     chain: &Chain,
@@ -7769,6 +7773,10 @@ struct Setback {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one link's trace: what its set-up reads, every later step of the march takes"
+)]
 fn run<R: Reach>(
     body: &Brep,
     rims: &closed::Rims<'_>,
@@ -17224,6 +17232,10 @@ impl<'a> Tracer<'a> {
     /// predicted feet, not the corrected ones, so each span past there is read against the boxes
     /// as it is found, and the march ends at the first not proved in them.
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one march: a single loop whose steps share the leg and the refused steps"
+    )]
     fn march_on(
         &self,
         short: &mut Option<Short<'a>>,

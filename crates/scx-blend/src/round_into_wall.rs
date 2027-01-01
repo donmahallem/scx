@@ -3290,6 +3290,10 @@ fn clear_of_end_walls(
 /// # Errors
 ///
 /// A spent budget or a stop.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one walk round each picked edge's faces, whose feet become the columns"
+)]
 fn plan(
     body: &Brep,
     picked: &[EdgeId],
@@ -6089,6 +6093,10 @@ fn past_ends_read(
 /// over the box below and too near the face to leave a box under them (a low step, its top edge
 /// picked too, row PF6819): those are blended first on the part as drawn, each pick cut as it is
 /// alone, and the others into the walls as the part was drawn, whatever the first took of them.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one blend into walls: the walls taken away, the part blended, the walls given back"
+)]
 fn all_into_walls(
     body: &Brep,
     asks: &[BlendAsk],

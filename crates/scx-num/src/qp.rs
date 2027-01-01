@@ -336,7 +336,7 @@ fn givens(a: &mut f64, b: &mut f64) -> (f64, f64) {
 impl State {
     /// The method's steps over the held rows `C y >= b` (`C` `m x n`, row-major), a row taken as
     /// violated only past its own rounding bound ([`violation`]).
-    #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // the pin's one function
+    #[allow(clippy::many_single_char_names)]
     fn run(&mut self, cm: &[f64], b: &[f64], tol: f64, steps: &mut usize) -> Result<QpOutcome> {
         let n = self.n;
         let m = b.len();
