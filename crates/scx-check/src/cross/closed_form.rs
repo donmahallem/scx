@@ -26,7 +26,7 @@ use crate::gaps::Found;
 
 /// A closed form asked of other surfaces than the faces' own, with the two, and how far a net is
 /// off its own at most where they are not one surface.
-type Simpler = (Intersection, [Surface; 2], Option<f64>);
+pub(super) type Simpler = (Intersection, [Surface; 2], Option<f64>);
 
 /// What the closed forms answer of a pair.
 pub(super) struct ClosedForm {

@@ -909,9 +909,7 @@ use scx_nurbs::Approach;
 use scx_nurbs_surface::{Boundary, NurbsSurface, ParamAxis, closure};
 use scx_ssi::SsiError;
 use scx_ssi::analytic::{self, Contact, Intersection, IntersectionCurve};
-use scx_ssi::general::{
-    self, Away, Branch, CurveBound, March, OnSurface, SharedRegion, Traced, Withheld,
-};
+use scx_ssi::general::{self, Away, Branch, CurveBound, March, OnSurface, Traced, Withheld};
 use scx_surface::certificate::{Analytic, Proof, on_analytic};
 use scx_surface::{
     Aim, Bracket, Closed, GapError, RecognizeKinds, Short, Surface, SurfaceError, curve_curve_gap,
@@ -964,6 +962,7 @@ mod parted;
 mod parting;
 mod rims;
 mod ruling;
+mod scoring;
 mod shallow;
 mod side;
 mod stands_over;
@@ -3340,16 +3339,6 @@ fn pair<'n, 'b: 'n>(
     out: &mut Found,
 ) -> Result<(), Ended> {
     let meeting = Meeting::of(body, [a, b], &mut kept.edges, budget, stop, out)?;
-    let &Meeting {
-        ia,
-        ib,
-        res,
-        zone,
-        size,
-        allowed,
-        ..
-    } = &meeting;
-    let limit = meeting.limit();
     let joints = Joints::of(&meeting, budget, stop, out)?;
     let proved_one = joints.one_surface(&meeting, budget, out)?;
     let question = Question::of(&meeting, &joints, touch);
@@ -3366,484 +3355,32 @@ fn pair<'n, 'b: 'n>(
     let form = ClosedForm::of(
         &meeting, &joints, question, proved_one, kept, budget, stop, out,
     )?;
-    let ClosedForm { simpler, closed } = &form;
-    let charted_on = form.charted_on(&meeting);
-    let check_contact = question.check_contact;
+    let in_closed_form = form.closed.is_some();
     let by_distance = question.by_distance(&meeting);
-    let &Joints {
-        ref shared,
-        apart,
-        smooth_joint,
-        ..
-    } = &joints;
-    let (answers, before) = if closed.is_some() {
+    let (mut answers, before) = if in_closed_form {
         (Answers::default(), Before::untraced(&meeting, &joints))
     } else {
         trace(
             &meeting, &joints, question, tried, lifts, kept, budget, stop, out,
         )?
     };
-    let Answers {
-        traced,
-        scopes,
-        mut unsettled,
-        crowned,
-    } = answers;
-    let Before {
-        grazes,
-        runs,
-        trims,
-    } = before;
-    // A crossing branch's 3D curve, as the curve kind the scores read, with its distance from
-    // the intersection. A contact's bound is of the surfaces alone, and cannot widen a score.
-    // Nor can a crossing's whose place is not claimed: it leaves the pair unsettled (module doc,
-    // "A crossing with no place").
-    unsettled |= traced.iter().flat_map(|t| &t.branches).any(unplaced);
-    let fitted: Vec<(Curve, &Branch, Length)> = traced
+    // A crossing with no place leaves the pair unsettled ([`scoring::fitted`]).
+    answers.unsettled |= answers
+        .traced
         .iter()
         .flat_map(|t| &t.branches)
-        .filter_map(|b| scored(b).map(|d| (Curve::Nurbs(b.curve.clone()), b, d)))
-        .collect();
-    let touch = (check_contact && !by_distance).then(|| Touch::of(&meeting, &form, &traced));
-    // A closed form's curve stands off only where it answers a near pair.
-    let off = match closed {
-        Some(Intersection::Pieces { curves, .. }) => {
-            curves.iter().map(|c| claim_of(c.near)).fold(0.0, f64::max)
-        }
-        _ => 0.0,
-    };
-    let claims = fitted.iter().map(|(_, _, c)| claim_of(*c));
-    // Each NURBS face read as its plane, with that plane's normal, and each face read as a
-    // cylinder, with that cylinder (module doc, "Flat faces as their planes", continuing
-    // boundaries; "A net on its partner's cylinder").
-    let flat = match simpler {
-        Some((_, planes, off)) => {
-            let mut out = [None, None];
-            for ((slot, face), plane) in out.iter_mut().zip([a, b]).zip(planes) {
-                match (face.surface(), plane) {
-                    (Surface::Nurbs(_), Surface::Plane(p)) => {
-                        *slot = Some((Lean::Plane(p.frame().z().as_vec(), *off), OnceCell::new()));
-                    }
-                    // A wall asked as its cylinder beside a ball ([`ball_on_wall`]).
-                    (Surface::Nurbs(_), Surface::Cylinder(_)) if off.is_some() => {
-                        *slot = Some((Lean::Ball, OnceCell::new()));
-                    }
-                    (_, Surface::Cylinder(c)) => {
-                        *slot = Some((Lean::Cylinder(*c), OnceCell::new()));
-                    }
-                    (Surface::Nurbs(_), Surface::Sphere(_)) => {
-                        *slot = Some((Lean::Ball, OnceCell::new()));
-                    }
-                    _ => {}
-                }
-            }
-            out
-        }
-        None => [None, None],
-    };
-    let mut corners = meeting.corners().to_vec();
-    if let Err(h) = crossing_runs(
-        body,
-        [a.surface(), b.surface()],
-        &mut corners,
-        body.resolution().zone().mm(),
-        &mut || spend(budget, stop),
-    ) {
-        return meeting.halt(h, out);
-    }
-    let pair = Pair {
-        body,
-        faces: [a, b],
-        bounds: meeting.bounds.clone(),
-        caps: meeting.boxes.map(span_of_box),
-        width: (NEAR * allowed * 0.25).max(f64::MIN_POSITIVE),
-        allowed,
-        settles: settles(allowed, claims.fold(off, f64::max)),
-        offset: 0.0,
-        kept: Vec::new(),
-        corners,
-        runs,
-        trims,
-        claim: fitted
-            .iter()
-            .map(|(_, _, c)| claim_of(*c))
-            .fold(0.0, f64::max),
-        locals: OnceCell::new(),
-        grazes,
-        flat,
-    };
-    let shared_bounds: Vec<&Bound<'_>> = pair.bounds[0]
-        .iter()
-        .filter(|x| shared.contains(&x.edge))
-        .collect();
-    let mut items: Vec<Item<'_>> = Vec::new();
-    let mut coincident = false;
-    match closed {
-        Some(Intersection::Pieces { curves, .. }) => {
-            // Which sides of a ball and its wall hold no crossing (module doc, "A ball and its
-            // wall a rounding off"), asked at the first circle left beside a smooth joint.
-            let mut sides: Option<Option<beside::Sides>> = None;
-            // A shallow but genuine crossing may be tagged tangent by
-            // the sweep intersector's angular policy. A further witness
-            // may reject the pair, but never declare a pair clean.
-            if [a, b]
-                .iter()
-                .all(|face| matches!(face.surface(), Surface::Nurbs(_)))
-            {
-                let mut shallow_open = false;
-                for c in curves
-                    .iter()
-                    .filter(|c| c.contact == Contact::Tangent && matches!(c.curve, Curve::Line(_)))
-                {
-                    let mut pending = vec![c.span];
-                    while let Some(span) = pending.pop() {
-                        let mid = span.mid();
-                        let p = c.curve.point(mid);
-                        let radius = shallow::witness([a, b], p, allowed, budget, stop);
-                        if stop.check().is_err() {
-                            return Err(CheckError::Cancelled.into());
-                        }
-                        if budget.used() > budget.limit() {
-                            return meeting.halt(Halt::Exhausted, out);
-                        }
-                        let Some(shallow::Witness { radius, resolved }) = radius else {
-                            continue;
-                        };
-                        // A shared vertex owns the whole witness ball. If its
-                        // record ends along the ruling, try the exposed halves
-                        // independently. Convexity holds a straight half with
-                        // both ends in the same record. Every new candidate
-                        // must still pass the full interior root proof.
-                        if let Some(k) = pair.corners.iter().find(|k| k.holds_point(p, radius)) {
-                            if span.min() < mid && mid < span.max() {
-                                for end in [span.max(), span.min()] {
-                                    if !k.holds_point(c.curve.point(end), 0.)
-                                        && let Some(part) =
-                                            Extent1d::new(end.min(mid), end.max(mid))
-                                    {
-                                        pending.push(part);
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        let mut lo = f64::INFINITY;
-                        for k in [0, 1] {
-                            match pair.signed(k, p, Some(UvSide::Inside), budget, stop) {
-                                Ok((v, ..)) => {
-                                    lo = lo.min((Ivl::from(v.lo) - Ivl::from(radius)).lo);
-                                }
-                                Err(h) => return meeting.halt(h, out),
-                            }
-                        }
-                        if lo > allowed
-                            && let Some(depth) = Bracket::new(lo, f64::INFINITY)
-                        {
-                            if resolved
-                                && pair.corners.iter().all(|k| {
-                                    k.holds().is_none_or(|r| {
-                                        (p - k.at).length()
-                                            > (r + radius) * (1. + 4. * f64::EPSILON)
-                                    })
-                                })
-                            {
-                                out.list.push(Finding::FacesCross {
-                                    a: ia,
-                                    b: ib,
-                                    witness: p,
-                                    depth,
-                                    allowed: Length::from_mm(allowed),
-                                });
-                                return Err(Ended::Answered);
-                            }
-                            // A narrow root does not settle the other rulings
-                            // or the branches still to be scored below.
-                            if !shallow_open {
-                                out.undecided.push(meeting.open(Why::Enclosure));
-                                shallow_open = true;
-                            }
-                        }
-                    }
-                }
-            }
-            for c in curves.iter().filter(|c| c.contact == Contact::Transversal) {
-                let claim = claim_of(c.near);
-                let spans = unshared(
-                    &c.curve,
-                    c.span,
-                    &shared_bounds,
-                    2.0 * allowed + claim,
-                    None,
-                    None,
-                    budget,
-                    stop,
-                );
-                let spans = match spans {
-                    Ok(s) => s,
-                    Err(h) => return meeting.halt(h, out),
-                };
-                if spans.is_empty() {
-                    continue;
-                }
-                if smooth_joint && matches!(c.curve, Curve::Circle(_)) {
-                    let known = match sides.take() {
-                        Some(known) => known,
-                        None => match beside::sides([a, b], (allowed, zone, size), budget, stop) {
-                            Ok(read) => read,
-                            Err(h) => return meeting.halt(h, out),
-                        },
-                    };
-                    let clear = known.as_ref().is_some_and(|k| k.clears(&c.curve));
-                    sides = Some(known);
-                    if clear {
-                        continue;
-                    }
-                }
-                for (s0, s1) in spans {
-                    items.push(Item {
-                        claim,
-                        ..Item::on(&c.curve, s0, s1)
-                    });
-                }
-            }
-        }
-        // Only a piece with width makes the faces one surface, as for the traced answer: a
-        // closed form's piece of no width (two extrusions of one circle meeting end to end
-        // along a ruling, PF2021) is a touch.
-        Some(Intersection::Coincident(pieces)) => {
-            coincident = pieces.iter().any(|o| o.has_width(charted_on[0], allowed));
-        }
-        _ => {}
-    }
-    for (curve, br, c) in &fitted {
-        let claim = claim_of(*c);
-        let tol = 2.0 * allowed + claim;
-        // A branch follows a shared edge only on the edge's own sheet of each face (module
-        // doc, "Followed edges"): the edge's pcurve on each face, and the branch's, at each
-        // sample and its foot.
-        // perf: two surface points per follow sample of a branch near a shared edge.
-        let sheet = |bd: &Bound<'_>, t: f64, s: f64| {
-            let edge_uv = [
-                bd.uv,
-                pair.bounds[1]
-                    .iter()
-                    .find(|x| x.edge == bd.edge)
-                    .and_then(|x| x.uv),
-            ];
-            let q = bd.curve.point(t);
-            // A closed branch's feet are unwrapped past its ends.
-            let d = br.curve.domain();
-            let s = if (d.min()..=d.max()).contains(&s) {
-                s
-            } else {
-                d.min() + (s - d.min()).rem_euclid(d.max() - d.min())
-            };
-            [a.surface(), b.surface()]
-                .into_iter()
-                .zip(edge_uv)
-                .zip(&br.pcurves)
-                .all(|((surface, on_edge), on_branch)| {
-                    on_edge.is_none_or(|e| {
-                        let mid = between(surface, e.point(t), on_branch.point(s));
-                        (surface.point(mid) - q).length() <= tol
-                    })
-                })
-        };
-        let spans = unshared(
-            curve,
-            br.curve.domain(),
-            &shared_bounds,
-            tol,
-            Some(allowed - claim),
-            Some(&sheet),
-            budget,
-            stop,
-        );
-        let residual = br.certificate.on_surface.map(|o| match o {
-            OnSurface::Exact => 0.0,
-            OnSurface::Within(r) => r.mm(),
-        });
-        for (s0, s1) in match spans {
-            Ok(s) => s,
-            Err(h) => return meeting.halt(h, out),
-        } {
-            items.push(Item {
-                claim,
-                branch: Some((&br.pcurves, residual)),
-                away: br.certificate.away,
-                ..Item::on(curve, s0, s1)
-            });
-        }
-    }
-    // Only a shared piece with width makes the faces one surface there; one of no width is
-    // where the patches only touch within the coincidence (`Overlap::has_width`, as the
-    // boolean reads it), and the faces' boundaries are not asked against each other for it.
-    let wide = |r: &SharedRegion| match r {
-        SharedRegion::Polygon(o) => o.has_width(a.surface(), allowed),
-        SharedRegion::InBothFaces(_) => true,
-    };
-    // A closed form's shared piece (or the one surface a tied fold is proved on) is read over
-    // the whole faces; a traced one only where its ask lies (module doc, "A shared piece found
-    // by an ask").
-    let mut whole = coincident;
-    let mut near: Vec<Scope> = Vec::new();
-    let (mut wedge, mut clear) = (false, Vec::new());
-    for (n, (t, (images, pad))) in traced.iter().zip(&scopes).enumerate() {
-        if t.coincident.iter().any(wide) {
-            // Two rounds beside the crossing of their rails are no one surface (module `crown`).
-            let read = match crowned.get(&n) {
-                Some(c) => c.read(&pair, &shared_bounds, budget, stop)?,
-                None => crown::Reading::Open,
-            };
-            match read {
-                crown::Reading::Wedge => {
-                    wedge = true;
-                    continue;
-                }
-                crown::Reading::Clear => {
-                    clear.push((images, pad));
-                    continue;
-                }
-                crown::Reading::Open => {}
-            }
-            coincident = true;
-            match Scope::of(images, pad + 2.0 * allowed) {
-                Some(x) => near.push(x),
-                None => whole = true,
-            }
-        }
-    }
-    // Beside no wedge of the pair, a shared piece they have no edge at is scored as any.
-    for (images, pad) in clear.iter().filter(|_| !wedge) {
-        coincident = true;
-        match Scope::of(images, *pad + 2.0 * allowed) {
-            Some(x) => near.push(x),
-            None => whole = true,
-        }
-    }
-    let before = items.len();
-    // Two faces the closed forms' tolerance reads as one surface may stand the resolution apart
-    // (module doc, "Exactly the resolution").
-    if coincident && shared.is_empty() && meeting.corners().is_empty() {
-        match stand_apart([a, b], limit, budget, stop) {
-            Ok(Place::Two) => return Err(Ended::Answered),
-            Ok(Place::Open) => {
-                out.undecided.push(meeting.open(Why::Precision));
-                return Err(Ended::Answered);
-            }
-            Ok(Place::One) => {}
-            Err(h) => return meeting.halt(h, out),
-        }
-    }
-    if coincident {
-        for (k, other) in [(0, 1), (1, 0)] {
-            let mine = pair.bounds.get(k).map_or(&[][..], |v| &v[..]);
-            for bd in mine.iter().filter(|x| !shared.contains(&x.edge)) {
-                let all = (bd.over.min(), bd.over.max());
-                let stretches = if whole {
-                    vec![all]
-                } else {
-                    stretches_in(&near, bd.curve, all)
-                };
-                for (s0, s1) in stretches {
-                    items.push(Item {
-                        target: Target::Against(other),
-                        uv: bd.uv,
-                        ..Item::on(bd.curve, s0, s1)
-                    });
-                }
-            }
-        }
-        if items.len() == before && !apart && !unsettled {
-            // One surface, the same edges bounding both: the faces are one region or
-            // its complement, and faces that leave a shared edge apart are not one.
-            let laid = match pair.laid(budget, stop) {
-                Ok(l) => l,
-                Err(h) => return meeting.halt(h, out),
-            };
-            match laid {
-                Some((witness, depth)) => out.list.push(Finding::FacesCross {
-                    a: ia,
-                    b: ib,
-                    witness,
-                    depth,
-                    allowed: Length::from_mm(allowed),
-                }),
-                None => out.undecided.push(meeting.open(Why::Enclosure)),
-            }
-            return Err(Ended::Answered);
-        }
-    }
-    // Two faces that part slowly from an edge they share: the shared piece is the tip of the wedge
-    // between them, and the rims in it cross nothing (module `parting`, row PF13385).
-    // perf: asked before the rims are scored, which for such a pair can take the whole budget.
-    if items.len() > before && !shared.is_empty() && !unsettled {
-        let part = parting::faces_only_part(
-            [a.surface(), b.surface()],
-            [&pair.bounds[0].list, &pair.bounds[1].list],
-            shared,
-            allowed,
-            budget,
-            stop,
-        );
-        match part {
-            Err(h) => return meeting.halt(h, out),
-            Ok(false) => {}
-            Ok(true) => items.truncate(before),
-        }
-    }
-    let branches = if unsettled { Some(before) } else { None };
-    let crossed = pair.crossing(&items, branches, budget, stop)?;
-    // A cap found to cross the wall its own wall touches: scored again without the stretch in
-    // the lens the two walls touch over (module `necked`, row PF6397). An ask, settled or not,
-    // is not read so.
-    // perf: only for a pair found to cross.
-    let crossed = if matches!(crossed, Outcome::Over { .. }) && traced.is_empty() && !unsettled {
-        let less = necked::less_the_lens(
-            body,
-            [a, b],
-            &items,
-            meeting.corners(),
-            (allowed, res),
-            budget,
-            stop,
-        );
-        match less {
-            Err(h) => return meeting.halt(h, out),
-            Ok(None) => crossed,
-            Ok(Some(left)) => {
-                items = left;
-                pair.crossing(&items, None, budget, stop)?
-            }
-        }
-    } else {
-        crossed
-    };
-    match crossed {
-        Outcome::Clean => {}
-        Outcome::Over { witness, depth } => {
-            out.list.push(Finding::FacesCross {
-                a: ia,
-                b: ib,
-                witness,
-                depth,
-                allowed: Length::from_mm(allowed),
-            });
-            return Err(Ended::Answered);
-        }
-        Outcome::Open { depth, why } => {
-            out.undecided.push(Undecided::FacesCross {
-                a: ia,
-                b: ib,
-                depth,
-                allowed: Length::from_mm(allowed),
-                why,
-            });
-            return Err(Ended::Answered);
-        }
-    }
+        .any(unplaced);
+    let fitted = scoring::fitted(&answers.traced);
+    let touch = (question.check_contact && !by_distance)
+        .then(|| Touch::of(&meeting, &form, &answers.traced));
+    let pair = Pair::of(&meeting, &form, &fitted, before, budget, stop, out)?;
+    let (items, before) = scoring::items(
+        &meeting, &joints, &form, &answers, &fitted, &pair, budget, stop, out,
+    )?;
+    let items = scored_clean(&meeting, &answers, &pair, items, before, budget, stop, out)?;
     if by_distance {
-        near_touch(body, [a, b], (limit, size), budget, stop, out)?;
+        let at = (meeting.limit(), meeting.size);
+        near_touch(body, [a, b], at, budget, stop, out)?;
         return Ok(());
     }
     if let Some(touch) = &touch {
@@ -3852,7 +3389,7 @@ fn pair<'n, 'b: 'n>(
             pair,
             items,
             touch,
-            closed.is_some(),
+            in_closed_form,
             budget,
             stop,
             out,
@@ -4059,6 +3596,88 @@ fn proved_whole<'n, 'b: 'n>(
         creased,
         aside,
     })
+}
+
+/// Scores what may cross: `items`, the first `before` of them crossings answered. A pair found to cross, or
+/// left open, ends here; else the items are given back, for the contact.
+fn scored_clean<'s>(
+    meeting: &Meeting<'_>,
+    answers: &Answers,
+    pair: &Pair<'_>,
+    mut items: Vec<Item<'s>>,
+    before: usize,
+    budget: &mut Budget,
+    stop: &Stop,
+    out: &mut Found,
+) -> Result<Vec<Item<'s>>, Ended> {
+    let &Meeting {
+        body,
+        a,
+        b,
+        ia,
+        ib,
+        res,
+        allowed,
+        ..
+    } = meeting;
+    let branches = if answers.unsettled {
+        Some(before)
+    } else {
+        None
+    };
+    let crossed = pair.crossing(&items, branches, budget, stop)?;
+    // A cap found to cross the wall its own wall touches: scored again without the stretch in
+    // the lens the two walls touch over (module `necked`, row PF6397). An ask, settled or not,
+    // is not read so.
+    // perf: only for a pair found to cross.
+    let crossed = if matches!(crossed, Outcome::Over { .. })
+        && answers.traced.is_empty()
+        && !answers.unsettled
+    {
+        let less = necked::less_the_lens(
+            body,
+            [a, b],
+            &items,
+            meeting.corners(),
+            (allowed, res),
+            budget,
+            stop,
+        );
+        match less {
+            Err(h) => return meeting.halt(h, out),
+            Ok(None) => crossed,
+            Ok(Some(left)) => {
+                items = left;
+                pair.crossing(&items, None, budget, stop)?
+            }
+        }
+    } else {
+        crossed
+    };
+    match crossed {
+        Outcome::Clean => {}
+        Outcome::Over { witness, depth } => {
+            out.list.push(Finding::FacesCross {
+                a: ia,
+                b: ib,
+                witness,
+                depth,
+                allowed: Length::from_mm(allowed),
+            });
+            return Err(Ended::Answered);
+        }
+        Outcome::Open { depth, why } => {
+            out.undecided.push(Undecided::FacesCross {
+                a: ia,
+                b: ib,
+                depth,
+                allowed: Length::from_mm(allowed),
+                why,
+            });
+            return Err(Ended::Answered);
+        }
+    }
+    Ok(items)
 }
 
 /// How far `b`'s curve is from what is scored, where it is: a crossing from the true one, and a side
@@ -8595,6 +8214,7 @@ mod tests {
     use scx_brep::Document;
     use scx_num::math::Point2;
     use scx_nurbs::{KnotVector, NurbsCurve};
+    use scx_ssi::general::SharedRegion;
     use scx_testkit::bodies::{Kind, generate};
 
     use super::*;
