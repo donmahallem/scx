@@ -931,7 +931,7 @@ use self::corner::Local;
 use self::edge_hulls::EdgeHulls;
 use self::joints::Joints;
 use self::meeting::{Ended, Kept, Meeting, Question};
-use self::trace::{Answers, trace};
+use self::trace::{Answers, Before, trace};
 
 mod apart;
 pub(crate) use apart::{length, off_curve};
@@ -3374,21 +3374,24 @@ fn pair<'n, 'b: 'n>(
         smooth_joint,
         ..
     } = &joints;
-    let Answers {
-        traced,
-        scopes,
-        mut unsettled,
-        crowned,
-        grazes,
-        runs,
-        trims,
-    } = if closed.is_some() {
-        Answers::none(&meeting, &joints)
+    let (answers, before) = if closed.is_some() {
+        (Answers::default(), Before::untraced(&meeting, &joints))
     } else {
         trace(
             &meeting, &joints, question, tried, lifts, kept, budget, stop, out,
         )?
     };
+    let Answers {
+        traced,
+        scopes,
+        mut unsettled,
+        crowned,
+    } = answers;
+    let Before {
+        grazes,
+        runs,
+        trims,
+    } = before;
     // A crossing branch's 3D curve, as the curve kind the scores read, with its distance from
     // the intersection. A contact's bound is of the surfaces alone, and cannot widen a score.
     // Nor can a crossing's whose place is not claimed: it leaves the pair unsettled (module doc,
@@ -3990,6 +3993,7 @@ fn pair<'n, 'b: 'n>(
 }
 
 /// What [`proved_whole`] leaves for the asks of the pair's pieces to come to.
+#[derive(Clone, Copy)]
 struct Tried {
     /// Whether the faces are a plane and a ring, asked after their closed forms.
     ringed: bool,
