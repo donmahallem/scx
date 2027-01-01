@@ -97,6 +97,9 @@ const NEWTON_CUTS: usize = 3;
 /// A break this small a fraction of a step from either end is not cut at (the pin's
 /// `CUT_MARGIN`).
 const CUT_MARGIN: f64 = 1e-9;
+/// How far past a side of the box, in the parameter, the surface is still read on a geodesic's
+/// way: a stage of a step lies past the step's end by the step's own error.
+const STAGE_PAST: f64 = 1e-4;
 
 /// Which side of a curve on a surface the offset lies on, about the surface's own normal
 /// (`S_u x S_v`): to the left of the curve's direction of travel (`n x t`), or to the right.
@@ -106,6 +109,18 @@ pub enum Side {
     Left,
     /// `-(n x t)`.
     Right,
+}
+
+/// How far past a side of the surface's box that is not a periodic seam a geodesic of an offset
+/// may end ([`geodesic_offset`], [`geodesic_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PastSide {
+    /// A tenth of the tolerance, square to the side: how near the end is known. A geodesic along a
+    /// side ends a rounding to either side of it.
+    Settled,
+    /// As far as the steps read the surface, `1e-4` of the parameter whatever its length: for a
+    /// caller that holds what it makes of the offset to the surface itself.
+    Read,
 }
 
 /// A curve offset along a surface ([`geodesic_offset`]).
@@ -140,7 +155,8 @@ pub enum GeodesicOffsetError {
     Singular,
     /// The curve has no tangent along the surface at a station.
     NoTangent,
-    /// A geodesic runs out of the surface's parameter box (not across a periodic seam).
+    /// A geodesic runs out of the surface's parameter box (not across a periodic seam). An
+    /// offset's may end past it as far as its [`PastSide`] says.
     LeavesSurface,
     /// A geodesic's end did not settle within [`MAX_STEPS`] steps, or one count of them ran to its
     /// cap (`MAX_CUTS`) before the geodesic's end.
@@ -168,6 +184,7 @@ impl From<SurfaceError> for GeodesicOffsetError {
 }
 /// `curve` over `interval` offset `distance` along `surface` (over its parameter box
 /// `domain`) to `side`, within `tolerance` where the measure allows (module notes).
+/// Its geodesics end no farther past the box than `past`.
 ///
 /// # Errors
 ///
@@ -184,6 +201,7 @@ pub fn geodesic_offset(
     interval: Extent1d,
     distance: Length,
     side: Side,
+    past: PastSide,
     tolerance: Length,
     budget: &mut Budget,
     stop: &Stop,
@@ -203,6 +221,7 @@ pub fn geodesic_offset(
         budget,
         stop,
     );
+    shoot.past = past;
     // Past the curve's radius of curvature on the surface the geodesics cross and the ends run
     // back against the curve's direction carried to them: the offset folds over itself. Each
     // chord is tested against the carried tangents at its own ends, in the tangent planes
@@ -235,8 +254,9 @@ pub fn geodesic_offset(
 /// unit tangent carried along the geodesic to that end: the point of `curve`'s offset along
 /// the surface at `t` ([`geodesic_offset`]) and the offset's own direction there, each to the
 /// integration's settling (a tenth of `tolerance`), not through the offset's fit (the pin's
-/// `curve::geodesic_offset::geodesic_end`). At a corner of `curve` the tangent is that of the piece
-/// `approach` names: [`Approach::Below`] where a stretch of the curve ends at `t`.
+/// `curve::geodesic_offset::geodesic_end`). It ends no farther past the box than `past`. At a corner
+/// of `curve` the tangent is that of the piece `approach` names: [`Approach::Below`] where a stretch
+/// of the curve ends at `t`.
 ///
 /// # Errors
 ///
@@ -251,6 +271,7 @@ pub fn geodesic_end(
     approach: Approach,
     distance: Length,
     side: Side,
+    past: PastSide,
     tolerance: Length,
     budget: &mut Budget,
     stop: &Stop,
@@ -259,7 +280,7 @@ pub fn geodesic_end(
     if !t.is_finite() {
         return Err(GeodesicOffsetError::Interval);
     }
-    Shoot::new(
+    let mut shoot = Shoot::new(
         surface,
         domain,
         Some(curve),
@@ -268,8 +289,9 @@ pub fn geodesic_end(
         tolerance,
         budget,
         stop,
-    )
-    .end_at(t, approach)
+    );
+    shoot.past = past;
+    shoot.end_at(t, approach)
 }
 
 /// The farthest `offset` (built by [`geodesic_offset`] for `curve` over `interval`) lies from
@@ -277,7 +299,8 @@ pub fn geodesic_end(
 /// pin's `curve::geodesic_offset::geodesic_offset_between`, `gap_at_quarters` and
 /// `station_params`): an interpolating cubic can pass through the middles and still stray
 /// between them. [`geodesic_offset`] now reads the quarters too while it fits (the pin reads
-/// only the middles), so this re-reads what it measured. Measured, not proved.
+/// only the middles), so this re-reads what it measured. Measured, not proved. Its geodesics end as
+/// [`PastSide::Settled`] says.
 ///
 /// # Errors
 ///
@@ -789,6 +812,8 @@ struct Shoot<'a> {
     curve: Option<&'a Curve>,
     distance: f64,
     side: Side,
+    /// How far past the box an offset's geodesic may end.
+    past: PastSide,
     /// How close two successive end points must lie for the integration to have settled.
     settle: f64,
     budget: &'a mut Budget,
@@ -870,6 +895,7 @@ impl<'a> Shoot<'a> {
             curve,
             distance,
             side,
+            past: PastSide::Settled,
             settle: tolerance * 0.1,
             budget,
             stop,
@@ -879,12 +905,28 @@ impl<'a> Shoot<'a> {
 
 impl Shoot<'_> {
     /// `uv` taken into the parameter box, across a periodic surface's seam where it runs over
-    /// one; `None` where it lies outside the box.
+    /// one; `None` where it lies outside the box by more than [`STAGE_PAST`].
     fn inside(&self, uv: Point2) -> Option<Point2> {
         let (inside, at) =
             self.domain
-                .contains_periodic_point(uv, self.periods.0, self.periods.1, 0.0);
+                .contains_periodic_point(uv, self.periods.0, self.periods.1, STAGE_PAST);
         inside.then_some(at)
+    }
+
+    /// Whether an offset's geodesic may end at `uv`, taken into the box ([`Shoot::inside`]), where
+    /// the surface's derivatives are `d`: no farther past a side than [`Shoot::past`] says, the
+    /// length square to the side as [`Shoot::leaving`] measures it.
+    fn may_end(&self, uv: Point2, d: &Derivs) -> bool {
+        if self.past == PastSide::Read {
+            return true;
+        }
+        let area = d.su.cross(d.sv).length();
+        let held = |x: f64, side: Extent1d, period: f64, along: Vec3| {
+            let out = (side.min() - x).max(x - side.max());
+            period > 0.0 || out <= 0.0 || out * area / along.length() <= self.settle
+        };
+        held(uv.x, self.domain.x_interval(), self.periods.0, d.sv)
+            && held(uv.y, self.domain.y_interval(), self.periods.1, d.su)
     }
 
     /// Whether the geodesics stop where they leave the box, across a side that is not a
@@ -1498,6 +1540,9 @@ impl Shoot<'_> {
             let d = self.derivs(end, (-a, -b))?;
             let next = d.p;
             if next.distance(last) <= self.settle {
+                if !self.may_end(end, &d) {
+                    return Err(GeodesicOffsetError::LeavesSurface);
+                }
                 let n: Vec3 =
                     d.su.cross(d.sv)
                         .normalized()
