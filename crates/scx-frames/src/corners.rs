@@ -36,8 +36,10 @@
 //! and the crossing: thinner than the region's resolution it counts as not there, so the bends
 //! decide and the turn is `pi` or `-pi`, as if it were straight back. At the resolution and above it
 //! the angle decides. It does too where the shorter of the two ends before they have crossed and
-//! parted again: an ellipse's arc and its chord are all lens, and the material is in it. Equal bends
-//! are refused where the two are nowhere the resolution apart.
+//! parted again: an ellipse's arc and its chord are all lens, and the material is in it. An ellipse
+//! leaves the circle it bends as, sooner the sharper its end is, so with one the two are looked at
+//! themselves, near the end of the shorter: the bends decide only if they have the sides right there.
+//! Equal bends are refused where the two are nowhere the resolution apart.
 //!
 //! **An inward arc** is an arc or ellipse arc turning against the loop (reversed sense): an
 //! inside corner's fillet. The whole turning of the outline closes: the joint turns plus the
@@ -306,12 +308,52 @@ fn turn(a: &Segment, b: &Segment, zone: f64) -> Option<f64> {
     // The bends speak of what is past the crossing. There the two get the resolution apart again only
     // from 1.2 times as far on, `(1 + sqrt(2)) / 2`; a segment that ends at the crossing or before
     // it, as an arc and its chord do, has nothing there.
-    let parts = farthest(a, b.start()).min(farthest(b, b.start())) > 1.1 * lens.length;
-    Some(if parts && angle * tip < 0.0 {
+    let far = farthest(a, b.start()).min(farthest(b, b.start()));
+    let parts = || {
+        if [a, b].iter().any(|s| matches!(s, Segment::Ellipse { .. })) {
+            // an ellipse doesn't keep to its circle as far as that
+            further_left(a, b, far / 1.1) * tip > 0.0
+        } else {
+            far > 1.1 * lens.length
+        }
+    };
+    Some(if angle * tip < 0.0 && parts() {
         tip
     } else {
         angle
     })
+}
+
+/// How much further left than the leaving `b` the arriving `a`, run back, is at `far` from their
+/// joint: the angle between the two places there; 0 where one doesn't get that far.
+fn further_left(a: &Segment, b: &Segment, far: f64) -> f64 {
+    let (Some(back), Some(on)) = (reached(a, 1.0, far), reached(b, 0.0, far)) else {
+        return 0.0;
+    };
+    let ahead = b.derivative_at(0.0);
+    let left = |q: Point2| {
+        let way = q - b.start();
+        fmath::atan2(cross(ahead, way), ahead.dot(way))
+    };
+    left(back) - left(on)
+}
+
+/// Where the segment is `far` from its end at the parameter `end`, 0 or 1; `None` where its middle and
+/// its other end are both nearer.
+fn reached(s: &Segment, end: f64, far: f64) -> Option<Point2> {
+    let p = s.point_at(end);
+    let past = |at: f64| s.point_at(at).distance(p) >= far;
+    let mut beyond = [0.5, 1.0 - end].into_iter().find(|&at| past(at))?;
+    let mut within = end;
+    for _ in 0..50 {
+        let middle = 0.5 * (within + beyond);
+        if past(middle) {
+            beyond = middle;
+        } else {
+            within = middle;
+        }
+    }
+    Some(s.point_at(beyond))
 }
 
 /// How far from its end `p` the segment gets, by its middle and its other end: a long arc comes back.

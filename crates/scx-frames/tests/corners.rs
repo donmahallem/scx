@@ -756,6 +756,79 @@ fn a_thin_lens_of_an_ellipse_keeps_its_corners() {
     }
 }
 
+/// A counter-clockwise outline of an ellipse's arc, from the first corner to the second, and lines.
+struct Cut {
+    /// The ellipse's centre is at `(0, up)`, its longer semi-axis along x.
+    up: f64,
+    semi_axes: [f64; 2],
+    corners: Vec<(f64, f64)>,
+    /// The corners asked about, and the turn at each of them.
+    tips: Vec<usize>,
+    turn: f64,
+    /// Resolutions past the thickness of the lens between the line at a tip and the circle that the
+    /// ellipse bends as there.
+    zones: [f64; 2],
+}
+
+/// An ellipse leaves the circle it bends as at a corner, and the corner is as convex as its angle
+/// says, though that circle crosses the line there with less than the resolution between them. The
+/// ellipse meets the line of a cap 0.122 deep a fifth farther on than its circle does, and that of a
+/// slim piece, 50 long from the ellipse's sharp end, not again.
+#[test]
+fn an_ellipse_that_leaves_its_circle_keeps_its_corners() {
+    let (sin, cos) = fmath::sin_cos(0.5);
+    let cap = Cut {
+        up: 1.0,
+        semi_axes: [2.0, 1.0],
+        corners: vec![(-2.0 * sin, 1.0 - cos), (2.0 * sin, 1.0 - cos)],
+        tips: vec![0, 1],
+        turn: PI - fmath::atan(0.5 * sin / cos),
+        zones: [0.11, 0.13],
+    };
+    let slim = Cut {
+        up: 0.0,
+        semi_axes: [50.0, 0.2],
+        corners: vec![(50.0, 0.0), (0.0, 0.2), (0.0, 0.1)],
+        tips: vec![0],
+        turn: FRAC_PI_2 + fmath::atan(0.1 / 50.0),
+        zones: [1e-3, 2e-3],
+    };
+    for cut in [cap, slim] {
+        for (quarters, mirrors) in (0..4).flat_map(|q| [(q, false), (q, true)]) {
+            let put = quartered(quarters, mirrors, 0.0);
+            let at: Vec<Point2> = cut.corners.iter().map(|&(x, y)| put(x, y)).collect();
+            let ([long, short], centre) = (cut.semi_axes, put(0.0, cut.up));
+            let major = put(long, cut.up) - centre;
+            let sense = if mirrors {
+                Sense::Reversed
+            } else {
+                Sense::Forward
+            };
+            let mut outline = vec![Segment::ellipse(
+                centre,
+                major,
+                short / long,
+                [at[0], at[1]],
+                sense,
+            )];
+            outline.extend((1..at.len()).map(|i| Segment::line(at[i], at[(i + 1) % at.len()])));
+            let back: Vec<Segment> = outline.iter().rev().map(Segment::reversed).collect();
+            for (way, outline) in [outline, back].into_iter().enumerate() {
+                for (&tip, zone) in cut.tips.iter().flat_map(|t| cut.zones.map(|z| (t, z))) {
+                    let case = format!(
+                        "{long} x {short}, corner {tip}, resolution {zone}, {quarters} quarters, \
+                         mirrored {mirrors}, way {way}"
+                    );
+                    let res = Resolution::new(Length::from_mm(zone)).unwrap();
+                    let [turn, _] = measured(outline.clone(), at[tip], res, &case);
+                    let want = cut.turn;
+                    assert!((turn - want).abs() < 1e-9, "{case}: {turn}, not {want}");
+                }
+            }
+        }
+    }
+}
+
 /// An arc of the ellipse and one of the circle of radius 2.5 about `(0, 2.5)` touch at the origin
 /// and meet at `(2, 1)`: a closed outline of two segments, a horn.
 #[test]
