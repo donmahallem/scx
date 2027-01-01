@@ -1374,7 +1374,8 @@ pub enum WarningKind {
     /// that does stand. Said wherever that is by more than the resolution, once each end; a blend
     /// that ends on the wall of its edge's end is not named. Said too of a blend asked to run on that goes on
     /// up a top that rises beside the end (row `PF12983`): `by` is then how far past the level top it ends on,
-    /// along the edge.
+    /// along the edge. Said too of a chamfer asked to run on over the faces that carry its own on past the end, as
+    /// the rounds at a post's foot do (row `PF12587`): `by` is then `None`.
     BlendRanPastEnd {
         /// The end of the edge, a vertex of the body given.
         end: VertexId,
@@ -1388,6 +1389,10 @@ pub enum WarningKind {
     /// (row `PF11166`, Brett D193): `face`, the face the blend lies on, goes on there past the plane, and
     /// that part of it stays as it was. Said once each end. What is blended first can tell in such a
     /// result: a blend of the wall's own edge moves the plane this one stops on.
+    ///
+    /// Said too of a chamfer that stops where faces carry both of its own on past the end, tangent, and bend
+    /// away from it, as the rounds at a post's foot do (row `PF12587`): `face` is then the first of those, which
+    /// it would have gone on over, and `by` is `None`.
     BlendStoppedAtEnd {
         /// The end of the edge, a vertex of the body given.
         end: VertexId,
@@ -1412,6 +1417,18 @@ pub enum WarningKind {
         by: Option<Mm>,
         /// What stays there.
         left: LeftUnderRise,
+    },
+    /// The chamfer of the entity, a picked edge of the body the operation was given, cut off the corner where two
+    /// other picks met, and the short edge it left between their two ends stays sharp, or a part of it (row
+    /// `PF13019`): it is an edge of the new body alone, so it was not there to pick. Said once each corner, of
+    /// what is as long as the resolution.
+    BlendLeftLand {
+        /// The two picks that met there, edges of the body given.
+        between: [EdgeId; 2],
+        /// Whether each stops square to its own edge there; else it ends on the face across, the chamfer's.
+        square: [bool; 2],
+        /// How long what stays sharp is.
+        length: Mm,
     },
     /// The entity, the vertex a round's rail ends at, is up to `by` from where the face the
     /// rail runs onto would end it: the rail runs past a crease between two end faces, and the
@@ -1909,6 +1926,9 @@ pub enum WarningKind {
     /// runs out of the part there already, or has no end (row `PF7967`, Brett D166). The body is
     /// the one it would be without asking. The entity is the first picked edge by id, an id of the
     /// body given. An end without a choice beside one that has it is not named.
+    ///
+    /// Said too where a run-on would have somewhere to go but is not built: a chamfer of an upright whose foot's two
+    /// rounds have a corner's face between them, as at a post with upright walls. It ends flat there (row `PF12587`).
     RunOnChangedNothing,
     /// The flat face a blend stopped in went with the blend, though it was not picked: it is the
     /// blend's own end, and has no place on the body without it (row `PF9234`). The entity is that
