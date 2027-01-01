@@ -110,6 +110,9 @@ impl RegionBooleanError {
     /// The cause's kind: [`ErrorKind::Exhausted`] and [`ErrorKind::Cancelled`] for the budget and
     /// the stop, [`ErrorKind::Defect`] for pieces that do not close, and [`ErrorKind::Unsupported`]
     /// for the others: valid operands that the arrangement does not settle or does not take.
+    ///
+    /// A caller that knows its operands cannot give a cause (it read them as lines and arcs, say)
+    /// makes that cause a defect of its own, and does not pass it on as a limit.
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
@@ -130,11 +133,15 @@ impl core::fmt::Display for RegionBooleanError {
             Self::Exhausted(e) => write!(f, "{e}"),
             Self::Stopped => f.write_str("stopped"),
             Self::Defect => f.write_str("the kept pieces do not close into loops"),
-            Self::GeneralCurve => f.write_str("an operand has a cubic or a Bézier"),
+            Self::GeneralCurve => {
+                f.write_str("an operand has a cubic or a Bézier, which is not taken here")
+            }
             Self::TouchAtResolution => {
                 f.write_str("two curves are the resolution apart: whether they touch is undecided")
             }
-            Self::Pinched => f.write_str("a loop touches itself at a point, which no region holds"),
+            Self::Pinched => {
+                f.write_str("an outline that touches itself at a point is not taken here")
+            }
         }
     }
 }
