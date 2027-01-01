@@ -29,6 +29,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use scx_algo::box_tree::BoxTree;
+use scx_base::error::ErrorKind;
 use scx_base::hash::FixedState;
 use scx_num::budget::{Budget, Exhausted, Stop};
 use scx_num::cert::{Basis, Owed};
@@ -103,6 +104,23 @@ pub enum RegionBooleanError {
     /// operand with a pinch, `Region::with_pinches`, and keeps a result's pinches, its
     /// operands' or its own.)
     Pinched,
+}
+
+impl RegionBooleanError {
+    /// The cause's kind: [`ErrorKind::Exhausted`] and [`ErrorKind::Cancelled`] for the budget and
+    /// the stop, [`ErrorKind::Defect`] for pieces that do not close, and [`ErrorKind::Unsupported`]
+    /// for the others: valid operands that the arrangement does not settle or does not take.
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Exhausted(_) => ErrorKind::Exhausted,
+            Self::Stopped => ErrorKind::Cancelled,
+            Self::Defect => ErrorKind::Defect,
+            Self::Undecided | Self::GeneralCurve | Self::TouchAtResolution | Self::Pinched => {
+                ErrorKind::Unsupported
+            }
+        }
+    }
 }
 
 impl core::fmt::Display for RegionBooleanError {
@@ -3950,5 +3968,40 @@ fn holds(seg: &Segment, p: Point2, zone: f64) -> bool {
             atoms.iter().any(|a| lies_on(a, p, zone))
         }
         Segment::Cubic { .. } | Segment::Bezier(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PastError;
+    use crate::cell_grid::CellGridError;
+
+    /// Every cause has the kind written here, and the errors of this crate that hold one keep it.
+    /// The match names every cause, so a new one has to be placed.
+    #[test]
+    fn each_cause_of_a_region_boolean_has_its_kind_and_keeps_it_in_an_outer_error() {
+        use RegionBooleanError as Cause;
+        let expected = |e: Cause| match e {
+            Cause::Undecided | Cause::GeneralCurve | Cause::TouchAtResolution | Cause::Pinched => {
+                ErrorKind::Unsupported
+            }
+            Cause::Exhausted(_) => ErrorKind::Exhausted,
+            Cause::Stopped => ErrorKind::Cancelled,
+            Cause::Defect => ErrorKind::Defect,
+        };
+        for e in [
+            Cause::Undecided,
+            Cause::Exhausted(Exhausted { limit: 3 }),
+            Cause::Stopped,
+            Cause::Defect,
+            Cause::GeneralCurve,
+            Cause::TouchAtResolution,
+            Cause::Pinched,
+        ] {
+            assert_eq!(e.kind(), expected(e), "{e:?}");
+            assert_eq!(CellGridError::Boolean(e).kind(), expected(e), "{e:?}");
+            assert_eq!(PastError::Arrangement(e).kind(), expected(e), "{e:?}");
+        }
     }
 }
