@@ -41,7 +41,6 @@ use scx_num::interval::Ivl;
 use scx_num::math::Affine;
 use scx_num::units::Accuracy;
 use scx_num::vector2d::Point2;
-use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 use scx_surface::blend::{
     ArcLengthMap, Blend, BlendError, BlendNet, Fullness, HoldLine, KnotLine, Law, LawRound, LeadIn,
@@ -53,6 +52,7 @@ use scx_surface::{BlendSurface, Procedural, ProceduralError, StandIn, Surface, S
 
 use crate::error::{ReadCause, ReadError, WriteCause, WriteError};
 use crate::geom::{Record, surface_at};
+use crate::offset::{put_place, take_place};
 use crate::tag::Tag;
 use crate::tags;
 use crate::wire::{FORMAT_VERSION, Sink, Source, WrittenBy};
@@ -757,10 +757,7 @@ fn put_size<S: Sink>(w: &mut S, blend: &Blend) -> Result<(), WriteError> {
             });
             w.f64(law.origin())?;
             w.f64(law.scale())?;
-            w.count(law.values().len())?;
-            for v in law.values() {
-                w.f64(*v)?;
-            }
+            w.list(law.values(), |w, &v| w.f64(v))?;
             match law.arc_length() {
                 Some(map) => put_map(w, map),
                 None => Ok(()),
@@ -871,11 +868,7 @@ fn take_law<R: Source>(r: &mut R, round: LawRound) -> Result<Law, ReadError> {
     };
     let at = r.at();
     let (origin, scale) = (r.f64()?, r.f64()?);
-    let n = r.count()?;
-    let mut values = Vec::with_capacity(n.min(crate::wire::ROOM));
-    for _ in 0..n {
-        values.push(r.f64()?);
-    }
+    let values = r.list(Source::f64)?;
     Law::new(measure, round, &values, origin, scale)
         .map_err(|e| ReadError::new(at, ReadCause::Law(Box::new(e))))
 }
@@ -1517,12 +1510,7 @@ fn face(net: BlendNet, place: &Affine, flip: [bool; 2], at: usize) -> Result<Sur
 
 /// A face's placement and flips.
 fn put_placing<S: Sink>(w: &mut S, b: &BlendSurface) -> Result<(), WriteError> {
-    let a = b.place();
-    for v in [a.x_axis(), a.y_axis(), a.z_axis(), a.translation_part()] {
-        w.f64(v.x)?;
-        w.f64(v.y)?;
-        w.f64(v.z)?;
-    }
+    put_place(w, b.place())?;
     let [fu, fv] = b.flip();
     w.bool(fu);
     w.bool(fv);
@@ -1530,11 +1518,5 @@ fn put_placing<S: Sink>(w: &mut S, b: &BlendSurface) -> Result<(), WriteError> {
 }
 
 fn take_placing<R: Source>(r: &mut R) -> Result<(Affine, [bool; 2]), ReadError> {
-    let mut v = [Vec3::new(0.0, 0.0, 0.0); 4];
-    for slot in &mut v {
-        *slot = Vec3::new(r.f64()?, r.f64()?, r.f64()?);
-    }
-    let flip = [r.bool()?, r.bool()?];
-    let [x, y, z, o] = v;
-    Ok((Affine::from_axes(x, y, z, Point3::ORIGIN + o), flip))
+    Ok((take_place(r)?, [r.bool()?, r.bool()?]))
 }

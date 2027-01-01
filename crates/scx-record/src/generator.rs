@@ -7,12 +7,11 @@
 
 use std::sync::Arc;
 
-use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::NurbsCurve;
 use scx_surface::Generator;
 
 use crate::error::{ReadError, WriteCause, WriteError};
-use crate::geom::{Record, put_all, take_n};
+use crate::geom::{Record, put_point, put_vec, take_point, take_vec};
 use crate::tag::Tag;
 use crate::tags;
 use crate::wire::{Sink, Source};
@@ -24,24 +23,6 @@ tags! {
         Line = 1, "line";
         Conic = 2, "conic";
     }
-}
-
-pub(crate) fn put_vec<S: Sink>(w: &mut S, v: Vec3) -> Result<(), WriteError> {
-    put_all(w, &[v.x, v.y, v.z])
-}
-
-pub(crate) fn take_vec<R: Source>(r: &mut R) -> Result<Vec3, ReadError> {
-    let [x, y, z] = take_n::<3, R>(r)?;
-    Ok(Vec3::new(x, y, z))
-}
-
-fn put_point<S: Sink>(w: &mut S, p: Point3) -> Result<(), WriteError> {
-    put_all(w, &[p.x, p.y, p.z])
-}
-
-fn take_point<R: Source>(r: &mut R) -> Result<Point3, ReadError> {
-    let [x, y, z] = take_n::<3, R>(r)?;
-    Ok(Point3::new(x, y, z))
 }
 
 /// `g`'s tag and data, then a line break. A kind with no record is

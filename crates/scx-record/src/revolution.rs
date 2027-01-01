@@ -21,12 +21,12 @@
 use std::sync::Arc;
 
 use scx_num::extent1d::Extent1d;
-use scx_num::vector3d::{Point3, UnitVec3, Vec3};
+use scx_num::vector3d::UnitVec3;
 use scx_surface::{Definition, Procedural, ProceduralError, Revolution, Surface, SurfaceError};
 
 use crate::error::{ReadCause, ReadError, WriteCause, WriteError};
 use crate::generator;
-use crate::geom::{put_all, surface_at, take_n};
+use crate::geom::{put_all, put_point, put_vec, surface_at, take_n, take_point, take_vec};
 use crate::sweep::{FLIPS, built, flipped};
 use crate::wire::{Sink, Source};
 
@@ -51,10 +51,10 @@ pub(crate) fn put_face<S: Sink>(w: &mut S, p: &Procedural) -> Result<(), WriteEr
     w.bool(fu);
     w.bool(fv);
     generator::put(w, &r.generator())?;
-    let (range, origin, axis) = (r.range(), r.origin(), r.axis().as_vec());
+    let range = r.range();
     put_all(w, &[range.min(), range.max()])?;
-    put_all(w, &[origin.x, origin.y, origin.z])?;
-    put_all(w, &[axis.x, axis.y, axis.z])
+    put_point(w, r.origin())?;
+    put_vec(w, r.axis().as_vec())
 }
 
 /// The face [`put_face`] wrote: its definition built, then reversed as the record says. A
@@ -64,8 +64,8 @@ pub(crate) fn take_face<R: Source>(r: &mut R, at: usize) -> Result<Surface, Read
     let flips = [r.bool()?, r.bool()?];
     let generator = generator::take(r)?;
     let [lo, hi] = take_n::<2, R>(r)?;
-    let [ox, oy, oz] = take_n::<3, R>(r)?;
-    let [ax, ay, az] = take_n::<3, R>(r)?;
+    let origin = take_point(r)?;
+    let axis = take_vec(r)?;
     let refused = |e: ProceduralError| surface_at(at)(SurfaceError::Procedural(e));
     let not_canonical = || {
         ReadError::new(
@@ -75,11 +75,10 @@ pub(crate) fn take_face<R: Source>(r: &mut R, at: usize) -> Result<Surface, Read
             },
         )
     };
-    let axis = UnitVec3::checked(Vec3::new(ax, ay, az)).ok_or_else(not_canonical)?;
+    let axis = UnitVec3::checked(axis).ok_or_else(not_canonical)?;
     let range = Extent1d::new(lo, hi)
         .ok_or_else(|| refused(ProceduralError::Range { min: lo, max: hi }))?;
-    let rev = Revolution::from_generator(&generator, range, Point3::new(ox, oy, oz), axis)
-        .map_err(refused)?;
+    let rev = Revolution::from_generator(&generator, range, origin, axis).map_err(refused)?;
     let base = Procedural::new(Definition::Revolution(rev)).map_err(refused)?;
     let p = flipped(&base, flips, true);
     for &f in FLIPS.iter().take_while(|&&f| f != flips) {

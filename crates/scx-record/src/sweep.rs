@@ -53,7 +53,7 @@ use std::sync::Arc;
 use scx_num::extent1d::Extent1d;
 use scx_num::math::Affine;
 use scx_num::units::{Length, Resolution};
-use scx_num::vector3d::{Point3, UnitVec3, Vec3};
+use scx_num::vector3d::UnitVec3;
 use scx_nurbs::NurbsCurve;
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 use scx_surface::frames::{Path, Piece};
@@ -64,7 +64,7 @@ use scx_surface::{
 
 use crate::binary::{Reader, Writer};
 use crate::error::{ReadCause, ReadError, WriteCause, WriteError};
-use crate::geom::{Record, put_all, surface_at, take_n};
+use crate::geom::{Record, put_all, put_point, put_vec, surface_at, take_n, take_point, take_vec};
 use crate::offset::{ended_of, ended_tag, put_place, take_place};
 use crate::tag::Tag;
 use crate::tags;
@@ -110,38 +110,6 @@ tags! {
         Arc = 1, "arc";
         Helix = 2, "helix";
     }
-}
-
-fn put_vec<S: Sink>(w: &mut S, v: Vec3) -> Result<(), WriteError> {
-    put_all(w, &[v.x, v.y, v.z])
-}
-
-fn take_vec<R: Source>(r: &mut R) -> Result<Vec3, ReadError> {
-    let [x, y, z] = take_n::<3, R>(r)?;
-    Ok(Vec3::new(x, y, z))
-}
-
-fn put_point<S: Sink>(w: &mut S, p: Point3) -> Result<(), WriteError> {
-    put_all(w, &[p.x, p.y, p.z])
-}
-
-fn take_point<R: Source>(r: &mut R) -> Result<Point3, ReadError> {
-    let [x, y, z] = take_n::<3, R>(r)?;
-    Ok(Point3::new(x, y, z))
-}
-
-fn put_f64s<S: Sink>(w: &mut S, xs: &[f64]) -> Result<(), WriteError> {
-    w.count(xs.len())?;
-    put_all(w, xs)
-}
-
-fn take_f64s<R: Source>(r: &mut R) -> Result<Vec<f64>, ReadError> {
-    let n = r.count()?;
-    let mut out = Vec::with_capacity(n.min(crate::wire::ROOM));
-    for _ in 0..n {
-        out.push(r.f64()?);
-    }
-    Ok(out)
 }
 
 /// Which reversals of a sweep its record states, in the order a writer tries them: none, `u`,
@@ -472,12 +440,12 @@ fn put_screw<S: Sink>(w: &mut S, screw: &Screw) -> Result<(), WriteError> {
         Some(l) => {
             w.bool(true);
             put_vec(w, l.direction().as_vec())?;
-            put_f64s(w, l.angles())?;
-            put_f64s(w, l.offsets())?;
+            w.list(l.angles(), |w, &x| w.f64(x))?;
+            w.list(l.offsets(), |w, &x| w.f64(x))?;
         }
     }
     w.line();
-    put_f64s(w, screw.stations())
+    w.list(screw.stations(), |w, &x| w.f64(x))
 }
 
 /// The surface of the definition [`put_sweep`] or [`put_path_net`] wrote, and whether it is
@@ -709,13 +677,13 @@ fn take_screw<R: Source>(r: &mut R, at_screw: usize, at: usize) -> Result<Screw,
     let law = if r.bool()? {
         let direction = take_vec(r)?;
         let direction = UnitVec3::checked(direction).ok_or_else(not_canonical)?;
-        let angles = take_f64s(r)?;
-        let offsets = take_f64s(r)?;
+        let angles = r.list(Source::f64)?;
+        let offsets = r.list(Source::f64)?;
         Some(RadialLaw::along(direction, angles, offsets).map_err(refused)?)
     } else {
         None
     };
     r.line();
-    let stations = take_f64s(r)?;
+    let stations = r.list(Source::f64)?;
     Screw::stationed(origin, axis, pitch, law, stations).map_err(refused)
 }

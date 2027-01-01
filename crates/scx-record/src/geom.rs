@@ -200,6 +200,26 @@ pub(crate) fn take_n<const N: usize, R: Source>(r: &mut R) -> Result<[f64; N], R
     Ok(out)
 }
 
+/// A point's three numbers, `x` first.
+pub(crate) fn put_point<S: Sink>(w: &mut S, p: Point3) -> Result<(), WriteError> {
+    put_all(w, &[p.x, p.y, p.z])
+}
+
+pub(crate) fn take_point<R: Source>(r: &mut R) -> Result<Point3, ReadError> {
+    let [x, y, z] = take_n::<3, R>(r)?;
+    Ok(Point3::new(x, y, z))
+}
+
+/// A vector's three numbers, `x` first.
+pub(crate) fn put_vec<S: Sink>(w: &mut S, v: Vec3) -> Result<(), WriteError> {
+    put_all(w, &[v.x, v.y, v.z])
+}
+
+pub(crate) fn take_vec<R: Source>(r: &mut R) -> Result<Vec3, ReadError> {
+    let [x, y, z] = take_n::<3, R>(r)?;
+    Ok(Vec3::new(x, y, z))
+}
+
 pub(crate) fn put_sense<S: Sink>(w: &mut S, sense: Sense) {
     w.tag(match sense {
         Sense::Forward => SenseTag::Forward,

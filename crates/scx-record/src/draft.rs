@@ -30,8 +30,8 @@ use scx_surface::{
 };
 
 use crate::error::{ReadCause, ReadError, WriteCause, WriteError};
-use crate::generator::{self, put_vec, take_vec};
-use crate::geom::{put_all, surface_at, take_n};
+use crate::generator;
+use crate::geom::{put_all, put_vec, surface_at, take_n, take_vec};
 use crate::offset::{put_place, take_place};
 use crate::sweep::{FLIPS, flipped};
 use crate::wire::{Sink, Source};

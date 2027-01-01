@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use scx_num::math::Affine;
 use scx_num::units::Length;
-use scx_num::vector3d::{Point3, Vec3};
+use scx_num::vector3d::Point3;
 use scx_nurbs_surface::NurbsSurface;
 use scx_surface::{
     Definition, Ended, Offset, OffsetProof, OffsetWritten, Procedural, ProceduralError, Surface,
@@ -31,7 +31,7 @@ use scx_surface::{
 };
 
 use crate::error::{ReadError, WriteCause, WriteError};
-use crate::geom::{Record, put_all, surface_at, take_n};
+use crate::geom::{Record, put_all, put_vec, surface_at, take_n, take_vec};
 use crate::sweep::flipped;
 use crate::tags;
 use crate::wire::{Sink, Source};
@@ -79,20 +79,16 @@ pub(crate) const fn ended_of(t: EndedTag) -> (Ended, bool) {
     }
 }
 
+/// A placement: the map's three axes, then its translation.
 pub(crate) fn put_place<S: Sink>(w: &mut S, a: &Affine) -> Result<(), WriteError> {
     for v in [a.x_axis(), a.y_axis(), a.z_axis(), a.translation_part()] {
-        put_all(w, &[v.x, v.y, v.z])?;
+        put_vec(w, v)?;
     }
     Ok(())
 }
 
 pub(crate) fn take_place<R: Source>(r: &mut R) -> Result<Affine, ReadError> {
-    let mut v = [Vec3::new(0.0, 0.0, 0.0); 4];
-    for slot in &mut v {
-        let [x, y, z] = take_n::<3, R>(r)?;
-        *slot = Vec3::new(x, y, z);
-    }
-    let [x, y, z, o] = v;
+    let [x, y, z, o] = [take_vec(r)?, take_vec(r)?, take_vec(r)?, take_vec(r)?];
     Ok(Affine::from_axes(x, y, z, Point3::ORIGIN + o))
 }
 

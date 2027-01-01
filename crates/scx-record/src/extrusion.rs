@@ -19,8 +19,8 @@ use scx_num::extent1d::Extent1d;
 use scx_surface::{Definition, Extrusion, Procedural, ProceduralError, Surface, SurfaceError};
 
 use crate::error::{ReadCause, ReadError, WriteCause, WriteError};
-use crate::generator::{self, put_vec, take_vec};
-use crate::geom::{put_all, surface_at, take_n};
+use crate::generator;
+use crate::geom::{put_all, put_vec, surface_at, take_n, take_vec};
 use crate::sweep::{FLIPS, built, flipped};
 use crate::wire::{Sink, Source};
 
