@@ -519,7 +519,9 @@ mod tests {
             let mut own = PlainCx::with_budget(grant);
             let cx = &mut own.cx_stopping(&doc, stop);
             let made = crate::offset_faces(&body, &asks, Join::Extend, cx);
-            made.map(|d| d.report.work).map_err(|e| e.kind())
+            // counted only: nothing is made of the report here
+            made.map(|Done { report, .. }| report.work)
+                .map_err(|e| e.kind())
         };
         let whole = run(u64::MAX, &go).unwrap();
         assert!(whole > cost);

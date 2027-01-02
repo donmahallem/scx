@@ -5566,7 +5566,9 @@ mod tests {
             let mut own = PlainCx::with_budget(grant);
             let cx = &mut own.cx_stopping(&doc, stop);
             let made = crate::shell(&body, &[], mm(-2.0), Join::Extend, cx);
-            made.map(|d| d.report.work).map_err(|e| e.kind())
+            // counted only: nothing is made of the report here
+            made.map(|Done { report, .. }| report.work)
+                .map_err(|e| e.kind())
         };
         let (go, set) = (Stop::new(), Stop::new());
         set.set();
