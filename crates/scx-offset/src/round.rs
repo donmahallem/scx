@@ -72,7 +72,7 @@ use scx_surface::blend::Section;
 
 use crate::blends::charged;
 use crate::error::{JoinWhy, OffsetError, OffsetUnsupported};
-use crate::join::{Offset, extend, gate_as};
+use crate::join::{Offset, extend, gate_told};
 
 /// The angle (radians) below which two faces across an edge are tangent and their offsets
 /// do not part. A gap left unrounded below it is at most `d (1 / cos(a / 2) - 1)`, about
@@ -110,7 +110,7 @@ pub(crate) fn round(
     tubes_regular(body, &tubes, cx)?;
     let tubes: Vec<(EdgeId, f64)> = tubes.iter().map(|&(e, r, _)| (e, r)).collect();
     if tubes.is_empty() {
-        gate_as(&mut ext.body, offsetting, cx)?;
+        gate_told(&mut ext, offsetting, cx)?;
         return Ok(ext);
     }
     // The extended join keeps the faces' topology (a change of it is refused above), but it
@@ -186,9 +186,9 @@ pub(crate) fn round(
             }
             e => OffsetError::Round(e),
         })?;
-    let mut done = blended.done;
-    gate_as(&mut done.body, offsetting, cx)?;
-    Ok(ext.then(done.kind()))
+    let mut done = ext.then(blended.done.kind());
+    gate_told(&mut done, offsetting, cx)?;
+    Ok(done)
 }
 
 /// The first asked cone face, in ask order, that reaches its apex where the offsets part
