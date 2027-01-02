@@ -427,9 +427,9 @@ pub(crate) fn with_pinched_rims(
     }
     if !corners.is_empty() {
         // on what the steps before left of the budget
+        let Report { work: before, .. } = done.report;
         let mut left = cx.budget();
-        left.record(done.report.work);
-        let before = left.used();
+        left.record(before);
         let mut ended = None;
         let mut foot = |s: &Surface, p: Point3| match s.invert(p, None, None, &mut left, cx.stop) {
             Ok(found) => Some(found.foot().at),
