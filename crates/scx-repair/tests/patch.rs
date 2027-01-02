@@ -388,13 +388,27 @@ fn work_that_runs_out_is_never_a_fault_of_the_hole() {
             let (mut scratch, stop) = (Scratch::new(), Stop::new());
             ask(&mut Cx::new(&d, &settings, &mut scratch, &stop, &NoTrace))
         };
-        let whole = at(u64::MAX).unwrap().done.report.work;
+        let said = |p: &Patched| {
+            (
+                p.holes.clone(),
+                p.done.report.work,
+                format!("{:?}", p.done.body),
+            )
+        };
+        let all = said(&at(u64::MAX).unwrap());
+        let whole = all.1;
         assert!(whole > 0, "{i}");
         for k in 0..=48 {
             let limit = whole * k / 48;
-            if let Err(e) = at(limit) {
-                let out = matches!(e, RepairError::Exhausted { .. });
-                assert!(out, "{i} at {limit} of {whole}: {e:?}");
+            match at(limit) {
+                Ok(made) => assert!(
+                    said(&made) == all,
+                    "{i} at {limit} of {whole}: another patch"
+                ),
+                Err(e) => {
+                    let out = matches!(e, RepairError::Exhausted { .. });
+                    assert!(out, "{i} at {limit} of {whole}: {e:?}");
+                }
             }
         }
     }
