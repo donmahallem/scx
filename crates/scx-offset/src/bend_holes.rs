@@ -270,8 +270,8 @@ fn begun<T, E, K>(
 /// The surfaces and planes the look reads, each answer kept, however many walls lead to a face. A net is
 /// read on the caller's budget, its boundary and its certificate, and twice at most: a face asked for its
 /// plane first, which is none, is read again where its surface is asked for.
-struct Look<'a> {
-    body: &'a Brep,
+pub(crate) struct Look<'a> {
+    pub(crate) body: &'a Brep,
     rd: Reads<'a>,
     surfaces: BTreeMap<FaceId, Option<Surface>>,
     flats: BTreeMap<FaceId, Option<(Point3, Vec3)>>,
@@ -287,12 +287,32 @@ impl<'a> Look<'a> {
         }
     }
 
+    /// A look at `body` that reads nets where the operation `cx` promotes geometry.
+    pub(crate) const fn of(body: &'a Brep, cx: &Cx<'a>) -> Self {
+        Self::new(body, reads(cx))
+    }
+
+    /// A look that reads each net as the surface it is, whether or not the operation promotes geometry.
+    pub(crate) const fn of_nets(body: &'a Brep, stop: &'a Stop) -> Self {
+        let promotes = true;
+        Self::new(body, Reads { stop, promotes })
+    }
+
+    /// What ends the look.
+    pub(crate) const fn stop(&self) -> &'a Stop {
+        self.rd.stop
+    }
+
     /// The surface face `f` lies on ([`surface_within`]), a net read as any kind, on `budget`.
     ///
     /// # Errors
     ///
     /// Stopped or exhausted.
-    fn surface(&mut self, f: FaceId, budget: &mut Budget) -> Result<Option<Surface>, OffsetError> {
+    pub(crate) fn surface(
+        &mut self,
+        f: FaceId,
+        budget: &mut Budget,
+    ) -> Result<Option<Surface>, OffsetError> {
         if let Some(known) = self.surfaces.get(&f) {
             return Ok(known.clone());
         }
@@ -401,10 +421,10 @@ impl<'a> Look<'a> {
 
 /// What a look for one thing found. `Err(None)` says that it is not there, `Err(Some(_))` that the look
 /// was stopped or ran out, which says nothing of the body.
-type Found<T> = Result<T, Option<OffsetError>>;
+pub(crate) type Found<T> = Result<T, Option<OffsetError>>;
 
 /// `v`, or the answer that what is looked for is not there.
-fn some<T>(v: Option<T>) -> Found<T> {
+pub(crate) fn some<T>(v: Option<T>) -> Found<T> {
     v.ok_or(None)
 }
 
@@ -2040,7 +2060,8 @@ fn mouths_closed<K>(
 /// `body` with the holes filled that open on a round which follows the move of `asks` (module
 /// docs), or `None` where there is none.
 ///
-/// All of it is on `budget`: the look, the filling, the corners and the round's own answer each have
+/// What `look`, the one at `body`, reads of it is known to it after, for the routes the move is left to. All
+/// of it is on `budget`: the look, the filling, the corners and the round's own answer each have
 /// what those before them left, and the work of the filling is counted here and not in
 /// [`Filled::cut`]'s report.
 ///
@@ -2048,7 +2069,7 @@ fn mouths_closed<K>(
 ///
 /// [`HoleWhy::Fill`] where a hole does not fill; a stop and a spent budget.
 pub(crate) fn filled(
-    body: &Brep,
+    look: &mut Look<'_>,
     own: &OwnSurfaces,
     asks: &[(FaceId, Length)],
     offsetting: Offsetting<'_>,
@@ -2058,16 +2079,16 @@ pub(crate) fn filled(
     if !matches!(offsetting, Offsetting::Faces) {
         return Ok(None);
     }
+    let body = look.body;
     let asked: BTreeSet<FaceId> = asks.iter().map(|a| a.0).collect();
-    let mut look = Look::new(body, reads(cx));
-    let rounds = paid(cx, budget, |b| rounds(&mut look, asks, &asked, b))?;
-    let mut found = paid(cx, budget, |b| holes(&mut look, &asked, &rounds.opened, b))?;
+    let rounds = paid(cx, budget, |b| rounds(look, asks, &asked, b))?;
+    let mut found = paid(cx, budget, |b| holes(look, &asked, &rounds.opened, b))?;
     cx.stop.check().map_err(|_| OffsetError::Stopped)?;
     if !rounds.parted.is_empty() {
         found = paid(cx, budget, |b| {
             let mut kept = Vec::with_capacity(found.len());
             for h in found {
-                if !stands(&mut look, &h, &rounds.parted, b)? {
+                if !stands(look, &h, &rounds.parted, b)? {
                     kept.push(h);
                 }
             }
@@ -2143,7 +2164,7 @@ pub(crate) fn filled(
         return Ok(None);
     }
     // another body: the faces beside its rounds have lost the mouths they were read with
-    let mut look = Look::new(&cut.body, reads(cx));
+    let mut look = Look::of(&cut.body, cx);
     let far = paid(cx, budget, |b| travel(&mut look, &on, &stood, b))?;
     let past = far + holes.iter().map(|h| h.hole.half).fold(0.0, f64::max);
     Ok(Some(Filled {
@@ -2479,69 +2500,25 @@ mod tests {
             let made = holes(look, &BTreeSet::new(), &wall, &mut budget);
             (made.map(|h| h.len()), budget.used())
         };
-        let mut look = Look::new(
-            &b,
-            Reads {
-                stop: &stop,
-                promotes: true,
-            },
-        );
+        let mut look = Look::of_nets(&b, &stop);
         let (found, whole) = run(&mut look, u64::MAX);
         assert_eq!(found, Ok(2));
         let alone = of.iter().map(|&f| {
             let mut budget = Budget::unlimited();
-            let read = Look::new(
-                &b,
-                Reads {
-                    stop: &stop,
-                    promotes: true,
-                },
-            )
-            .surface(f, &mut budget)
-            .unwrap();
+            let read = Look::of_nets(&b, &stop).surface(f, &mut budget).unwrap();
             assert!(!matches!(read, None | Some(Surface::Nurbs(_))));
             budget.used()
         });
         assert_eq!(whole, alone.sum::<u64>());
         assert_eq!(run(&mut look, 0), (Ok(2), 0));
         for grant in 0..whole {
-            let (short, _) = run(
-                &mut Look::new(
-                    &b,
-                    Reads {
-                        stop: &stop,
-                        promotes: true,
-                    },
-                ),
-                grant,
-            );
+            let (short, _) = run(&mut Look::of_nets(&b, &stop), grant);
             assert_eq!(short, Err(OffsetError::Exhausted), "{grant} of {whole}");
         }
-        assert_eq!(
-            run(
-                &mut Look::new(
-                    &b,
-                    Reads {
-                        stop: &stop,
-                        promotes: true
-                    }
-                ),
-                whole
-            ),
-            (Ok(2), whole)
-        );
+        assert_eq!(run(&mut Look::of_nets(&b, &stop), whole), (Ok(2), whole));
         let stopped = Stop::new();
         stopped.set();
-        let halted = run(
-            &mut Look::new(
-                &b,
-                Reads {
-                    stop: &stopped,
-                    promotes: true,
-                },
-            ),
-            u64::MAX,
-        );
+        let halted = run(&mut Look::of_nets(&b, &stopped), u64::MAX);
         assert_eq!(halted, (Err(OffsetError::Stopped), 0));
     }
 
@@ -2784,17 +2761,18 @@ mod tests {
             let run = |grant: u64| {
                 let mut own = PlainCx::with_budget(grant);
                 let mut budget = Budget::new(grant);
+                let mut own = own.cx(&doc);
                 let made = filled(
-                    body,
+                    &mut Look::of(body, &own),
                     &OwnSurfaces::new(),
                     &asks,
                     Offsetting::Faces,
                     &mut budget,
-                    &mut own.cx(&doc),
+                    &mut own,
                 );
                 let told = made.map(|f| f.map(|f| f.cut.report));
                 let told = told.map(|r| r.map(|Report { work, .. }| work));
-                (told, budget.used(), own.charged())
+                (told, budget.used(), own.scratch.charged())
             };
             let (free, whole, noted) = run(1 << 40);
             assert_eq!(free, Ok(takes.then_some(0)));
