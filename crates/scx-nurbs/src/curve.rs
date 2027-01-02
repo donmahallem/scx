@@ -1180,32 +1180,17 @@ impl Elevation<'_> {
     /// [`ELEVATION_ERROR`] of the largest coordinate. Errs with [`MISSING_POINT`] for an
     /// index the plan's counts rule out.
     pub(crate) fn points<P: Control>(&self, pw: &[P]) -> Result<(Vec<P>, Vec<f64>)> {
-        let (points, knots, bound) = self.join(pw).ok_or(MISSING_POINT)?;
-        // NaN refuses.
-        if bound * (f64::EPSILON / 2.0) <= ELEVATION_ERROR {
-            Ok((points, knots))
-        } else {
-            Err(NurbsError::Unstable)
-        }
+        self.join(pw).ok_or(MISSING_POINT)?.stable()
     }
 
-    /// The points, the knots and the largest error bound, in units of the rounding of the
-    /// largest coordinate.
-    fn join<P: Control>(&self, pw: &[P]) -> Option<(Vec<P>, Vec<f64>, f64)> {
+    /// The elevated pieces, joined.
+    fn join<P: Control>(&self, pw: &[P]) -> Option<Joined<P>> {
         let up = self.knots;
         let (p, t) = (self.degree, self.times);
         let q = p + t;
         let m = up.len().checked_sub(1)?;
         let count = pw.len() + t * self.spans;
-        let mut out = Joined {
-            points: Vec::with_capacity(count + q),
-            knots: Vec::with_capacity(up.len() + t * (self.spans + 1)),
-            err: Vec::with_capacity(count + q),
-            steps: Vec::with_capacity(q),
-        };
-        // Each Bezier point starts at one rounding: the extraction and the matrix are convex
-        // sums, whose few roundings the removal's growth swamps (the bound is first order).
-        let start = 1.0;
+        let mut out = Joined::with_capacity(q, count + q, up.len() + t * (self.spans + 1));
         let mut bw: Vec<P> = pw.get(..=p)?.to_vec();
         let mut nw = vec![P::ZERO; p + 1];
         let mut dw = vec![P::ZERO; q + 1];
@@ -1245,23 +1230,7 @@ impl Elevation<'_> {
 
             // Elevate it, and join it to the curve so far.
             elevate_into(&bw, t, self.matrix, 0, &mut dw);
-            match joint {
-                None => {
-                    out.points.extend_from_slice(&dw);
-                    out.err.extend(core::iter::repeat_n(start, q + 1));
-                    out.knots.extend(core::iter::repeat_n(ua, q + 1));
-                }
-                Some(joined) => {
-                    // The pieces share the point at the joint.
-                    out.points.extend_from_slice(dw.get(1..)?);
-                    out.err.extend(core::iter::repeat_n(start, q));
-                    out.knots.extend(core::iter::repeat_n(ua, q));
-                    // The joint holds `q` copies of `ua`, one fewer after each removal.
-                    for removed in 0..p.saturating_sub(joined) {
-                        out.remove_last_knot(q, q - 1 - removed, ub)?;
-                    }
-                }
-            }
+            out.piece(&dw, ua, ub, joint.map(|joined| joined + t))?;
 
             // Set up the next piece.
             if b < m {
@@ -1275,11 +1244,10 @@ impl Elevation<'_> {
                 a = b;
                 b += 1;
             } else {
-                out.knots.extend(core::iter::repeat_n(ub, q + 1));
+                out.end(ub);
             }
         }
-        let bound = out.err.iter().fold(0.0_f64, |m, &x| m.max(x));
-        Some((out.points, out.knots, bound))
+        Some(out)
     }
 }
 
@@ -1296,11 +1264,13 @@ struct Step {
     backward_err: f64,
 }
 
-/// The elevated curve as it is built: its points, its knots so far, and for each point a
-/// first-order bound on its rounding error, in units of the rounding of the largest
-/// coordinate (every point of every stage is a convex combination of the control points,
-/// so none is larger).
-struct Joined<P> {
+/// A curve of degree `degree` as it is built from Bezier pieces, by an elevation or a product:
+/// its points, its knots so far, and for each point a first-order bound on its rounding error, in
+/// units of the rounding of the largest coordinate (every point of every stage is a convex
+/// combination of the control points, or of the products of two curves' control points, so none
+/// is larger than the largest of those).
+pub(crate) struct Joined<P> {
+    degree: usize,
     points: Vec<P>,
     knots: Vec<f64>,
     err: Vec<f64>,
@@ -1308,6 +1278,65 @@ struct Joined<P> {
 }
 
 impl<P: Control> Joined<P> {
+    /// No piece yet, with room for `points` points and `knots` knots.
+    pub(crate) fn with_capacity(degree: usize, points: usize, knots: usize) -> Self {
+        Self {
+            degree,
+            points: Vec::with_capacity(points),
+            knots: Vec::with_capacity(knots),
+            err: Vec::with_capacity(points),
+            steps: Vec::with_capacity(degree),
+        }
+    }
+
+    /// Adds the Bezier piece with the `degree + 1` points `piece` on `[from, to]`: the first one
+    /// for a `keep` of `None`, else joined to the piece that ends at `from`, whose knot there is
+    /// taken out until `keep` copies are left. `None` for a count that does not fit.
+    pub(crate) fn piece(
+        &mut self,
+        piece: &[P],
+        from: f64,
+        to: f64,
+        keep: Option<usize>,
+    ) -> Option<()> {
+        // Each Bezier point starts at one rounding: the extraction and the matrix are convex
+        // sums, whose few roundings the removal's growth swamps (the bound is first order).
+        let start = 1.0;
+        let q = self.degree;
+        let Some(keep) = keep else {
+            self.points.extend_from_slice(piece);
+            self.err.extend(core::iter::repeat_n(start, q + 1));
+            self.knots.extend(core::iter::repeat_n(from, q + 1));
+            return Some(());
+        };
+        // The pieces share the point at the joint.
+        self.points.extend_from_slice(piece.get(1..)?);
+        self.err.extend(core::iter::repeat_n(start, q));
+        self.knots.extend(core::iter::repeat_n(from, q));
+        // The joint holds `q` copies of `from`, one fewer after each removal.
+        for left in (keep..q).rev() {
+            self.remove_last_knot(q, left, to)?;
+        }
+        Some(())
+    }
+
+    /// Ends the curve at `to`, the last piece's end.
+    pub(crate) fn end(&mut self, to: f64) {
+        self.knots.extend(core::iter::repeat_n(to, self.degree + 1));
+    }
+
+    /// The points and knots; [`NurbsError::Unstable`] where a point's error bound passes
+    /// [`ELEVATION_ERROR`] of the largest coordinate.
+    pub(crate) fn stable(self) -> Result<(Vec<P>, Vec<f64>)> {
+        let bound = self.err.iter().fold(0.0_f64, |m, &x| m.max(x));
+        // NaN refuses.
+        if bound * (f64::EPSILON / 2.0) <= ELEVATION_ERROR {
+            Ok((self.points, self.knots))
+        } else {
+            Err(NurbsError::Unstable)
+        }
+    }
+
     /// Removes one copy of `u`, the last knot so far and one of its `s + 1` copies, from
     /// the degree-`q` spline, whose knots past those so far are all `right` (at least `q`
     /// of them).

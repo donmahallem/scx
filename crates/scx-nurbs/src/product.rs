@@ -20,9 +20,15 @@
 //! multiplied, and the knots between neighbouring products are removed down to the
 //! multiplicity the product keeps, `max(q + m_f, p + m_g)` (`m_f`, `m_g` the factors'
 //! multiplicities there, zero where a factor has no knot), with the pin's operation order on
-//! every coefficient.
+//! every coefficient up to that removal, which differs (below).
 //!
 //! Deviations from the pin:
+//! - The knots are removed as [`NurbsCurve::elevate`] removes them, not by A5.9's fixed middle,
+//!   which divides by a ratio near zero across a span many times shorter than its neighbours
+//!   (`7e20` off at degree 7 by 7, across a span `1e-12` as long as the one before). A product whose
+//!   rounding is not bounded within [`ELEVATION_ERROR`](scx_num::consts::ELEVATION_ERROR) is
+//!   [`NurbsError::Unstable`]. Where at most one copy of a knot is removed nothing is divided, and
+//!   the product is the pin's to the bit.
 //! - Nothing is changed in place. The pin rescales the knots of the operand with the shorter
 //!   domain onto the other's (so its callers see their input change); here the product is
 //!   over the longer domain (the curve's on a tie) and both inputs are left as they are.
@@ -49,7 +55,7 @@ use std::borrow::Cow;
 
 use crate::bezier::elevation_matrix;
 use crate::compatible::map_domain;
-use crate::curve::{MISSING_POINT, split_weights};
+use crate::curve::{Joined, MISSING_POINT, split_weights};
 use crate::point::{Control, Weighted};
 use crate::{CompatibleCurves, KnotVector, MAX_DEGREE, NurbsCurve, NurbsError, Result};
 
@@ -67,8 +73,11 @@ impl<const D: usize> NurbsCurve<D> {
     ///
     /// [`NurbsError::Rational`] for a rational `f`; [`NurbsError::Unclamped`] unless both
     /// knot vectors are clamped; [`NurbsError::Degree`] when `p + q` passes
-    /// [`MAX_DEGREE`]; [`NurbsError::PointNotFinite`] when a coefficient overflows; the
-    /// knot vector's errors when the domain mapping rounds two knots together.
+    /// [`MAX_DEGREE`]; [`NurbsError::PointNotFinite`] when a coefficient overflows;
+    /// [`NurbsError::Unstable`] when the bound of the rounding passes
+    /// [`ELEVATION_ERROR`](scx_num::consts::ELEVATION_ERROR) of the largest product of two
+    /// coefficients (high degrees); the knot vector's errors when the domain mapping rounds two
+    /// knots together.
     pub fn times(&self, f: &NurbsCurve<1>) -> Result<Self> {
         let (f, c) = prepared(f, self)?;
         if c.is_rational() {
@@ -380,30 +389,24 @@ fn multiply<P: Control, const D: usize>(
             why: "a product's factors differ in spans after the breakpoint union",
         });
     }
-    let nh = to(nsr)? * pq;
-    let mt = nh + pq + 1;
-    let len = |x: isize| usize::try_from(x + 1).map_err(|_| MISSING_POINT);
-    let mut h = vec![P::ZERO; len(nh)?];
-    let mut t = vec![0.0; len(mt)?];
+    let degree = pu + qu;
+    let mut out = Joined::with_capacity(degree, (nsr + 1) * degree + 1, (nsr + 1) * (degree + 1));
     let (mut fb, mut fnx) = (vec![0.0; pu + 1], vec![0.0; pu + 1]);
     let (mut gb, mut gn) = (vec![P::ZERO; qu + 1], vec![P::ZERO; qu + 1]);
-    let mut fg = vec![P::ZERO; pu + qu + 1];
+    let mut fg = vec![P::ZERO; degree + 1];
     let (mut alfr, mut omar) = (vec![0.0; pu + 1], vec![0.0; pu + 1]);
     let (mut alfs, mut omas) = (vec![0.0; qu + 1], vec![0.0; qu + 1]);
     let pm = elevation_matrix(pu, qu)?;
 
     let (mut ar, mut br, mut as_, mut bs) = (p, p + 1, q, q + 1);
-    let (mut find, mut kind, mut rem): (isize, isize, isize) = (1, pq + 1, -1);
-    for i in 0..=pq {
-        put(&mut t, i, at(sk, as_)?)?;
-    }
+    // The copies kept of the knot between this product and the last, none before the first.
+    let mut keep = None;
     for i in 0..=p {
         put(&mut fb, i, at(&f, i)?)?;
     }
     for j in 0..=q {
         put(&mut gb, j, at(&g, j)?)?;
     }
-    put(&mut h, 0, scale(at(&g, 0)?, at(&f, 0)?))?;
 
     // Extract the next pair of Bezier pieces, multiply them, and remove the knot between
     // this product and the last.
@@ -437,9 +440,7 @@ fn multiply<P: Control, const D: usize>(
         } else {
             (q + mir).max(p + mis)
         };
-        let (rr, rs, tt) = (p - mlr, q - mls, pq - mi);
-        let lbz = if rem > 0 { (rem + 2) / 2 } else { 1 };
-        let rbz = if tt > 0 { pq - (tt + 1) / 2 } else { pq };
+        let (rr, rs) = (p - mlr, q - mls);
 
         if rr > 0 {
             let num = at(rk, br)? - at(rk, ar)?;
@@ -487,8 +488,8 @@ fn multiply<P: Control, const D: usize>(
             }
         }
 
-        // The product of the two Bezier pieces, from `lbz` on.
-        for i in lbz..=pq {
+        // The product of the two Bezier pieces, joined to the last one as an elevation's are.
+        for i in 0..=pq {
             let row = usize::try_from(i)
                 .ok()
                 .and_then(|i| pm.get(i))
@@ -500,52 +501,8 @@ fn multiply<P: Control, const D: usize>(
             put(&mut fg, i, c)?;
         }
 
-        // Remove the knot between the last product and this one.
-        if rem > 1 {
-            let mut first = kind - 2;
-            let (sb, sa) = (at(sk, bs)?, at(sk, as_)?);
-            let den = sb - sa;
-            let bet = (sb - at(&t, kind - 1)?) / den;
-            let omb = 1.0 - bet;
-            for (k, last) in (1..rem).zip(kind..) {
-                let (mut i, mut j) = (first, last);
-                let mut l = j - kind + 1;
-                while j - i > k {
-                    if i < find {
-                        let ti = at(&t, i)?;
-                        let alf = (sb - ti) / (sa - ti);
-                        let v = P::combine(alf, at(&h, i)?, 1.0 - alf, at(&h, i - 1)?);
-                        put(&mut h, i, v)?;
-                    }
-                    if j >= lbz {
-                        let v = if j - k <= kind - pq + rem {
-                            let gam = (sb - at(&t, j - k)?) / den;
-                            P::combine(gam, at(&fg, l)?, 1.0 - gam, at(&fg, l + 1)?)
-                        } else {
-                            P::combine(bet, at(&fg, l)?, omb, at(&fg, l + 1)?)
-                        };
-                        put(&mut fg, l, v)?;
-                    }
-                    i += 1;
-                    j -= 1;
-                    l -= 1;
-                }
-                first -= 1;
-            }
-        }
-
-        // The knots and coefficients this pass settles.
-        if ar != p && as_ != q {
-            let sa = at(sk, as_)?;
-            for _ in 0..pq - rem {
-                put(&mut t, kind, sa)?;
-                kind += 1;
-            }
-        }
-        for i in lbz..=rbz {
-            put(&mut h, find, at(&fg, i)?)?;
-            find += 1;
-        }
+        let (sa, sb) = (at(sk, as_)?, at(sk, bs)?);
+        out.piece(&fg, sa, sb, keep).ok_or(MISSING_POINT)?;
 
         if br < mr && bs < ms {
             for i in 0..rr {
@@ -562,24 +519,14 @@ fn multiply<P: Control, const D: usize>(
             }
             ar = br;
             br += 1;
-            rem = pq - mi;
+            keep = Some(usize::try_from(mi).map_err(|_| MISSING_POINT)?);
             as_ = bs;
             bs += 1;
         } else {
-            let sb = at(sk, bs)?;
-            for _ in 0..=pq {
-                put(&mut t, kind, sb)?;
-                kind += 1;
-            }
+            out.end(sb);
         }
     }
 
-    let (n, m) = if find < nh + 1 {
-        (find - 1, kind - 1)
-    } else {
-        (nh, mt)
-    };
-    h.truncate(len(n)?);
-    t.truncate(len(m)?);
-    Ok((KnotVector::new(pu + qu, t)?, h))
+    let (h, t) = out.stable()?;
+    Ok((KnotVector::new(degree, t)?, h))
 }

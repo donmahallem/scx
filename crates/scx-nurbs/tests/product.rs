@@ -195,6 +195,86 @@ fn a_product_with_a_rational_curve() {
     }
 }
 
+/// A curve of degree `p` on `[0, 2]` with the simple interior knots `inner`, its coefficients
+/// and weights (positive) from a fixed sequence.
+fn wavy<const D: usize>(p: usize, inner: &[f64], weights: bool) -> NurbsCurve<D> {
+    let knots = [&vec![0.0; p + 1], inner, &vec![2.0; p + 1]].concat();
+    let kv = KnotVector::new(p, knots).unwrap();
+    let n = kv.point_count();
+    let at = |i: usize| (i * 7919 % 97) as f64 / 97.0;
+    let points = (0..n)
+        .map(|i| core::array::from_fn(|k| 1.0 + at(3 * i + k + 1)))
+        .collect();
+    let weights = weights.then(|| (0..n).map(|i| 0.5 + at(5 * i + 2)).collect());
+    NurbsCurve::new(kv, points, weights).unwrap()
+}
+
+/// A span far shorter than its neighbours, in both factors or in one of them: the products and
+/// the sums built of them are the curves' own at every parameter. Solved to a fixed middle, the
+/// removal of the knots was up to `1e21` off on such curves.
+#[test]
+fn a_product_across_a_very_short_span_evaluates_to_the_product() {
+    for (p, q) in [(3, 3), (5, 5), (3, 7), (7, 3), (7, 7), (9, 9)] {
+        for ratio in [1e-3, 1e-6, 1e-9, 1e-12] {
+            let all = [0.5, 0.5 + 0.5 * ratio, 1.25];
+            for (fi, ci) in [
+                (&all[..], &all[..]),
+                (&all[..], &[][..]),
+                (&[][..], &all[..]),
+                (&all[..1], &all[1..]),
+            ] {
+                let f = wavy::<1>(p, fi, false);
+                let (plain, c) = (wavy::<2>(q, ci, false), wavy::<2>(q, ci, true));
+                let other = wavy::<2>(p, fi, true);
+                let products = [plain.times(&f), c.times(&f), c.reweighted(&f)];
+                let [fp, fc, same] = products.map(Result::unwrap);
+                let (sum, less) = (other.sum(&c).unwrap(), other.difference(&c).unwrap());
+                let steps = |a: f64, b: f64| (0..=8).map(move |k| a + (b - a) * f64::from(k) / 8.0);
+                for u in [
+                    (0.0, all[0]),
+                    (all[0], all[1]),
+                    (all[1], all[2]),
+                    (all[2], 2.0),
+                ]
+                .into_iter()
+                .flat_map(|(a, b)| steps(a, b))
+                {
+                    let at = |c: &NurbsCurve<2>| c.point(u, Approach::Below).unwrap();
+                    let (s, a, b, o) = (at1(&f, u), at(&plain), at(&c), at(&other));
+                    for i in 0..2 {
+                        for (got, want) in [
+                            (at(&fp)[i], s * a[i]),
+                            (at(&fc)[i], s * b[i]),
+                            (at(&same)[i], b[i]),
+                            (at(&sum)[i], o[i] + b[i]),
+                            (at(&less)[i], o[i] - b[i]),
+                        ] {
+                            let off = (got - want).abs();
+                            assert!(off < 1e-13, "{p} by {q}, {ratio:e}, u={u}: {off:e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// At a high degree with many even knots no removal keeps the product: it is refused by name
+/// (it was up to `1e4` off), and answered where the other factor has the knots.
+#[test]
+fn a_product_whose_rounding_has_no_bound_is_refused() {
+    let even: Vec<f64> = (1..16).map(|i| f64::from(i) / 8.0).collect();
+    let (high, low) = (wavy::<1>(26, &even, false), wavy::<1>(5, &[], false));
+    assert_eq!(low.times(&high), Err(NurbsError::Unstable));
+    assert_eq!(high.times(&low), Err(NurbsError::Unstable));
+    let (high, low) = (wavy::<1>(26, &[], false), wavy::<1>(5, &even, false));
+    let h = low.times(&high).unwrap();
+    for k in 0..=40 {
+        let u = f64::from(k) / 20.0;
+        assert!((at1(&h, u) - at1(&low, u) * at1(&high, u)).abs() < 1e-13);
+    }
+}
+
 /// A rational factor and unclamped knots are refused.
 #[test]
 fn a_product_refuses_a_rational_factor_and_unclamped_knots() {
