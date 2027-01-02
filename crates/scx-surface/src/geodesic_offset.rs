@@ -913,20 +913,52 @@ impl Shoot<'_> {
         inside.then_some(at)
     }
 
-    /// Whether an offset's geodesic may end at `uv`, taken into the box ([`Shoot::inside`]), where
-    /// the surface's derivatives are `d`: no farther past a side than [`Shoot::past`] says, the
-    /// length square to the side as [`Shoot::leaving`] measures it.
-    fn may_end(&self, uv: Point2, d: &Derivs) -> bool {
+    /// Whether an offset's geodesic may end at `uv`, taken into the box ([`Shoot::inside`]): no
+    /// farther past a side than [`Shoot::past`] says. Settled, the surface is proved to run no
+    /// farther than that from `uv` back to the side ([`Shoot::runs_to`]): to the side's point at the
+    /// same other parameter, or on a sheet slanted to the side to the one square to it. The speed
+    /// across the side at `uv` alone does not tell: it may fall to nothing on the way out.
+    // perf: a point, a jet and up to four enclosures more, only for an end outside the box.
+    fn may_end(&self, uv: Point2) -> bool {
         if self.past == PastSide::Read {
             return true;
         }
-        let area = d.su.cross(d.sv).length();
-        let held = |x: f64, side: Extent1d, period: f64, along: Vec3| {
-            let out = (side.min() - x).max(x - side.max());
-            period > 0.0 || out <= 0.0 || out * area / along.length() <= self.settle
+        let (u, v) = (self.domain.x_interval(), self.domain.y_interval());
+        // a seam is no side
+        let held = |x: f64, side: Extent1d, period: f64| {
+            if period > 0.0 { x } else { side.clamp_value(x) }
         };
-        held(uv.x, self.domain.x_interval(), self.periods.0, d.sv)
-            && held(uv.y, self.domain.y_interval(), self.periods.1, d.su)
+        let in_box =
+            |p: Point2| Point2::new(held(p.x, u, self.periods.0), held(p.y, v, self.periods.1));
+        let at = in_box(uv);
+        if at == uv || self.runs_to(uv, at) {
+            return true;
+        }
+        let jet = self.surface.jet::<1>(at, [Approach::Above; 2]);
+        let out = self.surface.point(uv) - self.surface.point(at);
+        let along = |i: usize, j: usize| {
+            (jet.get(i, j).map(|d| out.dot(d) / d.dot(d)))
+                .filter(|x| x.is_finite())
+                .unwrap_or(0.0)
+        };
+        // past both, the nearest is taken to be the corner
+        let square = match (at.x == uv.x, at.y == uv.y) {
+            (true, false) => Point2::new(at.x + along(1, 0), at.y),
+            (false, true) => Point2::new(at.x, at.y + along(0, 1)),
+            _ => return false,
+        };
+        self.runs_to(uv, in_box(square))
+    }
+
+    /// Whether the surface is proved to run no farther than the settling distance from `from` to
+    /// `to`: the straight way between them by the partials over the box it crosses
+    /// ([`Surface::displacement`]), or all of the surface over that box lies in one no longer
+    /// across (a procedural surface, whose partials that does not read).
+    fn runs_to(&self, from: Point2, to: Point2) -> bool {
+        let surface = self.surface.exact();
+        let over = || surface.box_over(Extent2d::hull([from, to])?);
+        (surface.displacement(from, to)).is_some_and(|far| far <= self.settle)
+            || over().is_some_and(|b| b.size().length() <= self.settle)
     }
 
     /// Whether the geodesics stop where they leave the box, across a side that is not a
@@ -1540,7 +1572,7 @@ impl Shoot<'_> {
             let d = self.derivs(end, (-a, -b))?;
             let next = d.p;
             if next.distance(last) <= self.settle {
-                if !self.may_end(end, &d) {
+                if !self.may_end(end) {
                     return Err(GeodesicOffsetError::LeavesSurface);
                 }
                 let n: Vec3 =
