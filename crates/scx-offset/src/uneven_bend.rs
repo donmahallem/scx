@@ -221,7 +221,6 @@ pub(crate) fn thickened(
         made = joined(made, next, budget, nested, cx).map_err(|e| at_corner(e, first))?;
     }
     say_inside(body, &sides, reach, &mut made, budget, cx.stop)?;
-    made.report = made.report.plus_work(budget.used().saturating_sub(*nested));
     made.settle(cx.scratch, mark);
     Ok(made)
 }

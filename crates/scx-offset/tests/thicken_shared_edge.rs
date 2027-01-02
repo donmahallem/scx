@@ -582,9 +582,9 @@ fn a_fan_of_many_sheets_ends_with_its_grant() {
     }
 }
 
-/// What a thicken is charged is the first limit that is enough: there the body is the one made without a
-/// limit, and with a unit less the thicken is out of budget. So it is for a sheet taken apart, whose unions
-/// draw on the same budget, as for one that is not.
+/// What a thicken reports is what it charged, and the first limit that is enough: there the body is the one
+/// made without a limit, and with a unit less the thicken is out of budget. So it is for a sheet taken apart,
+/// whose unions draw on the same budget, as for one that is not.
 #[test]
 fn the_work_charged_is_the_first_limit_that_is_enough() {
     let y = [0.0, 30.0, 0.0];
@@ -610,6 +610,7 @@ fn the_work_charged_is_the_first_limit_that_is_enough() {
         let on = |limit: u64| {
             let (made, charged) = granted(&sheet, both(1.0), limit);
             let said = made.map(|Done { body, report, .. }| {
+                assert_eq!(report.work, charged, "{name} on {limit}");
                 (body.faces().len(), vol(&body).to_bits(), report.warnings)
             });
             (said, charged)

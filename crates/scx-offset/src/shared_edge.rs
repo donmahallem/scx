@@ -186,7 +186,6 @@ pub(crate) fn thickened(
     }
     let mut made = made.ok_or_else(defect)?;
     say_inside(body, &split, reach, &mut made, budget, cx.stop)?;
-    made.report = made.report.plus_work(budget.used().saturating_sub(*nested));
     made.settle(cx.scratch, mark);
     Ok(made)
 }
