@@ -79,7 +79,7 @@ use scx_planar::{LoopId, PlanarError, Segment, SegmentRef, touching_pairs};
 use scx_ssi::SsiError;
 use scx_surface::{Procedural, SideMargins, Surface};
 
-use crate::bend_holes::Look;
+use crate::bend_holes::{Look, paid};
 use crate::breakthrough::Read;
 use crate::error::{
     KindWhy, NetWhy, OffsetError, OffsetFacesError, OffsetSurfaceError, OffsetUnsupported,
@@ -1190,6 +1190,7 @@ fn joined_whole(
 }
 
 /// [`Join::Extend`] of `asks` with no lens in the way, a feature that stands over a moved round off first.
+/// A refusal notes what was spent.
 fn extended_or_standing(
     look: &mut Look<'_>,
     own: &OwnSurfaces,
@@ -1197,11 +1198,32 @@ fn extended_or_standing(
     offsetting: Offsetting<'_>,
     cx: &mut Cx<'_>,
 ) -> Result<Gated, OffsetError> {
+    let mut budget = cx.budget();
+    let made = extended_whole(look, own, asks, offsetting, &mut budget, cx);
+    made.inspect_err(|_| cx.scratch.note_unreported(budget.used()))
+}
+
+/// [`extended_or_standing`] on `budget`, which a refusal has yet to note. What is read of the body for what
+/// stands on a moved plane is known to the look for its plain holes.
+fn extended_whole(
+    look: &mut Look<'_>,
+    own: &OwnSurfaces,
+    asks: &[(FaceId, Length)],
+    offsetting: Offsetting<'_>,
+    budget: &mut Budget,
+    cx: &mut Cx<'_>,
+) -> Result<Gated, OffsetError> {
     let body = look.body;
+    // The plain holes are read on nets where no geometry is promoted too.
+    let mut nets = Look::of_nets(body, look.stop());
+    let look = if cx.promotes() { look } else { &mut nets };
     // A feature standing on a moved plane over a round on it comes off, the plane moves
     // with its round following, and the feature goes back on, its underside moved with
     // the plane (the pin's #22810, `crate::standing`).
-    match crate::standing::over_moved_round(body, asks, cx)? {
+    let over = paid(cx, budget, |b| {
+        crate::standing::over_moved_round(look, asks, b)
+    })?;
+    let step = |cx: &mut Cx<'_>| match over {
         Some((round, on, d)) => {
             let refuse = || crate::standing::refused(round);
             let extend = |b: &Brep, cx: &mut Cx<'_>| {
@@ -1211,13 +1233,14 @@ fn extended_or_standing(
                 .map(Gated::unpassed)
                 .ok_or_else(refuse)
         }
-        None => {
-            // the plain holes are read on nets where no geometry is promoted too
-            let mut nets = Look::of_nets(body, look.stop());
-            let look = if cx.promotes() { look } else { &mut nets };
-            extended_or_without_holes(look, own, asks, offsetting, cx)
-        }
+        None => extended_or_without_holes(look, own, asks, offsetting, cx),
+    };
+    if budget.used() == 0 {
+        return step(cx);
     }
+    let Gated { done, passed } = counted(budget, cx, step, |g| Some(&g.done.report))??;
+    let done = settled(done, budget)?;
+    Ok(Gated { done, passed })
 }
 
 /// [`crate::blends::extended`]. A move that refuses with a plain hole opening on a moved plane is made

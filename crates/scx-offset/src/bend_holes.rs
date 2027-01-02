@@ -267,14 +267,16 @@ fn begun<T, E, K>(
     counted(budget, cx, op, report)
 }
 
-/// The surfaces and planes the look reads, each answer kept, however many walls lead to a face. A net is
-/// read on the caller's budget, its boundary and its certificate, and twice at most: a face asked for its
-/// plane first, which is none, is read again where its surface is asked for.
+/// The surfaces and planes the look reads and the edges it asks for a tangency, each answer kept, however
+/// many walls lead to a face. A net is read on the caller's budget, its boundary and its certificate, and
+/// twice at most: a face asked for its plane first, which is none, is read again where its surface is asked
+/// for.
 pub(crate) struct Look<'a> {
     pub(crate) body: &'a Brep,
     rd: Reads<'a>,
     surfaces: BTreeMap<FaceId, Option<Surface>>,
     flats: BTreeMap<FaceId, Option<(Point3, Vec3)>>,
+    tangent: BTreeMap<EdgeId, bool>,
 }
 
 impl<'a> Look<'a> {
@@ -284,6 +286,7 @@ impl<'a> Look<'a> {
             rd,
             surfaces: BTreeMap::new(),
             flats: BTreeMap::new(),
+            tangent: BTreeMap::new(),
         }
     }
 
@@ -395,6 +398,24 @@ impl<'a> Look<'a> {
             _ => None,
         };
         self.flats.insert(f, made);
+        Ok(made)
+    }
+
+    /// Whether the faces across `edge` are tangent all along it ([`tangent_within`]), on `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Stopped or exhausted.
+    pub(crate) fn tangent(
+        &mut self,
+        edge: EdgeId,
+        budget: &mut Budget,
+    ) -> Result<bool, OffsetError> {
+        if let Some(&known) = self.tangent.get(&edge) {
+            return Ok(known);
+        }
+        let made = tangent_within(self.body, edge, budget, self.rd.stop)?;
+        self.tangent.insert(edge, made);
         Ok(made)
     }
 
@@ -1243,7 +1264,6 @@ fn rounds(
     budget: &mut Budget,
 ) -> Result<Rounds, OffsetError> {
     let (body, rd) = (look.body, look.rd);
-    let tangent = |e: EdgeId, budget: &mut Budget| tangent_within(body, e, budget, rd.stop);
     let mut out = Rounds::default();
     for &(f, _) in asks {
         let Some(face) = body.face(f) else { continue };
@@ -1261,7 +1281,7 @@ fn rounds(
             else {
                 continue;
             };
-            if touches(body, round, &own, (p, n)) && !tangent(e, budget)? {
+            if touches(body, round, &own, (p, n)) && !look.tangent(e, budget)? {
                 let beyond = past_walls(look, round, budget)?;
                 let strips = other_strips(look, round, &own, &beyond, budget)?;
                 out.beside.insert(g);
@@ -1314,7 +1334,7 @@ fn rounds(
             found.retain(|h| !asked.contains(h));
             if !found.is_empty()
                 && body.edge(e).is_some_and(|e| e.fins().count() == 2)
-                && tangent(e, budget)?
+                && look.tangent(e, budget)?
             {
                 out.beside.insert(g);
                 out.opened.extend(found);

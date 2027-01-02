@@ -49,7 +49,7 @@ use crate::error::OffsetError;
 use crate::join::Offset;
 use crate::read_nets::OwnSurfaces;
 use crate::shell::solid_boolean;
-use crate::standing::{beside, tangent};
+use crate::standing::beside;
 
 /// A plain hole, as found before it is filled: its faces, and the cylinder that drills it
 /// again.
@@ -134,14 +134,23 @@ fn plane(body: &Brep, f: FaceId) -> Option<(Point3, Vec3)> {
 
 /// The faces a hole may open on beside `moved`: the moved face and the faces across its
 /// manifold tangent edges (its rounds).
-fn mouth_of(body: &Brep, moved: FaceId, cx: &mut Cx<'_>) -> Result<Vec<FaceId>, OffsetError> {
+///
+/// # Errors
+///
+/// Stopped or exhausted.
+fn mouth_of(
+    look: &mut Look<'_>,
+    moved: FaceId,
+    budget: &mut Budget,
+) -> Result<Vec<FaceId>, OffsetError> {
+    let body = look.body;
     let mut mouth = vec![moved];
     let Some(face) = body.face(moved) else {
         return Ok(mouth);
     };
     for (edge, g) in beside(face) {
         let manifold = body.edge(edge).is_some_and(|e| e.fins().count() == 2);
-        if manifold && !mouth.contains(&g) && tangent(body, edge, cx)? {
+        if manifold && !mouth.contains(&g) && look.tangent(edge, budget)? {
             mouth.push(g);
         }
     }
@@ -233,8 +242,8 @@ fn hole_from(
 
 /// The plain holes opening on the asked planes of `asks` or on their rounds, each once.
 ///
-/// **Cost.** On `budget`, the nets among the faces beside those and among the walls they lead to, each once
-/// and none that `look` has read before.
+/// **Cost.** On `budget`, the proofs of tangency along the planes' edges, and the nets among the faces
+/// beside those and among the walls they lead to: each once, and nothing that `look` has read before.
 ///
 /// # Errors
 ///
@@ -243,13 +252,12 @@ fn plain_holes(
     look: &mut Look<'_>,
     asks: &[(FaceId, Length)],
     budget: &mut Budget,
-    cx: &mut Cx<'_>,
 ) -> Result<Vec<Hole>, OffsetError> {
     let body = look.body;
     let mut holes: Vec<Hole> = Vec::new();
     for &(f, d) in asks {
         let Some(on) = plane(body, f) else { continue };
-        let mouth = mouth_of(body, f, cx)?;
+        let mouth = mouth_of(look, f, budget)?;
         for &m in &mouth {
             let Some(face) = body.face(m) else { continue };
             for (_, g) in beside(face) {
@@ -331,10 +339,10 @@ pub(crate) fn without_holes(
     let mut holes = |on: &Brep, asks: &[(FaceId, Length)], cx: &mut Cx<'_>| {
         let before = budget.used();
         let found = if core::ptr::eq(on, body) {
-            plain_holes(look, asks, &mut budget, cx)
+            plain_holes(look, asks, &mut budget)
         } else {
             // the blends are off: other faces, on another body
-            plain_holes(&mut Look::of_nets(on, cx.stop), asks, &mut budget, cx)
+            plain_holes(&mut Look::of_nets(on, cx.stop), asks, &mut budget)
         };
         cx.scratch.note_unreported(budget.used() - before);
         found
@@ -436,8 +444,8 @@ mod tests {
         assert!(retried(&OffsetError::Reblend(InsertError::OtherDocument)));
     }
 
-    /// A hole whose wall is a net, in the top of a block: the net is read once, and not again when the holes
-    /// are filled on the same body. Each limit short of that is spent, and is no hole that isn't there; a
+    /// A hole whose wall is a net, in the top of a block: the net is read once and each of the top's edges
+    /// asked once whether it is tangent, and nothing again when the holes are filled on the same body. Each limit short of that is spent, and is no hole that isn't there; a
     /// stop is a stop.
     #[test]
     fn a_plain_hole_s_net_is_read_once_on_the_budget() {
@@ -459,9 +467,9 @@ mod tests {
         let b = scx_bodyq::nurbs_twin_of(&holed.body, &[wall]).unwrap().body;
         let asks = [(top, Length::from_mm(1.0))];
         let stop = Stop::new();
-        let mut run = |look: &mut Look<'_>, grant: u64| {
+        let run = |look: &mut Look<'_>, grant: u64| {
             let mut budget = Budget::new(grant);
-            let made = plain_holes(look, &asks, &mut budget, &mut cx);
+            let made = plain_holes(look, &asks, &mut budget);
             (made.map(|h| h.len()), budget.used())
         };
         let mut look = Look::of_nets(&b, &stop);
@@ -470,6 +478,10 @@ mod tests {
         let alone = &mut Budget::unlimited();
         let read = Look::of_nets(&b, &stop).surface(wall, alone).unwrap();
         assert!(matches!(read, Some(Surface::Cylinder(_))), "{read:?}");
+        // the rim and the four sides of the top
+        for (edge, _) in beside(b.face(top).unwrap()) {
+            crate::standing::tangent_within(&b, edge, alone, &stop).unwrap();
+        }
         assert_eq!(whole, alone.used());
         assert_eq!(run(&mut look, 0), (Ok(1), 0));
         for grant in 0..whole {
