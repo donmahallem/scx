@@ -1678,6 +1678,8 @@ mod tests {
             (tiny(1040), 1e-11, 1e-10),
             (tiny(1060), 1e-5, 2e-4),
             (tiny(1070), 1e-2, 1.0),
+            (0.7 * tiny(-1020), 0.0, 1e-14),
+            (1.1 * tiny(-1020), 0.0, 1e-14),
         ] {
             let curve = NurbsCurve::new(knots(), points.clone(), Some(vec![w; 4])).unwrap();
             let (twin, gap) = curve.as_polynomial().unwrap();
@@ -1696,7 +1698,30 @@ mod tests {
                 .fold(0.0, f64::max);
             assert!(least <= off && off <= gap + 1e-14, "{w:e}: {off:e} {gap:e}");
             assert!(0.0 < gap && gap <= most, "{w:e}: {gap:e}");
+            // at the domain's ends the curve is the product over the weight, and the twin the point:
+            // the exact distance there, times the weight and squared, is under the gap's
+            let exact = scx_num::expansion::Expansion::of;
+            let stored = curve.weighted_points().unwrap();
+            for (q, p) in [(stored[0], points[0]), (stored[3], points[3])] {
+                let square = q.iter().zip(&p).fold(exact(0.0), |s, (&q, &p)| {
+                    let d = exact(q).sub(&exact(w).mul(&exact(p)));
+                    s.add(&d.mul(&d))
+                });
+                let g = exact(gap).mul(&exact(w));
+                assert!(g.mul(&g).sub(&square).sign() >= 0, "{w:e}: {gap:e}");
+            }
         }
+        // near the greatest weight the points have to be small enough: a product that is not finite
+        // makes no curve
+        let huge = NurbsCurve::new(
+            knots(),
+            points.iter().map(|p| p.map(|x| 2.0 * x)).collect(),
+            Some(vec![tiny(-1020); 4]),
+        );
+        assert!(
+            matches!(huge, Err(NurbsError::PointNotFinite { .. })),
+            "{huge:?}"
+        );
     }
 
     fn close(got: &[f64; 3], want: &[f64; 3], tol: f64) -> bool {
