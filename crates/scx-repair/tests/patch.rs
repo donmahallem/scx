@@ -363,10 +363,24 @@ fn work_that_runs_out_is_never_a_fault_of_the_hole() {
     let within = Length::from_mm(1.2e-4);
     let flat = raised_square(&d, 0.);
     let rim = open_edges(&flat);
-    let asks: [Ask<'_>; 3] = [
+    // a rim off every plane: a crowned height field, and through a point the general fill
+    let bent = net_square(&d, &[(0, 2.), (8, 2.)]);
+    let bent_rim = open_edges(&bent);
+    let above = [Point3::new(10., 10., 3.)];
+    let crowned = |cx: &mut Cx<'_>| patch_loop(&bent, &bent_rim, Continuity::G0, &[], 0.25, cx);
+    let through = |cx: &mut Cx<'_>| patch_loop(&bent, &bent_rim, Continuity::G0, &above, 0., cx);
+    for (made, fill) in [
+        (with_cx(&d, crowned), Fill::Matched),
+        (with_cx(&d, through), Fill::Iso),
+    ] {
+        assert_eq!(made.unwrap().holes[0].fill, fill);
+    }
+    let asks: [Ask<'_>; 5] = [
         Box::new(|cx| patch_holes(&b, OnItemFailure::Stop, cx)),
         Box::new(|cx| patch_on_face(&near, &near_open, &solid, corner, within, cx)),
         Box::new(|cx| patch_loop(&flat, &rim, Continuity::G0, &[], 0., cx)),
+        Box::new(crowned),
+        Box::new(through),
     ];
     for (i, ask) in asks.iter().enumerate() {
         let at = |limit: u64| {
@@ -639,6 +653,11 @@ fn patching_the_inner_square_keeps_the_surrounding_face() {
 
 /// The same square as a biquadratic, with only the middle control point lifted.
 fn raised_square(d: &Document, lift: f64) -> Brep {
+    net_square(d, &[(4, lift)])
+}
+
+/// The square of side 20 as a biquadratic net, its control points `lifted` by so much each.
+fn net_square(d: &Document, lifted: &[(usize, f64)]) -> Brep {
     use scx_nurbs::KnotVector;
     use scx_nurbs_surface::{Net, NurbsSurface};
     let knots = KnotVector::new(2, vec![0., 0., 0., 1., 1., 1.]).unwrap();
@@ -648,7 +667,9 @@ fn raised_square(d: &Document, lift: f64) -> Brep {
             points.push([x, y, 0.]);
         }
     }
-    points[4][2] = lift;
+    for &(k, lift) in lifted {
+        points[k][2] = lift;
+    }
     let net = Net::new(3, 3, points).unwrap();
     let surface = NurbsSurface::new(knots.clone(), knots, net, None).unwrap();
     with_cx(d, |cx| scx_make::nurbs_sheet(surface, None, cx))
