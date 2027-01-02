@@ -4249,7 +4249,7 @@ Neither answer is wrong, or the two were not asked the same thing.
 - Input: a bar 3 x 5 x 20 between two end blocks 3 x 8 x 4, a lip 0.25 wide and 2.4 high along its foot, the side above the lip leaning by the slope `s`; that side open, wall 0.4.
 - Truth: the side wall is 0.4 thick up to where the side ends: the lip's top, and beside the opening the end blocks' sides. There the cavity ends in a ledge from the wall to the opening. For `s` 0 the volume is 178.832, by hand.
 - solidcore (pin 0b976da3bc, run at 0.001, 0.05 and 0.066): `FaceCloses`, the largest wall 0.25 / (1 + s). Its rule (#37840) reads the same at no lean, which was not run. By the source its later #41960 builds the whole wall where the opening is parallel to the side; that was not run either.
-- scx: 178.832 at no lean. Up to 0.9.0 it gave 177.32 there, the wall only as thick as the lip, with `ThinBesideOpening` (row PF13047). With a lean of up to 0.0682, either way, this bar is refused as solidcore refuses it, for the ledges of the lip and of both end blocks meet; up to 0.9.0 it had the thin wall and the warning. From about 0.104 on both end the wall on the opening. A step whose open riser leans is refused the same way; a leaning rib that stands inside its base is built.
+- scx: 178.832 at no lean. Up to 0.9.0 it gave 177.32 there, the wall only as thick as the lip, with `ThinBesideOpening` (row PF13047). With a lean of up to 0.0682, either way, the wall is whole too (row PF14065), and so it is over a step whose open riser leans; 0.10.0 and 0.11.0 refused both as solidcore refuses the bar, and up to 0.9.0 they had the thin wall. From about 0.104 on both kernels end the wall on the opening.
 - Evidence: `crates/scx-offset/tests/lip_under_lean.rs`, `crates/scx-offset/tests/ledge_wall.rs`.
 - Seen: pin 0b976da3bc.
 
@@ -11371,3 +11371,21 @@ Evidence: scx-blend tests/quadric_ball.rs `the_knife_edge_plate_s_corner_is_a_ba
 - solidcore (pin ad0b97bd24, run): 181.25 and 77.793166. The wedge under the slot's floor is left, 2.25 and 0.478. The same with the post from 2.6, with one 0.4 high from 2, and with one that stands 2 over the block's top.
 - scx: 183.5 and 78.271284, proved and sampled, Full clean. Until #3597 it gave solidcore's body.
 - Row: PF13794. Evidence: scx-blend `tests/slot_with_post.rs`.
+
+### `slot-with-two-lengths-or-a-step-ends-the-blend-at-its-walls`
+
+- Input: a block 60 x 30 x 20 with a slot 2 wide and 1 deep across an edge. (a) Both pieces of the edge get a chamfer of 2.5 along the top and 1.5 down the front, or 1.5 and 2.5. (b) A chamfer of 2.5, or a round of 2.5, where the slot goes down farther in front: 10 as far as 2.6 behind the edge, with a round nose of radius 0.6 that stands out of that step, its top level with the slot's floor and its middle 2.0 or 2.05 behind the edge; 10 as far as 0.5 or 1.0; or 1.5 as far as 0.3.
+- Truth: (a) 112.5 less what the slot has taken of it, 2.5 x (2 - 2/3) and 1.5 x (2 - 0.4): 109.166667 and 110.1. (b) By the chamfer 181.25 and what it takes of the floor: 181.251814 for the nose at 2.0, 182.25 as far as 0.5, 181.5 as far as 1.0.
+- solidcore (b30d8bc706, run): 108.75 for both of (a). 181.25 for the noses and for 1.5 deep as far as 0.3, and 77.793166 for every round: the blend ends on the walls. At 10 deep as far as 0.5 and 1.0 it refuses the chamfer (`RunsIntoMaterial`).
+- scx: the truth, proved and sampled, Full clean. Until #4684 and #4685 it gave the walls' answer or refused.
+- Row: PF13960, PF13961. Evidence: scx-blend `tests/slot_steps.rs`.
+
+### `ball-at-a-block-s-edge-shell-refused`
+
+**A closed shell of a block with a ball on its corner, or a little inside its edge or corner, is refused.**
+
+- Input: a block 40 x 40 x 20 from the origin, a ball of radius 10 joined to it, shelled inwards or outwards. Its middle at the corner (40, 0, 20), any wall; at (39, 1, 18), 1.01 and more; at (20, 0.5, 19.5), 1; at (20, 0.01, 19.99), 1.
+- Truth: the cavity is the smaller block joined to the ball of radius 10 less the wall. With the middle on the corner and wall 1 the shell has the difference of the two bodies' volumes, summed by hand.
+- solidcore (pin ad0b97bd24, run with every fix on): `LoopGapOpen`, `EdgeVanishes`, or `NotSolidBecause(PointersInvalid)`. Of 173 such shells with the ball's axis upright it builds 114, all right (the middle exactly on the edge among them), and refuses 59; none is wrong.
+- scx (PF12021): builds the sizes above, Full clean; with the middle on the edge or the corner and wall 1 or -1 also with the ball's poles and its seam in twelve places.
+- Row: none. Evidence: scx-offset `tests/ball_on_an_edge_shell.rs`.
