@@ -1394,30 +1394,60 @@ impl Shoot<'_> {
     }
 
     /// The foot `uv` of a station, put on a break of the surface it lies within the settling
-    /// distance of (a tenth of the tolerance, across the break): a curve along a joint of the
+    /// distance of (a tenth of the tolerance): a curve along a joint of the
     /// surface (the edge a surface was continued past) has its feet a rounding to either side of
     /// it, and a geodesic started a rounding short of the break would read its first stage's
     /// second derivatives behind it, an error of the first order in the step that no halving
     /// brings to a tenth of the tolerance and that differs from station to station. On the break
     /// the piece is read by the geodesic's own direction ([`Shoot::derivs`]).
-    // perf: one break query per parameter per station.
+    ///
+    /// The speed at `uv` only says where to look: it may grow on the way, so the foot is moved only
+    /// where the surface is proved to run no farther than that, both parameters' moves together
+    /// ([`Shoot::runs_to`]), and never to where no geodesic leaves. The nearest break comes first,
+    /// whichever parameter it is across.
+    // perf: one break query per parameter per station, and for each break beside the foot (the
+    // nearest on either side, so at most four) up to two enclosures and a jet.
     fn on_break(&self, uv: Point2) -> Result<Point2, GeodesicOffsetError> {
         let d = self.derivs(uv, (0.0, 0.0))?;
-        let put = |axis: ParamAxis, x: f64, speed: f64| -> Result<f64, GeodesicOffsetError> {
-            let near = self.settle / speed;
-            if !near.is_finite() {
-                return Ok(x);
+        let mut near = Vec::new();
+        for (axis, x, speed) in [
+            (ParamAxis::U, uv.x, d.su.length()),
+            (ParamAxis::V, uv.y, d.sv.length()),
+        ] {
+            let reach = self.settle / speed;
+            if !reach.is_finite() {
+                continue;
             }
-            Ok(breaks_of(self.surface, axis, x - near, x + near)
-                .ok_or(GeodesicOffsetError::Winds)?
-                .into_iter()
-                .min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs()))
-                .unwrap_or(x))
-        };
-        Ok(Point2::new(
-            put(ParamAxis::U, uv.x, d.su.length())?,
-            put(ParamAxis::V, uv.y, d.sv.length())?,
-        ))
+            let breaks = breaks_of(self.surface, axis, x - reach, x + reach)
+                .ok_or(GeodesicOffsetError::Winds)?;
+            // one behind another is farther along the surface too
+            let below = breaks.iter().rfind(|&&at| at <= x);
+            let above = breaks.iter().find(|&&at| at > x);
+            near.extend(
+                (below.into_iter().chain(above)).map(|&at| ((at - x).abs() * speed, axis, at)),
+            );
+        }
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut u, mut v) = (None, None);
+        for (_, axis, at) in near {
+            let (to_u, to_v) = match axis {
+                ParamAxis::U if u.is_none() => (Some(at), v),
+                ParamAxis::V if v.is_none() => (u, Some(at)),
+                _ => continue,
+            };
+            let to = Point2::new(to_u.unwrap_or(uv.x), to_v.unwrap_or(uv.y));
+            if to == uv || (self.runs_to(uv, to) && self.leaves_from(to)) {
+                (u, v) = (to_u, to_v);
+            }
+        }
+        Ok(Point2::new(u.unwrap_or(uv.x), v.unwrap_or(uv.y)))
+    }
+
+    /// Whether the surface has a normal at `uv` and a parameter direction for each tangent there,
+    /// as a geodesic's start needs.
+    fn leaves_from(&self, uv: Point2) -> bool {
+        self.derivs(uv, (0.0, 0.0))
+            .is_ok_and(|d| d.det().is_ok() && d.su.cross(d.sv).normalized().is_some())
     }
 
     /// The foot of `p` in the box. One past a side of the box is the side's own point where that lies

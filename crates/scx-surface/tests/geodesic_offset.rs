@@ -1220,15 +1220,30 @@ fn an_offset_that_ends_just_past_the_seam_is_on_the_surface() {
 /// `xs` the poles of `x`, mirrored in `x = 0` with its parameter turned round where `mirrored`, its
 /// two parameters changed over where `swapped`.
 fn strip(xs: &[f64], mirrored: bool, swapped: bool) -> Surface {
+    let n = xs.len();
+    jointed(
+        n - 1,
+        &[vec![0.0; n], vec![1.0; n]].concat(),
+        xs,
+        mirrored,
+        swapped,
+    )
+}
+
+/// [`strip`] of more than one piece across: `xs` the poles of `x` at `degree` over `knots`.
+fn jointed(degree: usize, knots: &[f64], xs: &[f64], mirrored: bool, swapped: bool) -> Surface {
     use scx_nurbs::KnotVector;
     use scx_nurbs_surface::{Net, NurbsSurface};
-    let xs: Vec<f64> = if mirrored {
-        xs.iter().rev().map(|x| -x).collect()
+    let (xs, knots): (Vec<f64>, Vec<f64>) = if mirrored {
+        (
+            xs.iter().rev().map(|x| -x).collect(),
+            knots.iter().rev().map(|k| 1.0 - k).collect(),
+        )
     } else {
-        xs.to_vec()
+        (xs.to_vec(), knots.to_vec())
     };
     let (n, ys) = (xs.len(), [0.0, 1.0]);
-    let across = KnotVector::new(n - 1, [vec![0.0; n], vec![1.0; n]].concat()).unwrap();
+    let across = KnotVector::new(degree, knots).unwrap();
     let along = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
     let net = if swapped {
         let pts = ys
@@ -1434,5 +1449,229 @@ fn an_offset_ends_at_the_top_of_an_extruded_curve() {
             GeodesicOffsetError::LeavesSurface,
             "{by}"
         );
+    }
+}
+
+/// Where the geodesics square to the line along y through `(x, 0.1, z)` leave `s`, asked at the
+/// line's middle: the foot after it was put on a joint.
+fn leaves_at(s: &Surface, dom: &Extent2d, [x, y, z]: [f64; 3], tol: f64) -> Point3 {
+    let line = Line::new(Point3::new(x, y - 0.4, z), Vec3::new(0.0, 0.8, 0.0)).unwrap();
+    geodesic_leaves(
+        s,
+        dom,
+        &Curve::Line(line),
+        0.5,
+        Approach::Above,
+        Side::Right,
+        mm(tol),
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap()
+    .0
+}
+
+/// Lines at `x` on a flat [`jointed`] sheet, asked at the tolerance 1e-5: the feet are at `foot`, and
+/// each offset ends its distance from there to a tenth of the tolerance. The same on the mirror
+/// image and with the parameters changed over.
+fn starts(degree: usize, knots: &[f64], xs: &[f64], lines: &[(f64, f64, &[f64])]) {
+    let over = Extent1d::new(0.0, 1.0).unwrap();
+    for (mirrored, swapped) in [(false, false), (true, false), (false, true), (true, true)] {
+        let s = jointed(degree, knots, xs, mirrored, swapped);
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap();
+        let sign = if mirrored { -1.0 } else { 1.0 };
+        for &(x, foot, offsets) in lines {
+            let name = format!("mirrored {mirrored}, swapped {swapped}, {x}");
+            let at = leaves_at(&s, &dom, [sign * x, 0.5, 0.0], 1e-5).x;
+            assert!((at - sign * foot).abs() <= 1e-10, "{name}: foot at {at:e}");
+            let from = Point3::new(sign * x, 0.1, 0.0);
+            let line = Curve::Line(Line::new(from, Vec3::new(0.0, 0.8, 0.0)).unwrap());
+            for &by in offsets {
+                let side = if (by > 0.0) ^ mirrored ^ swapped {
+                    Side::Right
+                } else {
+                    Side::Left
+                };
+                let made = offset(&s, &dom, &line, over, by.abs(), side, 1e-5)
+                    .unwrap_or_else(|err| panic!("{name}, {by}: {err:?}"));
+                for p in along(&made, over) {
+                    let off = p.x - sign * (foot + by);
+                    assert!(off.abs() <= 1e-6, "{name}, {by}: {p:?} off {off:e}");
+                }
+            }
+        }
+    }
+}
+
+/// Issue #4962: `x = 0.00005 (u - 0.49) + 20 (u - 0.49)^3` up to a joint at `u = 0.5`, 2.05e-5 from
+/// where its speed is least. By the speed at a foot there the joint is 5e-7 away, and the foot was put
+/// on it: every offset came out 2.05e-5 off at a tolerance of 1e-5. A foot 9e-7 below the
+/// joint or 4e-7 above is still put on it. Only the foot is asked at `x = 0` itself, where the speed is
+/// least: the steps of a geodesic from there do not settle, with a joint near or not.
+#[test]
+fn a_start_is_put_on_a_joint_only_where_the_way_there_is_short() {
+    let x = |u: f64| 0.00005 * (u - 0.49) + 20.0 * (u - 0.49_f64).powi(3);
+    let dx = |u: f64| 0.00005 + 60.0 * (u - 0.49_f64).powi(2);
+    let joint = x(0.5);
+    let xs = [
+        x(0.0),
+        x(0.0) + dx(0.0) / 6.0,
+        joint - dx(0.5) / 6.0,
+        joint,
+        joint + dx(0.5) / 6.0,
+        5.0,
+        10.0,
+    ];
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let by: &[f64] = &[1.0, 0.001, -0.001];
+    let lines: [(f64, f64, &[f64]); 9] = [
+        (0.0, 0.0, &[]),
+        (1e-9, 1e-9, by),
+        (1e-8, 1e-8, by),
+        (1e-6, 1e-6, by),
+        (joint - 1.2e-6, joint - 1.2e-6, by),
+        (joint - 9e-7, joint, by),
+        (joint, joint, by),
+        (joint + 4e-7, joint, by),
+        (joint + 1.2e-6, joint + 1.2e-6, by),
+    ];
+    starts(3, &knots, &xs, &lines);
+}
+
+/// `x = 2000 u^2` up to a joint at `u = 1e-4`, `x = 2e-5`: a foot at `x = 1e-8` has the sheet's own
+/// end, where the speed is nothing, 1e-8 away. Put there, no geodesic left it
+/// ([`GeodesicOffsetError::Singular`]); it stays where it is.
+#[test]
+fn a_start_is_not_put_where_the_surface_is_singular() {
+    let (t, joint) = (1e-4, 2e-5);
+    let xs = [0.0, 0.0, joint, joint + 0.2 * (1.0 - t), 10.0];
+    let knots = [0.0, 0.0, 0.0, t, t, 1.0, 1.0, 1.0];
+    let lines: [(f64, f64, &[f64]); 3] = [
+        (1e-8, 1e-8, &[1.0, 0.001]),
+        (joint - 5e-7, joint, &[1.0, 0.001, -1e-5]),
+        (joint + 5e-7, joint, &[1.0, 0.001, -1e-5]),
+    ];
+    starts(2, &knots, &xs, &lines);
+}
+
+/// A piece between joints at 0.5 and 0.51, `x = 1e-5 t + 1.8 t^3` from the first: at `t = 0.0055`
+/// the second is nearer by the parameter and 1.5e-6 away, the first 3.5e-7. The foot is put on the
+/// first.
+#[test]
+fn a_start_is_put_on_the_joint_behind_where_the_nearer_one_is_too_far() {
+    let x = |t: f64| 1e-5 * t + 1.8 * t.powi(3);
+    let (w, slope) = (0.01, 1e-5 + 5.4 * 0.01_f64.powi(2));
+    let xs = [
+        -10.0,
+        -5.0,
+        -1e-5 / 6.0,
+        0.0,
+        1e-5 * w / 3.0,
+        x(w) - slope * w / 3.0,
+        x(w),
+        x(w) + slope * 0.49 / 3.0,
+        5.0,
+        10.0,
+    ];
+    let knots = [
+        0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.51, 0.51, 0.51, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let lines: [(f64, f64, &[f64]); 1] = [(x(0.0055), 0.0, &[-1.0])];
+    starts(3, &knots, &xs, &lines);
+}
+
+/// A flat sheet with joints both ways that cross at `(5, 5)`: a foot near both is put on both only
+/// where the whole move is no longer than 1e-6, and else on the nearer one.
+#[test]
+fn a_start_near_two_joints_moves_no_farther_than_near_one() {
+    use scx_nurbs_surface::{Net, NurbsSurface};
+    let k = || scx_nurbs::KnotVector::new(1, vec![0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
+    let ends = [0.0, 5.0, 10.0];
+    let pts = ends.iter().flat_map(|&x| ends.map(|y| [x, y, 0.0]));
+    let net = NurbsSurface::new(k(), k(), Net::new(3, 3, pts.collect()).unwrap(), None).unwrap();
+    let dom = net.domain();
+    let s = Surface::Nurbs(net.into());
+    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        for (dx, dy, to) in [
+            (6e-7, 7e-7, [0.0, 0.0]),
+            (8e-7, 7e-7, [8e-7, 0.0]),
+            (7e-7, 8e-7, [0.0, 8e-7]),
+            (1e-12, 9.9e-7, [0.0, 0.0]),
+            (1.1e-6, 1e-12, [1.1e-6, 0.0]),
+        ] {
+            let p = leaves_at(&s, &dom, [5.0 + sx * dx, 5.0 + sy * dy, 0.0], 1e-5);
+            let off = (p.x - 5.0 - sx * to[0]).hypot(p.y - 5.0 - sy * to[1]);
+            assert!(off <= 1e-13, "{dx} {dy}: {p:?}");
+        }
+    }
+}
+
+/// A cylinder's quarters meet at its seam and at three rulings more: a foot within 1e-6 of any of
+/// them, to either side, is put on it, the seam in four places, and one 1.2e-6 away is not.
+#[test]
+fn a_start_beside_a_cylinders_seam_is_put_on_it_as_on_its_other_joints() {
+    let r = 5.0;
+    for turned in 0..4 {
+        let (sin, cos) = (0.3 + f64::from(turned) * std::f64::consts::FRAC_PI_2).sin_cos();
+        let (ahead, left) = (Vec3::new(cos, 0.0, sin), Vec3::new(-sin, 0.0, cos));
+        let axis = Vec3::new(0.0, 1.0, 0.0);
+        let frame = Frame::new(Point3::new(0.0, 0.0, 0.0), axis, ahead).unwrap();
+        let s = Surface::Cylinder(Cylinder::new(frame, mm(r), Sense::Forward).unwrap());
+        let round = s.domain().u.period().unwrap();
+        let dom = Extent2d::from_bounds(0.0, -10.0, round, 10.0).unwrap();
+        for quarter in 0..4 {
+            let to = [ahead, left, -ahead, -left][quarter];
+            let beside = [left, -ahead, -left, ahead][quarter];
+            for (by, moved) in [
+                (0.0, false),
+                (1e-12, true),
+                (-1e-12, true),
+                (9e-7, true),
+                (-9e-7, true),
+                (1.2e-6, false),
+                (-1.2e-6, false),
+            ] {
+                let at = (to + beside * (by / r)).normalized().unwrap();
+                let p = Vec3::from(at) * r;
+                let foot = leaves_at(&s, &dom, [p.x, 0.5, p.z], 1e-5);
+                let want = if moved { to * r } else { p };
+                let off = (foot.x - want.x).hypot(foot.z - want.z);
+                assert!(off <= 1e-11, "{turned} {quarter} {by}: off {off:e}");
+            }
+        }
+    }
+}
+
+/// The offset of [`strip_and_quarter`], whose partials are not read and whose joint is its base's:
+/// a foot near it is put on it, and one 1.5e-6 away is not.
+#[test]
+fn a_start_beside_an_offset_surfaces_joint_is_put_on_it() {
+    let base = strip_and_quarter();
+    let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 2.0).unwrap();
+    let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+    let moved = scx_surface::Offset::new(base, mm(1.0), dom, 1e-7, &mut budget, &stop).unwrap();
+    let s = Surface::from(scx_surface::Procedural::new(moved).unwrap());
+    let z = s.point(scx_num::vector2d::Point2::new(0.5, 1.0)).z;
+    for (y, to) in [
+        (1e-11, 0.0),
+        (-1e-11, 0.0),
+        (3e-7, 0.0),
+        (-3e-7, 0.0),
+        (-1.5e-6, -1.5e-6),
+    ] {
+        let line = Line::new(Point3::new(1.0, y, z), Vec3::new(6.0, 0.0, 0.0)).unwrap();
+        let (foot, _) = geodesic_leaves(
+            &s,
+            &dom,
+            &Curve::Line(line),
+            0.5,
+            Approach::Above,
+            Side::Left,
+            mm(1e-5),
+            &mut budget,
+            &stop,
+        )
+        .unwrap();
+        assert!((foot.y - to).abs() <= 1e-9, "{y}: {foot:?}");
     }
 }
