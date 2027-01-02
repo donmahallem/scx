@@ -1465,7 +1465,8 @@ fn moved_as_given(
         }
     }
     let how = (sweep, still, at);
-    let read = budget.used() - before;
+    // (the tangent edges of the moved faces too, which no step after this tells)
+    let read = budget.used();
     if read == 0 {
         return stop_named(met_around(body, rest, (by, map), how, cx), stopping);
     }

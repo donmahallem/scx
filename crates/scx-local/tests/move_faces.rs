@@ -1794,12 +1794,15 @@ fn a_short_seam_follows_both_ends_of_an_oblique_cylinder() {
 #[test]
 fn the_parallel_ends_use_the_replacement_budget() {
     use scx_base::error::ErrorKind;
-    use scx_local::{LocalCause, MoveUnsupported};
+    use scx_local::MoveUnsupported;
     // As before there was a choice past an end: nothing is read first.
     let move_faces = |b: &Brep, ids: &[FaceId], by: Motion, cx: &mut Cx<'_>| {
         scx_local::move_faces_with(b, ids, by, scx_local::PastEnd::AsBefore, cx)
     };
-    let check = |b: &Brep, ids: [FaceId; 2], work: u64, initial: f64| {
+    // `tangency` is what it takes to look whether an edge of an end is smooth, and `rims` what the turn
+    // itself takes.
+    let check = |b: &Brep, ids: [FaceId; 2], [tangency, rims]: [u64; 2], initial: f64| {
+        let work = tangency + rims;
         let d = doc();
         let point = Point3::new(5., 5., 5.);
         let axis = unit(1., -2., 0.);
@@ -1816,7 +1819,7 @@ fn the_parallel_ends_use_the_replacement_budget() {
             let mut exact = PlainCx::with_budget(work);
             let done = move_faces(b, &ids, by, &mut exact.cx(&d)).unwrap();
             assert_eq!(done.report.work, work);
-            assert_eq!(exact.charged(), work);
+            assert_eq!(exact.charged(), rims);
             // The distance along each ruling grows by the reciprocal of the cosine.
             close(vol(&done.body), initial / scx_num::fmath::cos(angle));
             let full =
@@ -1829,23 +1832,13 @@ fn the_parallel_ends_use_the_replacement_budget() {
             let err = cx
                 .metered(&mut budget, |cx| move_faces(b, &ids, by, cx))
                 .unwrap_err();
-            // The cylinder's two circular rims already need four units to check tangency.
-            if work == 4 {
-                assert!(matches!(
-                    err,
-                    LocalError::Unsupported(LocalCause::Move(
-                        MoveUnsupported::TangencyUndecided { .. }
-                    ))
-                ));
-            } else {
-                assert_eq!(err, LocalError::from(MoveUnsupported::CarryExhausted));
-                assert_eq!(err.kind(), ErrorKind::Exhausted);
-                assert!(err.spent());
-                assert_eq!(budget.used(), work);
-                assert_eq!(cx.scratch.unreported(), work);
-                // The budget of the turn and that of the move around it.
-                assert_eq!(cx.scratch.overruns(), 2);
-            }
+            assert_eq!(err, LocalError::from(MoveUnsupported::CarryExhausted));
+            assert_eq!(err.kind(), ErrorKind::Exhausted);
+            assert!(err.spent());
+            assert_eq!(budget.used(), rims);
+            assert_eq!(cx.scratch.unreported(), work);
+            // The budget of the turn and that of the move around it.
+            assert_eq!(cx.scratch.overruns(), 2);
             for limit in 0..work {
                 let short = move_faces(b, &ids, by, &mut PlainCx::with_budget(limit).cx(&d));
                 let short = short.unwrap_err();
@@ -1861,14 +1854,14 @@ fn the_parallel_ends_use_the_replacement_budget() {
         }
     };
     let m = cube();
-    check(&m.body, [m.faces.bottom, m.faces.top], 16, 1000.);
+    check(&m.body, [m.faces.bottom, m.faces.top], [0, 16], 1000.);
     let m = cylinder();
-    check(&m.body, [m.faces.bottom, m.faces.top], 4, 250. * PI);
+    check(&m.body, [m.faces.bottom, m.faces.top], [4, 4], 250. * PI);
     let m = two_holes();
     check(
         &m.body,
         [m.faces.start, m.faces.end],
-        24,
+        [8, 24],
         8. * (1200. - 18. * PI),
     );
 }
