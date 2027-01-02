@@ -590,14 +590,15 @@ pub fn draft_faces_with(
 /// The error of a step on what was left of an operation's budget, as the operation's: what runs out
 /// of that ran out of `given`.
 ///
-/// These are the causes with a limit that a draft's steps raise. Others with one do not come here: a
+/// These are the causes with a limit that a draft's steps raise, and a replacement's and a move's
+/// ([`crate::told`]). Others with one do not come here: a
 /// short charge in a section is [`CurveError::Exhausted`] before it is a refusal, one under
 /// [`LocalDefect::Cap`] or [`LocalDefect::Extension`] is passed on as itself, a
 /// [`BooleanError`] has it in no other variant, [`LocalDefect::Finish`] has one from
 /// `Draft::finish_within` alone, which nothing here calls, and [`LocalDefect::Image`],
 /// [`LocalDefect::Editable`] and [`LocalError::Stitch`] are of edits of nets, of sheets and of fans.
 /// Of the makers' errors, those of sweeps, lofts and threads are none of a draft's tools.
-fn of_limit(mut e: LocalError, given: u64) -> LocalError {
+pub(crate) fn of_limit(mut e: LocalError, given: u64) -> LocalError {
     match &mut e {
         LocalError::Boolean(BooleanError::Exhausted { limit })
         | LocalError::Defect(

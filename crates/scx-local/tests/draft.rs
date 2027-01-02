@@ -242,10 +242,10 @@ fn a_side_turns_about_its_line_on_the_neutral_plane() {
         let made = scx_local::replace_faces(&b.body, &with, &mut own.cx(&doc()));
         (made.is_ok(), own.charged())
     };
-    // What the sections took is the first limit that is enough for the replacement, whose report
-    // says how many there were; the check of its faces' loops, on a budget of its own, is noted.
-    let sections = (0..1000).find(|&limit| replaced(limit).0).unwrap();
-    let loops = replaced(u64::MAX).1;
+    // What the sections and the check of the faces' loops took is the first limit that is enough for
+    // the replacement, and what it is charged.
+    let replacing = (0..1000).find(|&limit| replaced(limit).0).unwrap();
+    assert_eq!(replaced(u64::MAX).1, replacing);
     let beside = |e: scx_brep::Edge<'_>| e.fins().any(|f| f.face == side);
     let walls: Vec<_> = b.body.faces().filter(|f| f.id() != side).collect();
     let far = walls.iter().find(|f| !f.uses().any(|u| beside(u.edge())));
@@ -259,7 +259,7 @@ fn a_side_turns_about_its_line_on_the_neutral_plane() {
         })
         .sum();
     let read = 2 * (4 + 4 * 4 + to_far as u64) + 1 + 4;
-    assert_eq!(done.report.work, sections + loops + (1 + 4 + 6 + 4) + read);
+    assert_eq!(done.report.work, replacing + (1 + 4 + 6 + 4) + read);
 }
 
 /// #96: a second draft sets the angle from the pull, keeping the hinge.
@@ -714,8 +714,7 @@ fn at_twenty(b: &Brep) -> FaceId {
 
 /// A side leant past the end of its boss, so that the boss wall's loop crosses itself: what its
 /// rebuild took is told, and where the wall is of a kind not rebuilt (a boss with a step in its end,
-/// in the stretch to cut off) too. A replacement's report has its calls alone, as before, and
-/// the scratch has the rest.
+/// in the stretch to cut off) too. So it is in a replacement's.
 #[test]
 fn a_rebuild_of_a_wall_crossing_itself_tells_what_it_took() {
     let angle = DraftAngle::FromPull(-20.0 * DEG);
@@ -735,7 +734,7 @@ fn a_rebuild_of_a_wall_crossing_itself_tells_what_it_took() {
         let mut own = PlainCx::new();
         let made = scx_local::replace_faces(&b, &with, &mut own.cx(&doc()));
         let work = made.unwrap().report.work;
-        assert_eq!((work, own.charged()), (11, 59 + 15), "{seam}");
+        assert_eq!((work, own.charged()), (174 + 16, 174 + 16), "{seam}");
     }
 
     let step = block_at([22.5, 10.0, 0.0], [5.0, 20.0, 10.0]);

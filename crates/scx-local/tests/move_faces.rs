@@ -750,8 +750,8 @@ fn every_face_moved_rigidly_is_the_moved_body() {
         ),
     ] {
         let d = moved(&m.body, &all, by, want);
-        // A unit for each pick, to look whether an end is passed.
-        assert_eq!(d.report.work, all.len() as u64);
+        // A unit for each pick, to look whether an end is passed, and the reading of the loops.
+        assert_eq!(d.report.work, all.len() as u64 + 26);
         let mut draft = m.body.edit();
         draft.transform(&map, &doc()).unwrap();
         let (moved_body, _) = draft.finish(&doc()).unwrap();
@@ -773,8 +773,8 @@ fn a_box_top_and_side_translated_together_carry_their_edge() {
     let mut all = vec![m.faces.top, m.faces.bottom];
     all.extend(m.faces.sides);
     let d = moved(&m.body, &all, t(2.0, -1.0, 3.0), 1000.0);
-    // A unit for each pick, to look whether an end is passed.
-    assert_eq!(d.report.work, 6);
+    // A unit for each pick, to look whether an end is passed, and the reading of the loops.
+    assert_eq!(d.report.work, 6 + 24);
 }
 
 #[test]
@@ -1819,7 +1819,7 @@ fn the_parallel_ends_use_the_replacement_budget() {
             let mut exact = PlainCx::with_budget(work);
             let done = move_faces(b, &ids, by, &mut exact.cx(&d)).unwrap();
             assert_eq!(done.report.work, work);
-            assert_eq!(exact.charged(), rims);
+            assert_eq!(exact.charged(), work);
             // The distance along each ruling grows by the reciprocal of the cosine.
             close(vol(&done.body), initial / scx_num::fmath::cos(angle));
             let full =
