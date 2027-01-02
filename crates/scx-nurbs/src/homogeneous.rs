@@ -1,6 +1,9 @@
 // Written for solidcorex. Apache-2.0.
-//! The size homogeneous control points are given in.
+//! The size homogeneous control points are given in, and how far they stand off the points they
+//! stand for.
 
+use scx_num::eft::exact_product;
+use scx_num::interval::Ivl;
 use scx_num::rational::scale_by_pow2;
 
 /// The homogeneous points `(points[i], weights[i])` of a curve or a net, all multiplied by the one
@@ -48,9 +51,91 @@ pub fn homogeneous_near_one<const D: usize>(
     ))
 }
 
+/// How far a curve or a surface made of the stored products `weighted[i]` of `points[i]` and its
+/// weight lies at most, over its domain, from the polynomial one with the control points `points`
+/// at the same parameters, where every weight is one number. `None` where the weights differ or
+/// there are none.
+///
+/// The common weight `w` cancels algebraically, but the products are rounded: a point is the
+/// average, by the basis, of `weighted[i] / w`, so it lies within the largest distance of one of
+/// those from its `points[i]`. Exactly 0 where each product is seen to be exact (a weight of 1, or
+/// a power of two that leaves every coordinate all its bits); infinite where the distance has no
+/// bound.
+#[must_use]
+pub fn one_weight_gap<const D: usize>(
+    points: &[[f64; D]],
+    weighted: &[[f64; D]],
+    weights: &[f64],
+) -> Option<f64> {
+    let &first = weights.first()?;
+    if weights.iter().any(|&w| w != first) {
+        return None;
+    }
+    // near the ends of a double's range a quotient is enclosed widely, or not at all: products
+    // and weight are read near one there
+    let near = (!(1e-100..=1e100).contains(&first))
+        .then(|| homogeneous_near_one(weighted, weights))
+        .flatten();
+    let (weighted, first) = near.as_ref().map_or((weighted, first), |(h, w)| {
+        (h.as_slice(), w.first().copied().unwrap_or(first))
+    });
+    let by = Ivl::from(first);
+    let apart = |q: &[f64; D], p: &[f64; D]| {
+        let sum = (q.iter().zip(p)).fold(Ivl::from(0.0), |s, (&q, &p)| {
+            s + (Ivl::from(q) / by - Ivl::from(p)).square()
+        });
+        let d = sum.sqrt().hi;
+        if d.is_nan() { f64::INFINITY } else { d }
+    };
+    let exact =
+        |q: &[f64; D], p: &[f64; D]| q.iter().zip(p).all(|(&q, &p)| exact_product(first, p, q));
+    let gaps = (weighted.iter().zip(points))
+        .filter(|(q, p)| !exact(q, p))
+        .map(|(q, p)| apart(q, p));
+    Some(gaps.fold(0.0, f64::max))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gap of points under one weight: 0 where every product is exact, at a tiny power of two
+    /// too where the coordinates have few bits; else no less than what the products lost, and
+    /// hardly more.
+    #[test]
+    fn the_gap_of_one_weight_is_what_its_products_lost() {
+        let gap = |points: &[[f64; 2]], w: f64| {
+            let weighted: Vec<_> = points.iter().map(|p| p.map(|x| x * w)).collect();
+            one_weight_gap(points, &weighted, &vec![w; points.len()]).unwrap()
+        };
+        let tiny = |k: i64| scale_by_pow2(1.0, -k);
+        let few_bits = [[1.5, -6.0], [0.0, 2.0]];
+        for w in [1.0, 2.0, 3.0, 0.1, tiny(1000), tiny(1060)] {
+            let exact = w != 0.1;
+            assert_eq!(gap(&few_bits, w) == 0.0, exact, "{w:e}");
+        }
+        let many_bits = [[0.1, 0.0], [0.7, -3.3]];
+        for w in [1.0, 2.0, 0.5, tiny(700)] {
+            assert_eq!(gap(&many_bits, w), 0.0, "{w:e}");
+        }
+        for w in [0.1, 0.7, 3.0, 1e300, 1e-300] {
+            let g = gap(&many_bits, w);
+            assert!(0.0 < g && g < 1e-14, "{w:e}: {g:e}");
+        }
+        // at 2^-1060 a product is a whole number of 2^-1074, 2^-14 of the weight
+        let lost = |x: f64| {
+            let y = scale_by_pow2(x, 14);
+            scale_by_pow2(y.round_ties_even() - y, -14).abs()
+        };
+        let most = lost(0.1).max(scx_num::fmath::hypot(lost(0.7), lost(3.3)));
+        let g = gap(&many_bits, tiny(1060));
+        assert!(
+            most > 1e-5 && g >= most && g < most * 1.001,
+            "{g:e} {most:e}"
+        );
+        assert_eq!(one_weight_gap(&many_bits, &many_bits, &[1.0, 2.0]), None);
+        assert_eq!(one_weight_gap(&many_bits, &many_bits, &[]), None);
+    }
 
     /// One shape at sizes from the least double to near the greatest comes out as one set of
     /// numbers, its largest, a coordinate or a weight, in `[1, 2)`.
