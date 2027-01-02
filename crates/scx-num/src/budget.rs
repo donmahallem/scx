@@ -26,9 +26,9 @@ use crate::error::ErrorKind;
 /// The products (a multiplication, mostly with an addition) of a dense solve that one unit pays for.
 ///
 /// A dense solve has no evaluation to count: its work is the length of its loops. At 2^14 products a
-/// unit is meant to stay among the units of [`Budget`], some microseconds; a thousand take less than
-/// one. So a solve charges one unit a step, and one for each `PRODUCTS_A_UNIT` products its steps
-/// make together, before it makes them.
+/// unit stays among the units of [`Budget`]: 15 to 17 us, measured on the programmes of two corner
+/// fills (2,219 and 9,490 units). So a solve charges one unit a step, and one for each
+/// `PRODUCTS_A_UNIT` products its steps make together, before it makes them.
 pub const PRODUCTS_A_UNIT: u64 = 1 << 14;
 
 /// An operation's work budget: a limit and the work charged so far, in deterministic units.
