@@ -546,7 +546,9 @@ fn a_programme_short_of_its_cost_is_exhausted() {
 #[test]
 fn a_count_of_products_ends_at_its_end() {
     assert_eq!(super::products(usize::MAX, 0), 0);
-    assert_eq!(super::products(usize::MAX, usize::MAX), u64::MAX);
+    // past the count where a usize has 64 bits, inside it where it has 32
+    let square = u64::try_from((usize::MAX as u128).pow(2)).unwrap_or(u64::MAX);
+    assert_eq!(super::products(usize::MAX, usize::MAX), square);
     let (mut budget, stop) = (Budget::unlimited(), Stop::new());
     let mut meter = Meter {
         budget: &mut budget,
