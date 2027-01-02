@@ -60,6 +60,7 @@ use scx_num::cert::{Basis, Owed};
 use scx_num::domain::ParamDomain;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
+use scx_num::extent3d::Extent3d;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
@@ -689,6 +690,11 @@ fn within(ivl: Extent1d, t: f64) -> Approach {
     }
 }
 
+/// Whether `b` is proved no longer across than `most`: its diagonal, rounded outward.
+fn is_within(b: &Extent3d, most: f64) -> bool {
+    b.radius_upper(b.min()) <= most
+}
+
 /// A distance and a tolerance in mm, each refused unless finite and positive.
 fn checked(distance: Length, tolerance: Length) -> Result<(f64, f64), GeodesicOffsetError> {
     let (distance, tolerance) = (distance.mm(), tolerance.mm());
@@ -958,7 +964,7 @@ impl Shoot<'_> {
         let surface = self.surface.exact();
         let over = || surface.box_over(Extent2d::hull([from, to])?);
         (surface.displacement(from, to)).is_some_and(|far| far <= self.settle)
-            || over().is_some_and(|b| b.size().length() <= self.settle)
+            || over().is_some_and(|b| is_within(&b, self.settle))
     }
 
     /// Whether the geodesics stop where they leave the box, across a side that is not a
