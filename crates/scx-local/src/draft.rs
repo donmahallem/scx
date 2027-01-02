@@ -105,6 +105,7 @@ use core::f64::consts::FRAC_PI_2;
 use std::collections::{BTreeMap, BTreeSet};
 
 use scx_bodyq::{BodyqError, Tangency, tangent_all_along};
+use scx_boolean::BooleanError;
 use scx_brep::op::{Cx, Done, NotHonoured, Rad, Report, Undrafted, Warning, WarningKind};
 use scx_brep::{Brep, EdgeShape, Entity, FaceId, FaceSide, RegionId, UvSide, VertexId};
 use scx_curve::{Curve, CurveError};
@@ -520,8 +521,9 @@ pub enum DraftUnsupported {
 ///
 /// The work in the report is the clip's, or the reading of round walls that may meet in a point at
 /// their cap (one unit a wall and an edge use, more where they do; `apex` module docs), the roof's
-/// reading, [`replace_faces`]' and the break-through check's surface and curve-surface
-/// intersections.
+/// reading, what [`replace_faces`]' and the break-through check's surface and curve-surface
+/// intersections took, and the reading of the new faces' loops. A budget of just that work is
+/// enough, and one that runs out is told by the limit given, whichever step it ends in.
 ///
 /// # Errors
 ///
@@ -560,9 +562,40 @@ pub fn draft_faces_with(
     at: AtPlate,
     cx: &mut Cx<'_>,
 ) -> Result<Done<Drafted>, LocalError> {
-    crate::with_sheet_filled(body, cx, core::convert::identity, |body, cx| {
-        drafted(body, faces, neutral, (pull, angle, at), cx)
-    })
+    let (mut budget, short) = (cx.budget(), cx.scratch.overruns());
+    let made = cx.metered(&mut budget, |cx| {
+        crate::with_sheet_filled(body, cx, core::convert::identity, |body, cx| {
+            drafted(body, faces, neutral, (pull, angle, at), cx)
+        })
+    });
+    let done = match made {
+        // A step is given what those before it left, and names that.
+        Err(e) if cx.scratch.overruns() > short => return Err(of_limit(e, budget.limit())),
+        made => made?,
+    };
+    // What it reports past what it charged is settled once: the limit that is enough is the work told.
+    let extra = done.report.work.saturating_sub(budget.used());
+    cx.scratch.note_charged(extra);
+    if let Err(e) = budget.charge(extra) {
+        cx.scratch.note_unreported(budget.used());
+        return Err(CurveError::Exhausted(e).into());
+    }
+    Ok(done)
+}
+
+/// The error of a step on what was left of an operation's budget, as the operation's: what runs out
+/// of that ran out of `given`.
+const fn of_limit(mut e: LocalError, given: u64) -> LocalError {
+    if let LocalError::Boolean(BooleanError::Exhausted { limit })
+    | LocalError::Defect(
+        LocalDefect::Curve(CurveError::Exhausted(Exhausted { limit }))
+        | LocalDefect::Surface(SurfaceError::Exhausted(Exhausted { limit }))
+        | LocalDefect::Query(BodyqError::Exhausted { limit }),
+    ) = &mut e
+    {
+        *limit = given;
+    }
+    e
 }
 
 /// [`draft_faces_with`] of a body that says where its material is.
@@ -943,8 +976,11 @@ fn draft_standing(
     // A face whose loops now cross is rebuilt from the stretches that bound it, the pin's
     // `resolve_crossing_loops` on its offset faces (`crossing` module docs), before the
     // checks read the body.
+    // Where it makes no body, its reading is told here and not as work no report carries.
+    let since = cx.scratch.unreported();
     let (rebuilt, crossed) =
         crate::crossing::resolved(&replaced.body, &met.faces, &BTreeSet::new(), cx)?;
+    let looked = cx.scratch.take_unreported(since);
     let (replaced, caps) = match rebuilt {
         Some(r) => {
             met.cut.clear();
@@ -965,6 +1001,8 @@ fn draft_standing(
     // (PF1998); one of a kind not rebuilt is refused by `loops_hold` below.
     // perf: a face found crossing itself pays the meetings of each pair of its edges and one
     // section; the uv loops read here are taken by loops_hold where nothing was rebuilt.
+    // What the loops' checks here and below read is noted in the scratch alone.
+    let noted = cx.scratch.charged();
     let (replaced, found) = crate::replace::themselves_resolved(replaced, &mut met, cx)?;
     // It reads boxes in uv before `loops_hold` below judges the loops: a flat face with none, having
     // lost its outer loop, is named as that here.
@@ -986,10 +1024,15 @@ fn draft_standing(
         (&found.read, &met.cut),
         cx,
     )?;
+    let read = cx.scratch.charged().saturating_sub(noted);
+    // The replacement says how many meetings it made, and not all that they took.
+    let work = [met.untold, looked, read, checked]
+        .iter()
+        .fold(replaced.report.work, |w, &more| w.saturating_add(more));
     Ok(Done::new(
         replaced.body,
         replaced.changes,
-        Report::empty(replaced.report.work + checked),
+        Report::empty(work),
     ))
 }
 
@@ -1990,7 +2033,8 @@ fn break_through(
             }
         }
     }
-    Ok(work.calls)
+    let calls = work.calls;
+    Ok(calls.max(budget.used()))
 }
 
 /// The pin's `drafted_through` for the refused pair: of `g`'s vertices and
