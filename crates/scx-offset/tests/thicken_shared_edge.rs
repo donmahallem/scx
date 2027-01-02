@@ -616,6 +616,7 @@ fn the_work_charged_is_the_first_limit_that_is_enough() {
             (said, charged)
         };
         let whole = on(u64::MAX);
+        assert!(whole.0.is_ok(), "{name}: {:?}", whole.0);
         let (_, told) = whole;
         assert_eq!(on(told), whole, "{name}: {told}");
         for short in 1..=20.min(told) {
