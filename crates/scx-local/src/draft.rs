@@ -1012,11 +1012,11 @@ fn draft_standing(
     // A face whose loops now cross is rebuilt from the stretches that bound it, the pin's
     // `resolve_crossing_loops` on its offset faces (`crossing` module docs), before the
     // checks read the body.
-    // Where it makes no body, its reading is told here and not as work no report carries.
+    // Where it makes no body, its reading is work no report carries, till this one does.
     let since = cx.scratch.unreported();
     let (rebuilt, crossed) =
         crate::crossing::resolved(&replaced.body, &met.faces, &BTreeSet::new(), cx)?;
-    let looked = cx.scratch.take_unreported(since);
+    let looked = cx.scratch.unreported().saturating_sub(since);
     let (replaced, caps) = match rebuilt {
         Some(r) => {
             met.cut.clear();
@@ -1061,6 +1061,9 @@ fn draft_standing(
         cx,
     )?;
     let read = cx.scratch.charged().saturating_sub(noted);
+    // Taken back only now: a check that refuses leaves it told as it was.
+    let lost = cx.scratch.unreported();
+    cx.scratch.take_unreported(lost.saturating_sub(looked));
     // The replacement says how many meetings it made, and not all that they took.
     let work = [met.untold, looked, read, checked]
         .iter()

@@ -1072,6 +1072,22 @@ fn a_draft_through_a_hole_near_the_side_is_refused() {
     assert!(done.report.work > 0);
 }
 
+/// The draft of the test above that is refused, after the loops of the block's two holed faces were
+/// read: that reading is work no report carries, and the scratch says it.
+#[test]
+fn a_draft_refused_past_the_reading_of_its_loops_tells_it() {
+    let h = holed(40.0, 20.0, [37.0, 20.0], 1.0);
+    let (side, doc) = (h.faces.walls[0][1], doc());
+    let mut own = PlainCx::new();
+    let mut cx = own.cx(&doc);
+    let angle = DraftAngle::FromPull(30.0 * DEG);
+    let made = draft_faces(&h.body, &[side], &floor(), up(), angle, &mut cx);
+    let (charged, lost) = (cx.scratch.charged(), cx.scratch.unreported());
+    assert!(matches!(refusal(made), DraftRefusal::BreaksThrough { .. }));
+    // 75 were charged before the faces were put in place, and 98 are the loops' reading.
+    assert_eq!((charged, lost), (75, 75 + 98));
+}
+
 /// SolidCraft's `a_draft_that_would_cut_through_a_hole_near_the_side_is_refused_naming_it`
 /// (the pin's #19686): a 2400 x 1600 x 1000 block centred on the z axis with a blind hole r 95
 /// from the top, 500 deep, its wall `wall` from the side x = 1200, and the four sides drafted
