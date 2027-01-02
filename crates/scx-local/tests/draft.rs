@@ -14,7 +14,7 @@ use common::{class, doc, mm, plain, with_cx, with_nurbs_image_over};
 use scx_boolean::{BooleanError, BooleanOp, boolean};
 use scx_brep::op::Done;
 use scx_brep::op::{NotHonoured, Undrafted, Warning, WarningKind};
-use scx_brep::{Brep, EdgeShape, Entity, FaceId};
+use scx_brep::{Brep, EdgeShape, Entity, FaceId, FitCause, PcurveWriteError};
 use scx_check::Class;
 use scx_curve::{Curve, CurveError};
 use scx_local::{
@@ -1293,6 +1293,46 @@ fn a_nurbs_pin_takes_the_drafted_wall() {
         refusal(draft(&flat, &[top], &floor(), up(), t)),
         DraftRefusal::NotSweptAlongPull { face: top }
     );
+}
+
+/// A pin of two nets widened by 5 degrees fits its rims' pcurves, on what the steps before left: a
+/// budget that ends in such a fit names the limit given too.
+#[test]
+fn a_budget_that_ends_in_a_fit_names_the_limit_given() {
+    let c = Point2::new(0.0, 0.0);
+    let (e, w) = (Point2::new(5.0, 0.0), Point2::new(-5.0, 0.0));
+    let outline = vec![
+        Segment::arc(c, e, w, Sense::Forward),
+        Segment::arc(c, w, e, Sense::Forward),
+    ];
+    let region = Region::new(outline, vec![], doc().resolution()).unwrap();
+    let span = Span::new(mm(0.0), mm(10.0));
+    let pin = with_cx(|cx| scx_make::extrude(&region, &plain(), span, cx)).unwrap();
+    let walls = &pin.faces.walls[0];
+    let pin = with_nurbs_images(&pin.body, walls, 0.0);
+    let run = |limit: u64| {
+        let mut own = PlainCx::with_budget(limit);
+        let angle = DraftAngle::FromPull(-5.0 * DEG);
+        draft_faces(&pin, walls, &floor(), up(), angle, &mut own.cx(&doc()))
+    };
+    let work = run(u64::MAX).unwrap().report.work;
+    let mut fits = 0;
+    for part in 1..4 {
+        let limit = work * part / 4;
+        let named = match run(limit).unwrap_err() {
+            LocalError::Defect(LocalDefect::Pcurves(PcurveWriteError::Fit {
+                cause: FitCause::Exhausted(x),
+                ..
+            })) => {
+                fits += 1;
+                x.limit
+            }
+            LocalError::Defect(LocalDefect::Curve(CurveError::Exhausted(x))) => x.limit,
+            other => panic!("{limit} of {work}: {other:?}"),
+        };
+        assert_eq!(named, limit, "of {work}");
+    }
+    assert!(fits > 0);
 }
 
 /// A cubic's part of `x dy` round a loop and its length, by 5-point Gauss on 64 pieces (`x y'`

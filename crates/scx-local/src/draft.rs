@@ -107,8 +107,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use scx_bodyq::{BodyqError, Tangency, tangent_all_along};
 use scx_boolean::BooleanError;
 use scx_brep::op::{Cx, Done, NotHonoured, Rad, Report, Undrafted, Warning, WarningKind};
-use scx_brep::{Brep, EdgeShape, Entity, FaceId, FaceSide, RegionId, UvSide, VertexId};
+use scx_brep::{
+    Brep, EdgeShape, Entity, FaceId, FaceSide, FitCause, PcurveWriteError, RegionId, UvSide,
+    VertexId,
+};
 use scx_curve::{Curve, CurveError};
+use scx_make::{Defect, MakeError};
 use scx_num::budget::{Budget, Exhausted, Stop};
 use scx_num::expansion::{Expansion, difference3, dot3, vec3};
 use scx_num::extent1d::Extent1d;
@@ -125,8 +129,8 @@ use scx_ssi::analytic::{self, Intersection, IntersectionCurve};
 use scx_ssi::general::Implicit;
 use scx_ssi::general::axial;
 use scx_surface::{
-    Closed, Cone, CurveSurfaceHit, Cylinder, DraftWall, Plane, ProceduralError, Surface,
-    SurfaceError, intersect_curve,
+    ApproximateError, Closed, Cone, CurveSurfaceHit, Cylinder, DraftWall, GapError, Plane,
+    ProceduralError, Short, Surface, SurfaceError, intersect_curve,
 };
 
 use crate::crossing::AtTouch;
@@ -585,15 +589,47 @@ pub fn draft_faces_with(
 
 /// The error of a step on what was left of an operation's budget, as the operation's: what runs out
 /// of that ran out of `given`.
-const fn of_limit(mut e: LocalError, given: u64) -> LocalError {
-    if let LocalError::Boolean(BooleanError::Exhausted { limit })
-    | LocalError::Defect(
-        LocalDefect::Curve(CurveError::Exhausted(Exhausted { limit }))
-        | LocalDefect::Surface(SurfaceError::Exhausted(Exhausted { limit }))
-        | LocalDefect::Query(BodyqError::Exhausted { limit }),
-    ) = &mut e
-    {
-        *limit = given;
+///
+/// These are the causes with a limit that a draft's steps raise. Others with one do not come here: a
+/// short charge in a section is [`CurveError::Exhausted`] before it is a refusal, one under
+/// [`LocalDefect::Cap`] or [`LocalDefect::Extension`] is passed on as itself, a
+/// [`BooleanError`] has it in no other variant, [`LocalDefect::Finish`] has one from
+/// `Draft::finish_within` alone, which nothing here calls, and [`LocalDefect::Image`],
+/// [`LocalDefect::Editable`] and [`LocalError::Stitch`] are of edits of nets, of sheets and of fans.
+/// Of the makers' errors, those of sweeps, lofts and threads are none of a draft's tools.
+fn of_limit(mut e: LocalError, given: u64) -> LocalError {
+    match &mut e {
+        LocalError::Boolean(BooleanError::Exhausted { limit })
+        | LocalError::Defect(
+            LocalDefect::Query(BodyqError::Exhausted { limit })
+            | LocalDefect::Tangency(BodyqError::Exhausted { limit })
+            | LocalDefect::Corner(BodyqError::Exhausted { limit })
+            | LocalDefect::Curve(CurveError::Exhausted(Exhausted { limit }))
+            | LocalDefect::Surface(SurfaceError::Exhausted(Exhausted { limit }))
+            | LocalDefect::Make(MakeError::Defect(
+                Defect::Curve(CurveError::Exhausted(Exhausted { limit }))
+                | Defect::Surface(SurfaceError::Exhausted(Exhausted { limit })),
+            ))
+            | LocalDefect::Pcurves(
+                PcurveWriteError::Fit {
+                    cause: FitCause::Exhausted(Exhausted { limit }),
+                    ..
+                }
+                | PcurveWriteError::Gap {
+                    cause:
+                        GapError::Undecided {
+                            why: Short::Exhausted(Exhausted { limit }),
+                            ..
+                        },
+                    ..
+                },
+            ),
+        )
+        | LocalError::Unsupported(LocalCause::Draft(DraftUnsupported::WallNet {
+            cause: ProceduralError::Fit(ApproximateError::Exhausted(Exhausted { limit })),
+            ..
+        })) => *limit = given,
+        _ => {}
     }
     e
 }
